@@ -1,0 +1,49 @@
+cmake_minimum_required(VERSION 3.22)
+
+project(ParaEQ VERSION 0.5.0)
+
+set(CMAKE_CXX_STANDARD 17)
+set(CMAKE_CXX_STANDARD_REQUIRED ON)
+
+# JUCE wird beim ersten Konfigurieren automatisch von GitHub geholt
+include(FetchContent)
+FetchContent_Declare(
+    JUCE
+    GIT_REPOSITORY https://github.com/juce-framework/JUCE.git
+    GIT_TAG 8.0.4
+    GIT_SHALLOW ON
+)
+FetchContent_MakeAvailable(JUCE)
+
+juce_add_plugin(ParaEQ
+    COMPANY_NAME "MeineFirma"
+    IS_SYNTH FALSE
+    NEEDS_MIDI_INPUT FALSE
+    NEEDS_MIDI_OUTPUT FALSE
+    PLUGIN_MANUFACTURER_CODE Mfrm
+    PLUGIN_CODE Eq06    # bewusst unveraendert: bestehende Projekte laden die neue Version
+    FORMATS VST3 Standalone
+    COPY_PLUGIN_AFTER_BUILD TRUE    # Windows: nach C:\Program Files\Common Files\VST3 (Admin-Rechte noetig)
+    PRODUCT_NAME "ParaEQ")
+
+target_sources(ParaEQ PRIVATE
+    Source/PluginProcessor.cpp
+    Source/PluginProcessor.h
+    Source/PluginEditor.cpp
+    Source/PluginEditor.h
+    Source/AnalyzerComponent.cpp
+    Source/AnalyzerComponent.h)
+
+target_compile_definitions(ParaEQ PUBLIC
+    JUCE_WEB_BROWSER=0
+    JUCE_USE_CURL=0
+    JUCE_VST3_CAN_REPLACE_VST2=0)
+
+target_link_libraries(ParaEQ
+    PRIVATE
+        juce::juce_audio_utils
+        juce::juce_dsp
+    PUBLIC
+        juce::juce_recommended_config_flags
+        juce::juce_recommended_lto_flags
+        juce::juce_recommended_warning_flags)

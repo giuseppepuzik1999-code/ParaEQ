@@ -1,0 +1,109 @@
+#pragma once
+
+#include "PluginProcessor.h"
+#include <array>
+#include <functional>
+
+// Farbe eines Bands, wird im Analyzer und im Bandbereich darunter benutzt
+inline juce::Colour bandColour (int band)
+{
+    return juce::Colour::fromHSV ((float) band / (float) numBands, 0.6f, 0.95f, 1.0f);
+}
+
+// Zeigt das Echtzeit-Spektrum (Pre und Post EQ), die Summenkurve aller EQ-Baender
+// (inkl. der momentanen Gain-Aenderung der Dynamik) und verschiebbare Band-Punkte.
+class AnalyzerComponent : public juce::Component,
+                          private juce::Timer
+{
+public:
+    explicit AnalyzerComponent (EQAudioProcessor&);
+    ~AnalyzerComponent() override;
+
+    void paint (juce::Graphics&) override;
+    void resized() override;
+
+    void mouseMove (const juce::MouseEvent&) override;
+    void mouseExit (const juce::MouseEvent&) override;
+    void mouseDown (const juce::MouseEvent&) override;
+    void mouseDrag (const juce::MouseEvent&) override;
+    void mouseUp (const juce::MouseEvent&) override;
+    void mouseWheelMove (const juce::MouseEvent&, const juce::MouseWheelDetails&) override;
+
+    // Ausgewaehltes Band (wird im Analyzer und im Bandbereich hervorgehoben)
+    void setSelectedBand (int band);
+    int getSelectedBand() const { return selectedBand; }
+    std::function<void (int)> onBandSelected;
+
+private:
+    static constexpr int fftOrder = 13;                 // 8192 Samples
+    static constexpr int fftSize = 1 << fftOrder;
+    static constexpr int numBins = fftSize / 2;
+    static constexpr int numCurvePoints = 300;
+
+    // Ein Spektrum (Pre oder Post)
+    struct Track
+    {
+        std::array<float, (size_t) fftSize> history {};
+        std::array<float, (size_t) numBins> smoothedDb {};
+        int writePos = 0;
+        bool wasActive = true;
+    };
+
+    // Eintraege der Legende, ein Klick blendet die jeweilige Kurve ein oder aus
+    // legendScale: Umschalter Log/Lin fuer die Frequenzachse (unten links)
+    enum LegendItem { legendNone = -1, legendPre = 0, legendPost = 1, legendScale = 2 };
+
+    void timerCallback() override;
+    void updateTrack (Track&, SampleFifo&, bool active);
+    void updateResponse();
+
+    float trackDbBetween (const Track&, float xLo, float xHi) const;
+    void drawTrack (juce::Graphics&, const Track&, juce::Colour, bool emphasised) const;
+    void drawBandChips (juce::Graphics&) const;
+    void drawLegend (juce::Graphics&) const;
+    void drawThreshold (juce::Graphics&, int band, juce::Point<float> nodePos) const;
+    juce::Rectangle<float> chipBounds (int band) const;
+    int findChipAt (juce::Point<float> position) const;
+    bool isLinearView() const;
+
+    juce::Rectangle<float> legendBounds (int item) const;
+    int findLegendAt (juce::Point<float> position) const;
+    bool isTrackVisible (int item) const;
+    void toggleTrack (int item);
+
+    double getSampleRate() const;
+    float freqToX (float freq) const;
+    float freqAtX (float x) const;
+    float eqDbToY (float db) const;
+    float specDbToY (float db) const;
+
+    juce::Point<float> nodePosition (int band) const;
+    int findBandAt (juce::Point<float> position) const;
+    juce::RangedAudioParameter* getParam (int band, const char* suffix) const;
+
+    EQAudioProcessor& audioProcessor;
+    std::atomic<float>* rtaPre  = nullptr;
+    std::atomic<float>* rtaPost = nullptr;
+    std::atomic<float>* viewLinear = nullptr;
+
+    juce::dsp::FFT fft { fftOrder };
+    juce::dsp::WindowingFunction<float> window { (size_t) fftSize,
+                                                 juce::dsp::WindowingFunction<float>::hann };
+
+    Track preTrack, postTrack;
+    std::array<float, (size_t) fftSize * 2> fftData {};
+    std::array<float, (size_t) numCurvePoints> responseDb {};        // inkl. momentaner Dynamik
+    std::array<float, (size_t) numCurvePoints> staticResponseDb {};  // nur die eingestellten Gains
+    bool anyDynamicActive = false;
+
+    juce::Rectangle<float> plot;
+
+    int hoverBand = -1;
+    int hoverLegend = legendNone;
+    int selectedBand = 0;
+    int draggedBand = -1;
+    bool gainGestureActive = false;
+    juce::Point<float> dragOffset;
+
+    JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR (AnalyzerComponent)
+};

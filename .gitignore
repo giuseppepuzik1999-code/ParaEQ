@@ -1,0 +1,15 @@
+# Build-Ordner (wird beim Bauen erzeugt, gehoert nicht ins Repo)
+build/
+build-*/
+cmake-build-*/
+
+# Editor/IDE
+.vs/
+.vscode/
+.idea/
+*.user
+
+# Betriebssystem
+.DS_Store
+Thumbs.db
+desktop.ini

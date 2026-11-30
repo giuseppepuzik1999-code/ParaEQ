@@ -1,0 +1,271 @@
+# ParaEQ
+
+Ein parametrischer **8-Band-EQ mit dynamischen Bändern** als VST3-Plugin (plus Standalone-App),
+gebaut mit JUCE 8.
+
+![ParaEQ](docs/screenshot.png)
+
+**Was er kann (Version 0.5.0):**
+
+- 8 Bänder: Peak, Low/High Shelf, Low Cut und High Cut, Filter-Ordnung (Steilheit) per Drehregler
+- Dynamischer EQ pro Band: Threshold, Range, Attack und Release
+- Analyzer mit Pre/Post-Anzeige (Klick auf die Legende), Log/Lin-Frequenzachse
+- Voreinstellung: Band 1 = Low Cut 20 Hz, Band 8 = High Cut 20 kHz
+- Doppelklick auf einen Regler setzt ihn zurück
+
+---
+
+## Inhalt
+
+1. [Kurz erklärt: Was ist GitHub?](#1-kurz-erklärt-was-ist-github)
+2. [Einmalig: Programme installieren](#2-einmalig-programme-installieren)
+3. [Die Dateien von GitHub holen](#3-die-dateien-von-github-holen)
+4. [Bauen und installieren](#4-bauen-und-installieren)
+5. [Testen](#5-testen)
+6. [Updates holen](#6-updates-holen)
+7. [Neue Änderungen von Claude übernehmen (Pull Requests)](#7-neue-änderungen-von-claude-übernehmen-pull-requests)
+8. [Andere Plattformen (Mac)](#8-andere-plattformen-mac)
+9. [Falls etwas schiefgeht](#9-falls-etwas-schiefgeht)
+
+---
+
+## 1. Kurz erklärt: Was ist GitHub?
+
+Stell dir GitHub wie einen **Online-Ordner mit Gedächtnis** vor:
+
+- Das **Repository** („Repo“) ist dieser Ordner. Hier liegt der gesamte Quellcode von ParaEQ.
+- Jede Änderung wird als **Commit** gespeichert, also wie ein Speicherstand mit Beschreibung.
+  Man kann jederzeit sehen, was sich wann geändert hat, und zu alten Ständen zurück.
+- **main** ist der Hauptstand. Was dort liegt, ist die aktuelle Version, die du baust.
+- Neue Änderungen kommen als **Pull Request** („PR“). Das ist ein Vorschlag:
+  „Diese Änderungen möchte ich in main übernehmen.“ Du schaust drüber und klickst auf Übernehmen.
+
+Dein Repo ist **privat**. Nur du (eingeloggt) kannst es sehen.
+
+Im Repo liegt **nur der Quellcode**, nicht das fertige Plugin. Das fertige Plugin (`ParaEQ.vst3`)
+entsteht erst auf deinem Rechner, wenn du baust (Abschnitt 4). Das ist normal so.
+
+---
+
+## 2. Einmalig: Programme installieren
+
+Das musst du nur ein einziges Mal machen. Falls schon installiert, überspringen.
+
+1. **Visual Studio 2022 Community** (kostenlos): https://visualstudio.microsoft.com/de/vs/community/
+   Im Installer den Haken bei **„Desktopentwicklung mit C++“** setzen. CMake ist darin schon enthalten.
+2. **Git für Windows**: https://git-scm.com/download/win
+   Einfach mit den Standardeinstellungen durchklicken. (Wird gebraucht, weil beim Bauen JUCE automatisch
+   heruntergeladen wird.)
+3. **GitHub Desktop** (empfohlen, macht Updates super einfach): https://desktop.github.com/
+   Nach der Installation mit deinem GitHub-Konto anmelden („Sign in to GitHub.com“).
+
+---
+
+## 3. Die Dateien von GitHub holen
+
+Es gibt zwei Wege. **Weg B (GitHub Desktop) ist der empfohlene**, weil Updates danach nur noch ein Klick sind.
+
+### Weg A: Als ZIP herunterladen (einfach, aber Updates sind umständlicher)
+
+1. Im Browser dein Repo öffnen: https://github.com/giuseppepuzik1999-code/ParaEQ
+   (Du musst bei GitHub eingeloggt sein, weil das Repo privat ist.)
+2. Oben rechts über der Dateiliste auf den grünen Button **„<> Code“** klicken.
+3. Im aufklappenden Fenster ganz unten **„Download ZIP“** wählen.
+4. Die Datei heißt `ParaEQ-main.zip`. Rechtsklick darauf > **„Alle extrahieren…“**, als Ziel `C:\Dev` angeben.
+5. Den entstandenen Ordner `C:\Dev\ParaEQ-main` in **`ParaEQ`** umbenennen.
+   Danach gibt es `C:\Dev\ParaEQ`, und direkt darin liegen `CMakeLists.txt`, `README.md` und der Ordner `Source`.
+   (Falls es `C:\Dev\ParaEQ\ParaEQ-main` geworden ist: den inneren Ordner nehmen.)
+
+### Weg B: Mit GitHub Desktop (empfohlen)
+
+1. Falls du schon einen alten Ordner `C:\Dev\ParaEQ` hast (z. B. aus einer früheren ZIP):
+   diesen Ordner **vorher löschen oder umbenennen** (z. B. in `ParaEQ_alt`). GitHub Desktop braucht
+   einen leeren bzw. nicht vorhandenen Zielordner.
+2. GitHub Desktop öffnen.
+3. Menü **File > Clone repository…** (Datei > Repository klonen).
+4. Reiter **„GitHub.com“**, in der Liste **`giuseppepuzik1999-code/ParaEQ`** anklicken.
+5. Unten bei **„Local path“** eintragen: `C:\Dev\ParaEQ`
+6. Auf **„Clone“** klicken. Fertig: Der Ordner `C:\Dev\ParaEQ` enthält jetzt alle Dateien
+   und ist mit GitHub verbunden.
+
+> **Wichtig bei GitHub Desktop:** Bitte keine Dateien im Ordner `C:\Dev\ParaEQ` selbst ändern.
+> Dann gibt es beim Aktualisieren nie Konflikte. Der Ordner `build` wird automatisch ignoriert,
+> der stört nicht.
+
+---
+
+## 4. Bauen und installieren
+
+Das fertige Plugin landet automatisch in **`C:\Program Files\Common Files\VST3`**, dem Standardordner,
+den FL Studio von selbst durchsucht. Dafür muss die PowerShell **als Administrator** laufen.
+
+1. **FL Studio schließen** (sonst ist die alte `ParaEQ.vst3` gesperrt und kann nicht ersetzt werden).
+2. Im Startmenü nach **„Developer PowerShell for VS 2022“** suchen (gehört zu Visual Studio).
+   Rechtsklick > **„Als Administrator ausführen“**.
+3. Diese Befehle nacheinander eingeben, jeweils mit Enter bestätigen:
+
+```powershell
+cd C:\Dev\ParaEQ
+cmake -B build
+cmake --build build --config Release
+```
+
+Was passiert da?
+
+- `cd C:\Dev\ParaEQ` wechselt in den Projektordner.
+- `cmake -B build` bereitet den Build vor (sucht sich die installierte Visual-Studio-Version selbst aus).
+  Beim ersten Mal wird JUCE heruntergeladen, das dauert ein paar Minuten.
+- `cmake --build build --config Release` kompiliert das Plugin und kopiert es nach
+  `C:\Program Files\Common Files\VST3\ParaEQ.vst3`.
+
+Wenn am Ende keine roten Fehlermeldungen stehen, hat es geklappt.
+
+---
+
+## 5. Testen
+
+### Schnelltest ohne DAW: Standalone-App
+
+Beim Bauen entsteht zusätzlich eine eigenständige Programmversion:
+
+```
+C:\Dev\ParaEQ\build\ParaEQ_artefacts\Release\Standalone\ParaEQ.exe
+```
+
+Doppelklick darauf. Oben links unter **„Options“** (bzw. „Audio/MIDI Settings“) Ein- und Ausgabegerät
+wählen. Mit Mikrofon oder Line-In siehst du sofort den Analyzer arbeiten und kannst die Bänder ausprobieren.
+(Vorsicht mit Mikrofon + Lautsprecher: Rückkopplung. Lieber Kopfhörer nehmen.)
+
+### Test in FL Studio
+
+1. FL Studio starten.
+2. **Options > Manage plugins**.
+3. Prüfen, dass `C:\Program Files\Common Files\VST3` in der Ordnerliste steht (ist normalerweise schon drin).
+4. Auf **„Find more plugins“** (Scan) klicken. ParaEQ erscheint in der Liste.
+5. Im Mixer auf einen Insert-Slot klicken und **ParaEQ** auswählen.
+
+Gute Dinge zum Ausprobieren:
+
+- Audio abspielen und den Analyzer beobachten (Pre/Post per Klick auf die Legende umschalten).
+- Ein Band auf Peak stellen, Gain hochziehen, Frequenz durchfahren.
+- Dynamik testen: bei einem Band **Range** auf z. B. -6 dB stellen und **Thresh** absenken,
+  bis das Band nur bei lauten Stellen eingreift.
+
+---
+
+## 6. Updates holen
+
+Wenn es eine neue Version gibt (also neue Änderungen in **main**):
+
+### Mit GitHub Desktop (Weg B)
+
+1. **FL Studio schließen.**
+2. GitHub Desktop öffnen. Oben sollte als „Current repository“ **ParaEQ** stehen
+   und als „Current branch“ **main**.
+3. Oben rechts auf **„Fetch origin“** klicken. Wenn es Neues gibt, wird daraus **„Pull origin“**
+   (mit einer Zahl daneben). Darauf klicken. Jetzt sind die neuen Dateien in `C:\Dev\ParaEQ`.
+4. Developer PowerShell **als Administrator** starten und neu bauen:
+
+```powershell
+cd C:\Dev\ParaEQ
+cmake -B build
+cmake --build build --config Release
+```
+
+5. FL Studio starten. Bestehende Projekte behalten ihre Einstellungen.
+   Ein Rescan ist meistens nicht nötig.
+
+Den Ordner `build` musst du dabei **nicht** löschen, der Build geht dann viel schneller.
+Nur wenn komische Fehler kommen: siehe Abschnitt 9.
+
+### Mit ZIP (Weg A)
+
+1. FL Studio schließen.
+2. Den Ordner `C:\Dev\ParaEQ` komplett löschen.
+3. Abschnitt 3 Weg A wiederholen (neue ZIP holen, entpacken, umbenennen).
+4. Abschnitt 4 wiederholen (bauen).
+
+### Welche Version habe ich?
+
+Auf der GitHub-Seite des Repos steht über der Dateiliste der letzte Commit mit Datum.
+Mit Klick auf **„… Commits“** siehst du die ganze Liste aller Änderungen.
+In GitHub Desktop siehst du das im Reiter **„History“**.
+
+---
+
+## 7. Neue Änderungen von Claude übernehmen (Pull Requests)
+
+Neue Änderungen am Plugin kommen als **Pull Request** in dieses Repo. So übernimmst du sie nach main:
+
+1. Repo im Browser öffnen, oben auf den Reiter **„Pull requests“** klicken.
+2. Den neuen PR anklicken. Unter **„Files changed“** siehst du, was geändert wurde (musst du nicht verstehen).
+3. Ganz unten auf den grünen Button **„Merge pull request“** und dann **„Confirm merge“** klicken.
+4. Fertig, die Änderungen sind jetzt in main. Danach wie in Abschnitt 6 das Update holen und bauen.
+
+Du willst eine Änderung erst **testen, bevor** du sie übernimmst? In GitHub Desktop oben bei
+**„Current branch“** den Branch des PRs auswählen (er beginnt mit `claude/`), bauen und testen.
+Danach wieder auf **main** zurückschalten.
+
+---
+
+## 8. Andere Plattformen (Mac)
+
+Der Code ist plattformunabhängig. Auf einem Mac geht es so:
+
+1. **Xcode** aus dem App Store installieren, einmal starten. Dann im Terminal:
+   `xcode-select --install`
+2. **CMake** installieren: https://cmake.org/download/ (oder `brew install cmake`).
+3. Dateien holen wie in Abschnitt 3 (GitHub Desktop gibt es auch für Mac). Zum Beispiel nach `~/Dev/ParaEQ`.
+4. Im **Terminal** (kein Admin nötig):
+
+```bash
+cd ~/Dev/ParaEQ
+cmake -B build
+cmake --build build --config Release
+```
+
+Das Plugin wird automatisch nach `~/Library/Audio/Plug-Ins/VST3/ParaEQ.vst3` kopiert, die Standalone-App
+liegt unter `build/ParaEQ_artefacts/Release/Standalone/ParaEQ.app`.
+(Hinweis: Es wird nur VST3 gebaut, kein AU. FL Studio für Mac kann VST3. Logic bräuchte AU.)
+
+---
+
+## 9. Falls etwas schiefgeht
+
+- **„cmake“ wird nicht gefunden**: Du bist in der normalen PowerShell statt in der
+  „Developer PowerShell for VS 2022“.
+- **„Zugriff verweigert“ beim Kopieren nach `Common Files\VST3`**: PowerShell nicht als Administrator gestartet,
+  oder FL Studio läuft noch und hält die alte Datei fest. Beides prüfen und den Build-Befehl wiederholen.
+- **Komische Fehler beim Bauen, besonders nach einem Update**: den `build`-Ordner löschen und neu bauen:
+
+```powershell
+cd C:\Dev\ParaEQ
+Remove-Item -Recurse -Force build
+cmake -B build
+cmake --build build --config Release
+```
+
+- **Plugin erscheint doppelt in FL Studio**: Es liegt noch eine alte Version in
+  `C:\Program Files\Common Files\VST3`. Dort `Eight Band EQ.vst3` oder `Six Band EQ.vst3` löschen
+  (FL Studio vorher schließen) und neu scannen.
+- **GitHub Desktop sagt beim Pull etwas von Konflikten / „changes“**: Du hast vermutlich eine Datei im Ordner
+  geändert. Links in der Liste Rechtsklick auf die Änderungen > **„Discard all changes“**, dann nochmal Pull.
+- **Fehlermeldung, die du nicht verstehst**: Den Text aus der PowerShell kopieren (markieren, Rechtsklick)
+  und an Claude schicken.
+
+---
+
+## Für Entwickler: Projektaufbau
+
+```
+ParaEQ/
+├─ CMakeLists.txt              Build-Konfiguration (JUCE 8.0.4 wird per FetchContent geholt)
+├─ Source/
+│  ├─ PluginProcessor.h/.cpp   DSP: Biquads, dynamischer EQ, Parameter
+│  ├─ PluginEditor.h/.cpp      Oberfläche: Band-Spalten, Regler
+│  └─ AnalyzerComponent.h/.cpp Analyzer, EQ-Kurve, Knoten zum Ziehen
+└─ docs/                       Screenshots
+```
+
+Formate: VST3 und Standalone. `PLUGIN_CODE Eq06` bleibt bewusst gleich, damit bestehende Projekte
+neue Versionen laden.

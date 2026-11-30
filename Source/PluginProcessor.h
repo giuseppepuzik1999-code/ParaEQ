@@ -1,0 +1,339 @@
+#pragma once
+
+#include <juce_audio_processors/juce_audio_processors.h>
+#include <juce_dsp/juce_dsp.h>
+#include <algorithm>
+#include <complex>
+#include <array>
+#include <vector>
+
+constexpr int numBands = 8;
+
+namespace ParamIDs
+{
+    inline constexpr const char* outGain   = "out_gain";
+    inline constexpr const char* rtaPre    = "rta_pre";      // Pre-EQ-Kurve im RTA sichtbar
+    inline constexpr const char* rtaPost   = "rta_post";     // Post-EQ-Kurve im RTA sichtbar
+    inline constexpr const char* viewLinear = "view_linear"; // Frequenzachse linear statt logarithmisch
+}
+
+// Parameter-IDs der Baender: b1_on, b1_type, b1_slope, b1_freq, b1_gain, b1_q,
+// b1_thresh, b1_range, b1_attack, b1_release, b2_on, ...
+inline juce::String paramId (int band, const juce::String& suffix)
+{
+    return "b" + juce::String (band + 1) + "_" + suffix;
+}
+
+//==============================================================================
+// Filtertypen und Flankensteilheit
+enum BandType
+{
+    typePeak = 0,
+    typeLowShelf,
+    typeHighShelf,
+    typeLowCut,     // = Hochpass
+    typeHighCut,    // = Tiefpass
+    numTypes
+};
+
+inline bool isCutType (int type)
+{
+    return type == typeLowCut || type == typeHighCut;
+}
+
+// Bei Cut-Filtern wirkt der Q-Regler als Resonanz: 0.71 = Butterworth, also ohne Ueberhoehung.
+constexpr float flatCutQ = 0.71f;
+
+// Ueberhoehung (in dB) eines Filters 2. Ordnung mit der Guete q, fuer die Anzeige der Resonanz.
+// Die Butterworth-Kaskade in computeBandStages verhaelt sich bei allen Flankensteilheiten
+// nahezu gleich, deshalb passt der Wert fuer jede Ordnung.
+inline float resonancePeakDb (float q)
+{
+    const float q2 = q * q;
+
+    if (q2 <= 0.5f)
+        return 0.0f;
+
+    return juce::Decibels::gainToDecibels (q2 / std::sqrt (q2 - 0.25f));
+}
+
+inline juce::StringArray bandTypeNames()
+{
+    return { "Peak", "Low Shelf", "High Shelf", "Low Cut (HP)", "High Cut (LP)" };
+}
+
+// Filterordnung -> 6 dB/Oktave pro Ordnung
+constexpr int numSlopes = 8;
+constexpr int maxStages = 8;   // 16. Ordnung = 8 Biquads
+constexpr std::array<int, numSlopes> slopeOrders { 1, 2, 3, 4, 6, 8, 12, 16 };
+
+inline juce::StringArray slopeNames()
+{
+    juce::StringArray names;
+    for (int order : slopeOrders)
+        names.add (juce::String (6 * order) + " dB/oct");
+    return names;
+}
+
+//==============================================================================
+// Dynamischer EQ: feste Zeitkonstanten und Kennlinie (bewusst ohne Lookahead -> keine Latenz)
+namespace Dynamics
+{
+    // Attack/Release der Pegelerkennung sind pro Band einstellbar (Standardwerte)
+    constexpr float defaultAttackMs  = 2.0f;    // schneller Anstieg
+    constexpr float defaultReleaseMs = 80.0f;   // langsames Abklingen, damit tiefe Frequenzen nicht "flattern"
+    constexpr float minAttackMs  = 0.1f,  maxAttackMs  = 100.0f;
+    constexpr float minReleaseMs = 5.0f,  maxReleaseMs = 2000.0f;
+    constexpr float dbPerDb    = 0.5f;     // pro dB ueber dem Threshold aendert sich der Gain um 0.5 dB (wie 2:1)
+    constexpr int   blockSize  = 16;       // Gain-Update alle 16 Samples (0.33 ms bei 48 kHz)
+
+    constexpr float minThreshDb = -60.0f;
+    constexpr float maxThreshDb = 0.0f;
+    constexpr float maxRangeDb  = 18.0f;   // Range: -18 dB (absenken) ... +18 dB (anheben)
+}
+
+struct BandSettings
+{
+    bool on = true;
+    int type = typePeak;
+    int slopeIndex = 1;      // 12 dB/oct
+    float freq = 1000.0f;
+    float gain = 0.0f;
+    float q = 0.71f;
+    float thresh = 0.0f;     // dBFS, Pegel im Frequenzbereich des Bands
+    float range = 0.0f;      // dB, 0 = statisches Band ohne Dynamik
+    float attack = Dynamics::defaultAttackMs;    // ms
+    float release = Dynamics::defaultReleaseMs;  // ms
+
+    bool operator== (const BandSettings& o) const
+    {
+        return on == o.on && type == o.type && slopeIndex == o.slopeIndex
+            && juce::exactlyEqual (freq, o.freq) && juce::exactlyEqual (gain, o.gain)
+            && juce::exactlyEqual (q, o.q) && juce::exactlyEqual (thresh, o.thresh)
+            && juce::exactlyEqual (range, o.range) && juce::exactlyEqual (attack, o.attack)
+            && juce::exactlyEqual (release, o.release);
+    }
+};
+
+// Cut-Filter haben keinen Gain, deshalb gibt es dort auch keine Dynamik.
+inline bool hasDynamics (const BandSettings& s)
+{
+    return s.on && ! isCutType (s.type) && std::abs (s.range) >= 0.05f;
+}
+
+// Gain-Aenderung (dB) der Dynamik fuer einen erkannten Pegel (dBFS)
+inline float dynamicGainForLevel (const BandSettings& s, float levelDb)
+{
+    const float over = levelDb - s.thresh;
+
+    if (over <= 0.0f)
+        return 0.0f;
+
+    const float amount = juce::jmin (std::abs (s.range), over * Dynamics::dbPerDb);
+    return s.range < 0.0f ? -amount : amount;
+}
+
+//==============================================================================
+// Normierte Koeffizienten einer Filterstufe (a0 = 1). Stufen 1. Ordnung haben b2 = a2 = 0.
+struct StageCoeffs
+{
+    float b0 = 1.0f, b1 = 0.0f, b2 = 0.0f, a1 = 0.0f, a2 = 0.0f;
+
+    // Formate wie bei juce::dsp::IIR::ArrayCoefficients: { b0, b1, b2, a0, a1, a2 } bzw. { b0, b1, a0, a1 }
+    static StageCoeffs fromArray (const std::array<float, 6>& c)
+    {
+        const float n = 1.0f / c[3];
+        return { c[0] * n, c[1] * n, c[2] * n, c[4] * n, c[5] * n };
+    }
+
+    static StageCoeffs fromArray (const std::array<float, 4>& c)
+    {
+        const float n = 1.0f / c[2];
+        return { c[0] * n, c[1] * n, 0.0f, c[3] * n, 0.0f };
+    }
+
+    double getMagnitudeForFrequency (double frequency, double sampleRate) const
+    {
+        const auto w = juce::MathConstants<double>::twoPi * frequency / sampleRate;
+        const std::complex<double> z1 = std::polar (1.0, -w);
+        const std::complex<double> z2 = z1 * z1;
+
+        const auto num = (double) b0 + (double) b1 * z1 + (double) b2 * z2;
+        const auto den = 1.0 + (double) a1 * z1 + (double) a2 * z2;
+        return std::abs (num / den);
+    }
+};
+
+// Ein Band besteht aus bis zu 8 in Reihe geschalteten Filterstufen (Biquads bzw. 1. Ordnung).
+struct BandStages
+{
+    int numStages = 0;
+    std::array<StageCoeffs, maxStages> stages {};
+
+    double getMagnitudeForFrequency (double frequency, double sampleRate) const
+    {
+        double magnitude = 1.0;
+
+        for (int i = 0; i < numStages; ++i)
+            magnitude *= stages[(size_t) i].getMagnitudeForFrequency (frequency, sampleRate);
+
+        return magnitude;
+    }
+};
+
+// Berechnet die Filterstufen eines Bands. Kommt ohne Speicherallokation aus und kann deshalb
+// im Audio-Thread laufend (fuer die Dynamik) neu aufgerufen werden.
+// gainOffsetDb ist die momentane Gain-Aenderung der Dynamik.
+// Wird vom Audio-Prozessor und von der Filterkurven-Anzeige gemeinsam benutzt.
+void computeBandStages (const BandSettings& settings, double sampleRate, BandStages& result,
+                        float gainOffsetDb = 0.0f);
+
+// Sidechain-Filter fuer die Pegelerkennung: Peak = Bandpass mit Freq und Q des Bands,
+// Low Shelf = Tiefpass, High Shelf = Hochpass an der Eckfrequenz.
+StageCoeffs makeSidechainCoeffs (const BandSettings& settings, double sampleRate);
+
+// Biquad in Transposed Direct Form II
+struct Biquad
+{
+    float z1 = 0.0f, z2 = 0.0f;
+
+    void reset() noexcept { z1 = z2 = 0.0f; }
+
+    inline float process (float x, const StageCoeffs& c) noexcept
+    {
+        const float y = c.b0 * x + z1;
+        z1 = c.b1 * x - c.a1 * y + z2;
+        z2 = c.b2 * x - c.a2 * y;
+        return y;
+    }
+};
+
+//==============================================================================
+// Einfacher lock-freier FIFO: Audio-Thread schreibt, GUI-Thread liest.
+class SampleFifo
+{
+public:
+    static constexpr int capacity = 1 << 15;
+
+    void push (const float* data, int numSamples)
+    {
+        int s1, n1, s2, n2;
+        fifo.prepareToWrite (numSamples, s1, n1, s2, n2);
+
+        if (n1 > 0) std::copy (data, data + n1, buffer.begin() + s1);
+        if (n2 > 0) std::copy (data + n1, data + n1 + n2, buffer.begin() + s2);
+
+        fifo.finishedWrite (n1 + n2);
+    }
+
+    int pull (float* dest, int maxNum)
+    {
+        int s1, n1, s2, n2;
+        fifo.prepareToRead (maxNum, s1, n1, s2, n2);
+
+        if (n1 > 0) std::copy (buffer.begin() + s1, buffer.begin() + s1 + n1, dest);
+        if (n2 > 0) std::copy (buffer.begin() + s2, buffer.begin() + s2 + n2, dest + n1);
+
+        fifo.finishedRead (n1 + n2);
+        return n1 + n2;
+    }
+
+private:
+    juce::AbstractFifo fifo { capacity };
+    std::array<float, (size_t) capacity> buffer {};
+};
+
+//==============================================================================
+class EQAudioProcessor : public juce::AudioProcessor
+{
+public:
+    EQAudioProcessor();
+    ~EQAudioProcessor() override = default;
+
+    void prepareToPlay (double sampleRate, int samplesPerBlock) override;
+    void releaseResources() override {}
+    bool isBusesLayoutSupported (const BusesLayout& layouts) const override;
+    void processBlock (juce::AudioBuffer<float>&, juce::MidiBuffer&) override;
+
+    juce::AudioProcessorEditor* createEditor() override;
+    bool hasEditor() const override { return true; }
+
+    const juce::String getName() const override { return "ParaEQ"; }
+    bool acceptsMidi() const override { return false; }
+    bool producesMidi() const override { return false; }
+    bool isMidiEffect() const override { return false; }
+    double getTailLengthSeconds() const override { return 0.0; }
+
+    int getNumPrograms() override { return 1; }
+    int getCurrentProgram() override { return 0; }
+    void setCurrentProgram (int) override {}
+    const juce::String getProgramName (int) override { return {}; }
+    void changeProgramName (int, const juce::String&) override {}
+
+    void getStateInformation (juce::MemoryBlock& destData) override;
+    void setStateInformation (const void* data, int sizeInBytes) override;
+
+    // Aktuelle Einstellungen eines Bands (thread-sicher, wird auch von der GUI benutzt)
+    BandSettings getBandSettings (int band) const;
+
+    // Momentane Gain-Aenderung der Dynamik pro Band (dB), fuer die Anzeige
+    float getDynamicGainDb (int band) const { return dynGainDisplay[(size_t) band].load (std::memory_order_relaxed); }
+
+    // Momentan erkannter Pegel pro Band (dBFS), fuer die Anzeige
+    float getDetectedLevelDb (int band) const { return levelDisplay[(size_t) band].load (std::memory_order_relaxed); }
+
+    SampleFifo& getPreFifo()  { return preFifo; }
+    SampleFifo& getPostFifo() { return postFifo; }
+
+    juce::AudioProcessorValueTreeState apvts;
+
+private:
+    static juce::AudioProcessorValueTreeState::ParameterLayout createLayout();
+    void updateFilters();
+    void pushToAnalyzer (const juce::AudioBuffer<float>& buffer, SampleFifo& fifo);
+
+    struct BandParams
+    {
+        std::atomic<float>* on    = nullptr;
+        std::atomic<float>* type  = nullptr;
+        std::atomic<float>* slope = nullptr;
+        std::atomic<float>* freq  = nullptr;
+        std::atomic<float>* gain  = nullptr;
+        std::atomic<float>* q     = nullptr;
+        std::atomic<float>* thresh = nullptr;
+        std::atomic<float>* range  = nullptr;
+        std::atomic<float>* attack  = nullptr;
+        std::atomic<float>* release = nullptr;
+    };
+
+    std::array<BandParams, numBands> params;
+    std::array<BandSettings, numBands> lastState;
+    std::array<BandStages, numBands> bandStages {};
+
+    std::atomic<float>* outGainParam   = nullptr;
+    std::atomic<float>* rtaPreParam    = nullptr;
+    std::atomic<float>* rtaPostParam   = nullptr;
+    float lastOutGain = 1.0f;
+
+    // [Kanal][Band][Stufe], maximal Stereo
+    std::array<std::array<std::array<Biquad, maxStages>, numBands>, 2> filters {};
+
+    // Dynamik: Sidechain-Filter [Band][Kanal], Huellkurve und aktuell angewendete Gain-Aenderung
+    std::array<StageCoeffs, numBands> sidechainCoeffs {};
+    std::array<std::array<Biquad, 2>, numBands> sidechainFilters {};
+    std::array<float, numBands> envelope {};
+    std::array<float, numBands> appliedDynDb {};
+    std::array<float, numBands> attackCoeff {}, releaseCoeff {};
+
+    std::array<std::atomic<float>, numBands> dynGainDisplay {};
+    std::array<std::atomic<float>, numBands> levelDisplay {};
+
+    void resetBandState (int band);
+
+    std::vector<float> monoScratch;
+    SampleFifo preFifo, postFifo;
+
+    double currentSampleRate = 44100.0;
+
+    JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR (EQAudioProcessor)
+};
