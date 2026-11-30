@@ -99,9 +99,26 @@ Es gibt zwei Wege. **Weg B (GitHub Desktop) ist der empfohlene**, weil Updates d
 ## 4. Bauen und installieren
 
 Das fertige Plugin landet automatisch in **`C:\Program Files\Common Files\VST3`**, dem Standardordner,
-den FL Studio von selbst durchsucht. Dafür muss die PowerShell **als Administrator** laufen.
+den FL Studio von selbst durchsucht.
+
+### Der einfache Weg: Bauen.bat (empfohlen)
 
 1. **FL Studio schließen** (sonst ist die alte `ParaEQ.vst3` gesperrt und kann nicht ersetzt werden).
+2. Im Explorer den Ordner **`C:\Dev\ParaEQ`** öffnen.
+3. **`Bauen.bat` doppelt anklicken.**
+4. Windows fragt „Möchten Sie zulassen, dass diese App Änderungen vornimmt?“ → **Ja**.
+   (Admin-Rechte braucht es, weil in `C:\Program Files` geschrieben wird.)
+5. Ein schwarzes Fenster öffnet sich und baut. Beim ersten Mal dauert es ein paar Minuten,
+   weil JUCE heruntergeladen wird, danach meist unter einer Minute.
+6. Steht am Ende **„FERTIG!“**, ist das Plugin installiert. Eine Taste drücken, das Fenster schließt sich.
+   Steht dort **„Es hat leider nicht geklappt“**: Screenshot machen und an Claude schicken.
+
+Falls Windows beim ersten Start „Der Computer wurde durch Windows geschützt“ zeigt:
+auf **„Weitere Informationen“** und dann **„Trotzdem ausführen“** klicken.
+
+### Der manuelle Weg (falls Bauen.bat nicht geht)
+
+1. FL Studio schließen.
 2. Im Startmenü nach **„Developer PowerShell for VS 2022“** suchen (gehört zu Visual Studio).
    Rechtsklick > **„Als Administrator ausführen“**.
 3. Diese Befehle nacheinander eingeben, jeweils mit Enter bestätigen:
@@ -120,7 +137,8 @@ Was passiert da?
 - `cmake --build build --config Release` kompiliert das Plugin und kopiert es nach
   `C:\Program Files\Common Files\VST3\ParaEQ.vst3`.
 
-Wenn am Ende keine roten Fehlermeldungen stehen, hat es geklappt.
+Wenn am Ende keine roten Fehlermeldungen stehen, hat es geklappt. `Bauen.bat` macht genau dasselbe,
+nur automatisch.
 
 ---
 
@@ -166,14 +184,8 @@ Wenn es eine neue Version gibt (also neue Änderungen in **main**):
    und als „Current branch“ **main**.
 3. Oben rechts auf **„Fetch origin“** klicken. Wenn es Neues gibt, wird daraus **„Pull origin“**
    (mit einer Zahl daneben). Darauf klicken. Jetzt sind die neuen Dateien in `C:\Dev\ParaEQ`.
-4. Developer PowerShell **als Administrator** starten und neu bauen:
-
-```powershell
-cd C:\Dev\ParaEQ
-cmake -B build
-cmake --build build --config Release
-```
-
+4. Im Ordner `C:\Dev\ParaEQ` die Datei **`Bauen.bat` doppelt anklicken** und bei der Admin-Frage **Ja** sagen
+   (oder manuell wie in Abschnitt 4 beschrieben).
 5. FL Studio starten. Bestehende Projekte behalten ihre Einstellungen.
    Ein Rescan ist meistens nicht nötig.
 
@@ -238,7 +250,8 @@ liegt unter `build/ParaEQ_artefacts/Release/Standalone/ParaEQ.app`.
   „Developer PowerShell for VS 2022“.
 - **„Zugriff verweigert“ beim Kopieren nach `Common Files\VST3`**: PowerShell nicht als Administrator gestartet,
   oder FL Studio läuft noch und hält die alte Datei fest. Beides prüfen und den Build-Befehl wiederholen.
-- **Komische Fehler beim Bauen, besonders nach einem Update**: den `build`-Ordner löschen und neu bauen:
+- **Komische Fehler beim Bauen, besonders nach einem Update**: den Ordner `build` in `C:\Dev\ParaEQ`
+  im Explorer löschen und `Bauen.bat` nochmal starten. Oder manuell in der Developer PowerShell:
 
 ```powershell
 cd C:\Dev\ParaEQ
@@ -261,6 +274,7 @@ cmake --build build --config Release
 
 ```
 ParaEQ/
+├─ Bauen.bat                   Doppelklick: baut und installiert das Plugin (Windows)
 ├─ CMakeLists.txt              Build-Konfiguration (JUCE 8.0.4 wird per FetchContent geholt)
 ├─ Source/
 │  ├─ PluginProcessor.h/.cpp   DSP: Biquads, dynamischer EQ, Parameter
