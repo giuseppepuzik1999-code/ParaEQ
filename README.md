@@ -5,7 +5,7 @@ gebaut mit JUCE 8.
 
 ![ParaEQ](docs/screenshot.png)
 
-**Was er kann (Version 0.5.1):**
+**Was er kann (Version 0.6.0):**
 
 - 8 Bänder: Peak, Low/High Shelf, Low Cut und High Cut, Filter-Ordnung (Steilheit) per Drehregler
 - Dynamischer EQ pro Band: Threshold, Range, Attack und Release
@@ -14,6 +14,8 @@ gebaut mit JUCE 8.
 - Doppelklick auf einen Regler setzt ihn zurück
 - Doppelklick auf einen Punkt im Analyzer schaltet das Band ein oder aus
 - Die Threshold-Anzeige („T“ + Pegelbalken) erscheint nur beim ausgewählten Band
+- Fenster in der Größe veränderbar (60 % bis 200 %): an der Ecke unten rechts ziehen.
+  Alles wächst mit, die Größe wird im Projekt gespeichert
 
 ---
 

@@ -1,7 +1,7 @@
 #include "PluginEditor.h"
 
-EQAudioProcessorEditor::EQAudioProcessorEditor (EQAudioProcessor& p)
-    : AudioProcessorEditor (&p), audioProcessor (p), analyzer (p)
+EditorContent::EditorContent (EQAudioProcessor& p)
+    : audioProcessor (p), analyzer (p)
 {
     addAndMakeVisible (analyzer);
     analyzer.onBandSelected = [this] (int band) { selectBand (band); };
@@ -83,16 +83,16 @@ EQAudioProcessorEditor::EQAudioProcessorEditor (EQAudioProcessor& p)
     setupKnob (outGain, outGainLabel, "Output");
     outGainAtt = std::make_unique<SliderAttachment> (apvts, ParamIDs::outGain, outGain);
 
-    setSize (1120, 880);
+    setSize (baseWidth, baseHeight);
 }
 
-void EQAudioProcessorEditor::registerForSelection (juce::Component& c, int band)
+void EditorContent::registerForSelection (juce::Component& c, int band)
 {
     c.getProperties().set ("band", band);
     c.addMouseListener (this, true);
 }
 
-void EQAudioProcessorEditor::mouseDown (const juce::MouseEvent& e)
+void EditorContent::mouseDown (const juce::MouseEvent& e)
 {
     // Bedienelement eines Bands (auch verschachtelte Teile wie der Textkasten eines Reglers)
     for (auto* c = e.eventComponent; c != nullptr && c != this; c = c->getParentComponent())
@@ -112,7 +112,7 @@ void EQAudioProcessorEditor::mouseDown (const juce::MouseEvent& e)
             selectBand (b);
 }
 
-void EQAudioProcessorEditor::selectBand (int band)
+void EditorContent::selectBand (int band)
 {
     if (band == selectedBand)
         return;
@@ -122,14 +122,14 @@ void EQAudioProcessorEditor::selectBand (int band)
     repaint();
 }
 
-EQAudioProcessorEditor::~EQAudioProcessorEditor()
+EditorContent::~EditorContent()
 {
     for (auto* p : typeParams)
         if (p != nullptr)
             p->removeListener (this);
 }
 
-void EQAudioProcessorEditor::updateBandEnablement (int band)
+void EditorContent::updateBandEnablement (int band)
 {
     auto& b = bands[(size_t) band];
     const int type  = juce::jmax (0, b.typeBox.getSelectedItemIndex());
@@ -153,7 +153,7 @@ void EQAudioProcessorEditor::updateBandEnablement (int band)
     b.q.setEnabled (! (cut && slopeOrders[(size_t) slope] == 1));
 }
 
-void EQAudioProcessorEditor::parameterGestureChanged (int parameterIndex, bool gestureIsStarting)
+void EditorContent::parameterGestureChanged (int parameterIndex, bool gestureIsStarting)
 {
     // Die ComboBox-Attachments setzen den Typ als komplette Geste (Beginn, Wert, Ende) auf dem
     // Message-Thread. Host-Automation und Preset-Laden erzeugen keine Gesten.
@@ -178,7 +178,7 @@ void EQAudioProcessorEditor::parameterGestureChanged (int parameterIndex, bool g
     }
 }
 
-void EQAudioProcessorEditor::handleUserTypeChange (int band, int oldType, int newType)
+void EditorContent::handleUserTypeChange (int band, int oldType, int newType)
 {
     // Ein Peak-Band hat typischerweise Q = 1.0. Als Cut-Filter wuerde das eine Resonanzspitze
     // von gut +1 dB ergeben, hoehere Q-Werte entsprechend mehr. Deshalb beim Wechsel auf einen
@@ -198,7 +198,7 @@ void EQAudioProcessorEditor::handleUserTypeChange (int band, int oldType, int ne
     }
 }
 
-void EQAudioProcessorEditor::setQ (int band, float q)
+void EditorContent::setQ (int band, float q)
 {
     if (auto* p = audioProcessor.apvts.getParameter (paramId (band, "q")))
     {
@@ -208,7 +208,7 @@ void EQAudioProcessorEditor::setQ (int band, float q)
     }
 }
 
-void EQAudioProcessorEditor::setupKnob (juce::Slider& slider, juce::Label& label, const juce::String& labelText)
+void EditorContent::setupKnob (juce::Slider& slider, juce::Label& label, const juce::String& labelText)
 {
     slider.setSliderStyle (juce::Slider::RotaryHorizontalVerticalDrag);
     slider.setTextBoxStyle (juce::Slider::TextBoxBelow, false, 80, 18);
@@ -219,7 +219,7 @@ void EQAudioProcessorEditor::setupKnob (juce::Slider& slider, juce::Label& label
     addAndMakeVisible (label);
 }
 
-void EQAudioProcessorEditor::paint (juce::Graphics& g)
+void EditorContent::paint (juce::Graphics& g)
 {
     g.fillAll (getLookAndFeel().findColour (juce::ResizableWindow::backgroundColourId));
 
@@ -260,7 +260,7 @@ void EQAudioProcessorEditor::paint (juce::Graphics& g)
     }
 }
 
-void EQAudioProcessorEditor::resized()
+void EditorContent::resized()
 {
     auto area = getLocalBounds().reduced (10);
     area.removeFromTop (30);
@@ -331,4 +331,39 @@ void EQAudioProcessorEditor::resized()
         layoutSmallCell (subRow.removeFromLeft (subRow.getWidth() / 2), b.attackLabel, b.attack);
         layoutSmallCell (subRow, b.releaseLabel, b.release);
     }
+}
+
+//==============================================================================
+EQAudioProcessorEditor::EQAudioProcessorEditor (EQAudioProcessor& p)
+    : AudioProcessorEditor (&p), audioProcessor (p), content (p)
+{
+    addAndMakeVisible (content);
+
+    constexpr int w = EditorContent::baseWidth;
+    constexpr int h = EditorContent::baseHeight;
+
+    // Groesse begrenzen und Seitenverhaeltnis festhalten, damit nichts verzerrt wird
+    setResizeLimits (juce::roundToInt (w * minScale), juce::roundToInt (h * minScale),
+                     juce::roundToInt (w * maxScale), juce::roundToInt (h * maxScale));
+    getConstrainer()->setFixedAspectRatio ((double) w / (double) h);
+    setResizable (true, true);   // true, true = DAW darf skalieren + Eckgriff unten rechts
+
+    // Gespeicherte Groesse wiederherstellen (0 = noch nie veraendert -> Grundgroesse)
+    const int savedWidth = audioProcessor.editorWidth.load();
+    const double scale = savedWidth > 0 ? juce::jlimit (minScale, maxScale, savedWidth / (double) w) : 1.0;
+
+    setSize (juce::roundToInt (w * scale), juce::roundToInt (h * scale));
+    restoringSize = false;
+}
+
+void EQAudioProcessorEditor::resized()
+{
+    // Die Oberflaeche bleibt intern immer 1120 x 880 gross und wird als Ganzes skaliert
+    const float scale = (float) getWidth() / (float) EditorContent::baseWidth;
+
+    content.setTransform (juce::AffineTransform::scale (scale));
+    content.setBounds (0, 0, EditorContent::baseWidth, EditorContent::baseHeight);
+
+    if (! restoringSize)
+        audioProcessor.editorWidth.store (getWidth());
 }

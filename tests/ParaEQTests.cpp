@@ -278,6 +278,57 @@ public:
                 proc.editorBeingDeleted (editor.get());
             }
         }
+
+        beginTest ("Fenstergroesse: skalierbar, begrenzt und im Projekt gespeichert");
+        {
+            EQAudioProcessor proc;
+            proc.setRateAndBufferSizeDetails (48000.0, 512);
+            proc.prepareToPlay (48000.0, 512);
+
+            {
+                std::unique_ptr<juce::AudioProcessorEditor> editor (proc.createEditorIfNeeded());
+                expect (editor->isResizable());
+                expectEquals (editor->getWidth(), 1120);   // Grundgroesse beim ersten Oeffnen
+                expectEquals (editor->getHeight(), 880);
+
+                // Vergroessern wie mit dem Eckgriff: Seitenverhaeltnis bleibt erhalten
+                editor->setBoundsConstrained ({ 0, 0, 1680, 1000 });
+                expectEquals (editor->getWidth(), 1680);
+                expectEquals (editor->getHeight(), 1320);
+
+                // Die Oberflaeche fuellt das ganze Fenster aus
+                auto* content = editor->getChildComponent (0);
+                expect (content != nullptr && content->getBoundsInParent() == editor->getLocalBounds());
+
+                // Grenzen: nicht kleiner als 60 %, nicht groesser als 200 %
+                editor->setBoundsConstrained ({ 0, 0, 100, 80 });
+                expectEquals (editor->getWidth(), 672);
+                editor->setBoundsConstrained ({ 0, 0, 5000, 4000 });
+                expectEquals (editor->getWidth(), 2240);
+
+                editor->setBoundsConstrained ({ 0, 0, 1400, 1100 });
+                expectEquals (editor->getWidth(), 1400);
+                proc.editorBeingDeleted (editor.get());
+            }
+
+            // Groesse wandert mit dem Projekt ...
+            juce::MemoryBlock state;
+            proc.getStateInformation (state);
+
+            EQAudioProcessor restored;
+            restored.setStateInformation (state.getData(), (int) state.getSize());
+            expectEquals (restored.editorWidth.load(), 1400);
+
+            // ... und das Fenster oeffnet wieder in dieser Groesse
+            std::unique_ptr<juce::AudioProcessorEditor> editor (restored.createEditorIfNeeded());
+            expectEquals (editor->getWidth(), 1400);
+            expectEquals (editor->getHeight(), 1100);
+
+            juce::Image img (juce::Image::ARGB, editor->getWidth(), editor->getHeight(), true);
+            juce::Graphics g (img);
+            editor->paintEntireComponent (g, false);
+            restored.editorBeingDeleted (editor.get());
+        }
     }
 };
 

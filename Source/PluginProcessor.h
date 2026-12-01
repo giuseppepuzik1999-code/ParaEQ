@@ -287,6 +287,10 @@ public:
 
     juce::AudioProcessorValueTreeState apvts;
 
+    // Breite des Plugin-Fensters in Pixeln (0 = Grundgroesse). Wird mit dem Projekt
+    // gespeichert, damit das Fenster beim naechsten Oeffnen wieder gleich gross ist.
+    std::atomic<int> editorWidth { 0 };
+
 private:
     static juce::AudioProcessorValueTreeState::ParameterLayout createLayout();
     void updateFilters();
