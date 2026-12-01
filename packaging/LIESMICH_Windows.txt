@@ -1,0 +1,17 @@
+ParaEQ fuer Windows (automatisch gebaut von GitHub Actions)
+==========================================================
+
+Inhalt:
+  VST3\ParaEQ.vst3          Das Plugin (ein Ordner, das ist richtig so)
+  Standalone\ParaEQ.exe     Eigenstaendige App zum schnellen Ausprobieren ohne DAW
+
+Installieren:
+  1. FL Studio schliessen.
+  2. Den kompletten Ordner "ParaEQ.vst3" nach
+        C:\Program Files\Common Files\VST3
+     kopieren (Windows fragt nach Administrator-Rechten: "Fortsetzen").
+     Eine alte ParaEQ.vst3 dort vorher ersetzen.
+  3. FL Studio starten > Options > Manage plugins > "Find installed plugins".
+
+Hinweis: Die Dateien sind nicht signiert. Falls Windows SmartScreen beim Start der
+Standalone-App warnt: "Weitere Informationen" > "Trotzdem ausfuehren".

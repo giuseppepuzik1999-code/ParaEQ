@@ -15,6 +15,16 @@ FetchContent_Declare(
 )
 FetchContent_MakeAvailable(JUCE)
 
+# Schalter (Standardwerte passen fuers Bauen zu Hause, die CI-Pipeline setzt sie anders)
+option(PARAEQ_COPY_PLUGIN "Plugin nach dem Bauen in den System-Plugin-Ordner kopieren" ON)
+option(PARAEQ_BUILD_TESTS "Automatische Tests mitbauen (ParaEQTests, laeuft mit ctest)" OFF)
+
+# Auf dem Mac zusaetzlich Audio Unit (fuer Logic, GarageBand)
+set(PARAEQ_FORMATS VST3 Standalone)
+if(APPLE)
+    list(APPEND PARAEQ_FORMATS AU)
+endif()
+
 juce_add_plugin(ParaEQ
     COMPANY_NAME "MeineFirma"
     IS_SYNTH FALSE
@@ -22,8 +32,8 @@ juce_add_plugin(ParaEQ
     NEEDS_MIDI_OUTPUT FALSE
     PLUGIN_MANUFACTURER_CODE Mfrm
     PLUGIN_CODE Eq06    # bewusst unveraendert: bestehende Projekte laden die neue Version
-    FORMATS VST3 Standalone
-    COPY_PLUGIN_AFTER_BUILD TRUE    # Windows: nach C:\Program Files\Common Files\VST3 (Admin-Rechte noetig)
+    FORMATS ${PARAEQ_FORMATS}
+    COPY_PLUGIN_AFTER_BUILD ${PARAEQ_COPY_PLUGIN}    # Windows: nach C:\Program Files\Common Files\VST3 (Admin-Rechte noetig)
     PRODUCT_NAME "ParaEQ")
 
 target_sources(ParaEQ PRIVATE
@@ -47,3 +57,8 @@ target_link_libraries(ParaEQ
         juce::juce_recommended_config_flags
         juce::juce_recommended_lto_flags
         juce::juce_recommended_warning_flags)
+
+if(PARAEQ_BUILD_TESTS)
+    enable_testing()
+    add_subdirectory(tests)
+endif()

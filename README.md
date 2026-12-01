@@ -206,6 +206,22 @@ Du willst eine Änderung erst **testen, bevor** du sie übernimmst? In GitHub De
 **„Current branch“** den Branch des PRs auswählen (er beginnt mit `claude/`), bauen und testen.
 Danach wieder auf **main** zurückschalten.
 
+### Fertige Dateien herunterladen (automatische Builds)
+
+Bei jedem Pull Request und jeder Änderung in main baut GitHub das Plugin automatisch für **Windows und
+macOS** und lässt die Tests laufen (das nennt sich „GitHub Actions“). So findest du die fertigen Dateien:
+
+1. Repo im Browser öffnen, oben auf den Reiter **„Actions“** klicken.
+2. Links **„Bauen und Testen“** wählen, dann den obersten Lauf anklicken
+   (grüner Haken ✓ = alles gebaut und Tests bestanden, rotes ✗ = Fehler).
+3. Ganz nach unten scrollen zu **„Artifacts“**. Dort liegen
+   `ParaEQ-<Version>-Windows-…` und `ParaEQ-<Version>-macOS-…` als ZIP zum Herunterladen.
+4. ZIP entpacken. Darin ist eine `LIESMICH.txt`, die erklärt, wohin die Dateien kopiert werden.
+
+Bei einem Pull Request geht es auch direkt: unten im PR bei den Checks auf **„Details“** klicken, dann
+oben links **„Summary“**. Die Downloads werden nach 14 Tagen automatisch gelöscht.
+Wenn ein Lauf rot ist, den Lauf anklicken: Dort steht, welcher Schritt fehlgeschlagen ist.
+
 ---
 
 ## 8. Andere Plattformen (Mac)
@@ -226,7 +242,9 @@ cmake --build build --config Release
 
 Das Plugin wird automatisch nach `~/Library/Audio/Plug-Ins/VST3/ParaEQ.vst3` kopiert, die Standalone-App
 liegt unter `build/ParaEQ_artefacts/Release/Standalone/ParaEQ.app`.
-(Hinweis: Es wird nur VST3 gebaut, kein AU. FL Studio für Mac kann VST3. Logic bräuchte AU.)
+Auf dem Mac wird zusätzlich eine **Audio Unit** (für Logic und GarageBand) gebaut und nach
+`~/Library/Audio/Plug-Ins/Components/ParaEQ.component` kopiert.
+Ohne eigenen Mac: fertige Mac-Dateien gibt es über die automatischen Builds (Abschnitt 7).
 
 ---
 
@@ -267,5 +285,19 @@ ParaEQ/
 └─ docs/                       Screenshots
 ```
 
-Formate: VST3 und Standalone. `PLUGIN_CODE Eq06` bleibt bewusst gleich, damit bestehende Projekte
+Formate: VST3 und Standalone (auf dem Mac zusätzlich AU). `PLUGIN_CODE Eq06` bleibt bewusst gleich, damit bestehende Projekte
 neue Versionen laden.
+
+**Tests und CI:** `tests/ParaEQTests.cpp` prüft den DSP-Code ohne DAW (Frequenzgang von Peak/Cut/Output,
+Dynamik, Stabilität mit zufälligen Einstellungen und Automation bei 44,1 bis 192 kHz, Mono, Speichern/Laden,
+Öffnen der Oberfläche). Lokal ausführen:
+
+```
+cmake -B build -DPARAEQ_BUILD_TESTS=ON -DPARAEQ_COPY_PLUGIN=OFF
+cmake --build build --config Release
+ctest --test-dir build -C Release --output-on-failure
+```
+
+`.github/workflows/build.yml` baut bei Push auf main, bei Pull Requests und von Hand („Run workflow“) auf
+Windows und macOS (Universal), führt die Tests, [pluginval](https://github.com/Tracktion/pluginval)
+(Strictness 5) und auf dem Mac `auval` aus und lädt die Ergebnisse als Artifacts hoch.
