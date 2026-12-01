@@ -1,0 +1,139 @@
+# CI-Pipeline fuer ParaEQ
+# Baut das Plugin bei jeder Aenderung auf Windows und macOS, laesst die Tests laufen
+# und stellt die fertigen Dateien als Download ("Artifacts") bereit.
+# Zu finden auf GitHub: Reiter "Actions" > Lauf anklicken > ganz unten "Artifacts".
+
+name: Bauen und Testen
+
+on:
+  push:
+    branches: [main]
+    paths-ignore: ['**.md', 'docs/**', 'Bauen.bat']   # reine Text-/Bild-Aenderungen brauchen keinen Build
+  pull_request:
+    paths-ignore: ['**.md', 'docs/**', 'Bauen.bat']
+  workflow_dispatch:   # Knopf "Run workflow" im Reiter Actions, zum Starten von Hand
+
+# Kommt eine neue Aenderung, bevor der alte Lauf fertig ist, wird der alte abgebrochen
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+env:
+  PLUGINVAL_VERSION: v1.0.4
+
+jobs:
+  build:
+    name: ${{ matrix.name }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false   # ein Fehler auf Windows bricht macOS nicht ab (und umgekehrt)
+      matrix:
+        include:
+          - name: Windows
+            os: windows-latest
+          - name: macOS
+            os: macos-latest
+
+    defaults:
+      run:
+        shell: bash
+
+    steps:
+      - name: Code holen
+        uses: actions/checkout@v4
+
+      - name: Version und JUCE-Version aus CMakeLists.txt lesen
+        id: info
+        run: |
+          echo "version=$(sed -n 's/^project(ParaEQ VERSION \([0-9.]*\)).*/\1/p' CMakeLists.txt)" >> "$GITHUB_OUTPUT"
+          echo "juce=$(sed -n 's/^ *GIT_TAG *\([^ ]*\).*/\1/p' CMakeLists.txt)" >> "$GITHUB_OUTPUT"
+          echo "short_sha=${GITHUB_SHA::7}" >> "$GITHUB_OUTPUT"
+
+      # JUCE (ca. 100 MB) wird nur einmal heruntergeladen und dann aus dem Cache genommen
+      - name: JUCE aus dem Cache holen
+        id: juce-cache
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/juce
+          key: juce-${{ steps.info.outputs.juce }}
+
+      - name: JUCE herunterladen
+        if: steps.juce-cache.outputs.cache-hit != 'true'
+        run: git clone --depth 1 --branch "${{ steps.info.outputs.juce }}" https://github.com/juce-framework/JUCE.git "$RUNNER_TEMP/juce"
+
+      - name: Konfigurieren
+        run: |
+          JUCE_DIR="$RUNNER_TEMP/juce"
+          if command -v cygpath > /dev/null; then JUCE_DIR="$(cygpath -m "$JUCE_DIR")"; fi
+          EXTRA=()
+          # Mac: Universal-Version, laeuft auf Apple Silicon und Intel
+          if [ "$RUNNER_OS" = "macOS" ]; then EXTRA=(-DCMAKE_OSX_ARCHITECTURES="arm64;x86_64"); fi
+          cmake -B build \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DFETCHCONTENT_SOURCE_DIR_JUCE="$JUCE_DIR" \
+            -DPARAEQ_COPY_PLUGIN=OFF \
+            -DPARAEQ_BUILD_TESTS=ON \
+            "${EXTRA[@]}"
+
+      - name: Bauen
+        run: cmake --build build --config Release --parallel 4
+
+      - name: Tests (ParaEQTests)
+        run: ctest --test-dir build -C Release --output-on-failure
+
+      # pluginval laedt das Plugin wie eine DAW und prueft es gruendlich
+      # (Parameter, Speichern/Laden, Oberflaeche, verschiedene Samplerates, ...)
+      - name: pluginval (VST3 pruefen)
+        run: |
+          if [ "$RUNNER_OS" = "Windows" ]; then ZIP=pluginval_Windows.zip; EXE=./pluginval.exe
+          else ZIP=pluginval_macOS.zip; EXE=./pluginval.app/Contents/MacOS/pluginval; fi
+          curl -sSfL -o pluginval.zip "https://github.com/Tracktion/pluginval/releases/download/$PLUGINVAL_VERSION/$ZIP"
+          unzip -q pluginval.zip
+          "$EXE" --strictness-level 5 --output-dir pluginval-logs \
+            --validate "build/ParaEQ_artefacts/Release/VST3/ParaEQ.vst3"
+
+      - name: auval (Audio Unit pruefen)
+        if: runner.os == 'macOS'
+        run: |
+          mkdir -p ~/Library/Audio/Plug-Ins/Components
+          cp -R build/ParaEQ_artefacts/Release/AU/ParaEQ.component ~/Library/Audio/Plug-Ins/Components/
+          killall -9 AudioComponentRegistrar 2>/dev/null || true
+          auval -a | grep -i paraeq || true
+          auval -v aufx Eq06 Mfrm
+
+      - name: Dateien zusammenpacken
+        run: |
+          A=build/ParaEQ_artefacts/Release
+          mkdir -p dist/VST3 dist/Standalone
+          cp -R "$A/VST3/ParaEQ.vst3" dist/VST3/
+          if [ "$RUNNER_OS" = "Windows" ]; then
+            cp "$A/Standalone/ParaEQ.exe" dist/Standalone/
+            cp packaging/LIESMICH_Windows.txt dist/LIESMICH.txt
+          else
+            mkdir -p dist/AU
+            cp -R "$A/AU/ParaEQ.component" dist/AU/
+            cp -R "$A/Standalone/ParaEQ.app" dist/Standalone/
+            cp packaging/LIESMICH_macOS.txt dist/LIESMICH.txt
+            # Mac-Programme sind Ordner mit Sonderrechten: mit ditto packen, damit nichts verloren geht
+            ditto -c -k --keepParent dist "ParaEQ-${{ steps.info.outputs.version }}-macOS.zip"
+            rm -rf dist && mkdir dist && mv ParaEQ-*-macOS.zip dist/
+          fi
+
+      - name: Als Artifact hochladen
+        uses: actions/upload-artifact@v4
+        with:
+          name: ParaEQ-${{ steps.info.outputs.version }}-${{ matrix.name }}-${{ steps.info.outputs.short_sha }}
+          path: dist/
+          retention-days: 14   # danach loescht GitHub die Dateien automatisch (spart Speicherplatz)
+
+      - name: pluginval-Protokoll hochladen (nur bei Fehler)
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: pluginval-log-${{ matrix.name }}
+          path: pluginval-logs/
+          if-no-files-found: ignore
