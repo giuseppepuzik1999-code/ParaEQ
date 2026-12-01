@@ -527,7 +527,9 @@ void AnalyzerComponent::paint (juce::Graphics& g)
             g.setColour (bandColour (b));
             g.fillRoundedRectangle (pos.x - 7.0f, yNow - 1.5f, 14.0f, 3.0f, 1.5f);
 
-            drawThreshold (g, b, pos);
+            // Threshold-Anzeige nur fuer das ausgewaehlte Band, sonst wird es bei mehreren Baendern unuebersichtlich
+            if (b == selectedBand)
+                drawThreshold (g, b, pos);
         }
 
         g.setColour (bandColour (b).withAlpha (alpha));
@@ -844,6 +846,24 @@ void AnalyzerComponent::mouseUp (const juce::MouseEvent& e)
     gainGestureActive = false;
     hoverBand = findBandAt (e.position);
     hoverLegend = hoverBand < 0 ? findLegendAt (e.position) : (int) legendNone;
+}
+
+void AnalyzerComponent::mouseDoubleClick (const juce::MouseEvent& e)
+{
+    // Doppelklick auf einen Punkt: Band ein-/ausschalten
+    const int band = findBandAt (e.position);
+
+    if (band < 0)
+        return;
+
+    if (auto* p = getParam (band, "on"))
+    {
+        p->beginChangeGesture();
+        p->setValueNotifyingHost (p->getValue() >= 0.5f ? 0.0f : 1.0f);
+        p->endChangeGesture();
+    }
+
+    setSelectedBand (band);
 }
 
 void AnalyzerComponent::mouseWheelMove (const juce::MouseEvent& e, const juce::MouseWheelDetails& wheel)
