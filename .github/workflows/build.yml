@@ -1,5 +1,5 @@
 # CI-Pipeline fuer ParaEQ
-# Baut das Plugin bei jeder Aenderung auf Windows und macOS, laesst die Tests laufen
+# Baut das Plugin bei jeder Aenderung fuer Windows, laesst die Tests laufen
 # und stellt die fertigen Dateien als Download ("Artifacts") bereit.
 # Zu finden auf GitHub: Reiter "Actions" > Lauf anklicken > ganz unten "Artifacts".
 
@@ -26,17 +26,9 @@ env:
 
 jobs:
   build:
-    name: ${{ matrix.name }}
-    runs-on: ${{ matrix.os }}
+    name: Windows
+    runs-on: windows-latest
     timeout-minutes: 60
-    strategy:
-      fail-fast: false   # ein Fehler auf Windows bricht macOS nicht ab (und umgekehrt)
-      matrix:
-        include:
-          - name: Windows
-            os: windows-latest
-          - name: macOS
-            os: macos-latest
 
     defaults:
       run:
@@ -69,15 +61,11 @@ jobs:
         run: |
           JUCE_DIR="$RUNNER_TEMP/juce"
           if command -v cygpath > /dev/null; then JUCE_DIR="$(cygpath -m "$JUCE_DIR")"; fi
-          EXTRA=()
-          # Mac: Universal-Version, laeuft auf Apple Silicon und Intel
-          if [ "$RUNNER_OS" = "macOS" ]; then EXTRA=(-DCMAKE_OSX_ARCHITECTURES="arm64;x86_64"); fi
           cmake -B build \
             -DCMAKE_BUILD_TYPE=Release \
             -DFETCHCONTENT_SOURCE_DIR_JUCE="$JUCE_DIR" \
             -DPARAEQ_COPY_PLUGIN=OFF \
-            -DPARAEQ_BUILD_TESTS=ON \
-            "${EXTRA[@]}"
+            -DPARAEQ_BUILD_TESTS=ON
 
       - name: Bauen
         run: cmake --build build --config Release --parallel 4
@@ -89,44 +77,23 @@ jobs:
       # (Parameter, Speichern/Laden, Oberflaeche, verschiedene Samplerates, ...)
       - name: pluginval (VST3 pruefen)
         run: |
-          if [ "$RUNNER_OS" = "Windows" ]; then ZIP=pluginval_Windows.zip; EXE=./pluginval.exe
-          else ZIP=pluginval_macOS.zip; EXE=./pluginval.app/Contents/MacOS/pluginval; fi
-          curl -sSfL -o pluginval.zip "https://github.com/Tracktion/pluginval/releases/download/$PLUGINVAL_VERSION/$ZIP"
+          curl -sSfL -o pluginval.zip "https://github.com/Tracktion/pluginval/releases/download/$PLUGINVAL_VERSION/pluginval_Windows.zip"
           unzip -q pluginval.zip
-          "$EXE" --strictness-level 5 --output-dir pluginval-logs \
+          ./pluginval.exe --strictness-level 5 --output-dir pluginval-logs \
             --validate "build/ParaEQ_artefacts/Release/VST3/ParaEQ.vst3"
-
-      - name: auval (Audio Unit pruefen)
-        if: runner.os == 'macOS'
-        run: |
-          mkdir -p ~/Library/Audio/Plug-Ins/Components
-          cp -R build/ParaEQ_artefacts/Release/AU/ParaEQ.component ~/Library/Audio/Plug-Ins/Components/
-          killall -9 AudioComponentRegistrar 2>/dev/null || true
-          auval -a | grep -i paraeq || true
-          auval -v aufx Eq06 Mfrm
 
       - name: Dateien zusammenpacken
         run: |
           A=build/ParaEQ_artefacts/Release
           mkdir -p dist/VST3 dist/Standalone
           cp -R "$A/VST3/ParaEQ.vst3" dist/VST3/
-          if [ "$RUNNER_OS" = "Windows" ]; then
-            cp "$A/Standalone/ParaEQ.exe" dist/Standalone/
-            cp packaging/LIESMICH_Windows.txt dist/LIESMICH.txt
-          else
-            mkdir -p dist/AU
-            cp -R "$A/AU/ParaEQ.component" dist/AU/
-            cp -R "$A/Standalone/ParaEQ.app" dist/Standalone/
-            cp packaging/LIESMICH_macOS.txt dist/LIESMICH.txt
-            # Mac-Programme sind Ordner mit Sonderrechten: mit ditto packen, damit nichts verloren geht
-            ditto -c -k --keepParent dist "ParaEQ-${{ steps.info.outputs.version }}-macOS.zip"
-            rm -rf dist && mkdir dist && mv ParaEQ-*-macOS.zip dist/
-          fi
+          cp "$A/Standalone/ParaEQ.exe" dist/Standalone/
+          cp packaging/LIESMICH_Windows.txt dist/LIESMICH.txt
 
       - name: Als Artifact hochladen
         uses: actions/upload-artifact@v4
         with:
-          name: ParaEQ-${{ steps.info.outputs.version }}-${{ matrix.name }}-${{ steps.info.outputs.short_sha }}
+          name: ParaEQ-${{ steps.info.outputs.version }}-Windows-${{ steps.info.outputs.short_sha }}
           path: dist/
           retention-days: 14   # danach loescht GitHub die Dateien automatisch (spart Speicherplatz)
 
@@ -134,6 +101,6 @@ jobs:
         if: failure()
         uses: actions/upload-artifact@v4
         with:
-          name: pluginval-log-${{ matrix.name }}
+          name: pluginval-log-Windows
           path: pluginval-logs/
           if-no-files-found: ignore

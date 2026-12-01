@@ -224,14 +224,14 @@ Danach wieder auf **main** zurückschalten.
 
 ### Fertige Dateien herunterladen (automatische Builds)
 
-Bei jedem Pull Request und jeder Änderung in main baut GitHub das Plugin automatisch für **Windows und
-macOS** und lässt die Tests laufen (das nennt sich „GitHub Actions“). So findest du die fertigen Dateien:
+Bei jedem Pull Request und jeder Änderung in main baut GitHub das Plugin automatisch für **Windows**
+und lässt die Tests laufen (das nennt sich „GitHub Actions“). So findest du die fertigen Dateien:
 
 1. Repo im Browser öffnen, oben auf den Reiter **„Actions“** klicken.
 2. Links **„Bauen und Testen“** wählen, dann den obersten Lauf anklicken
    (grüner Haken ✓ = alles gebaut und Tests bestanden, rotes ✗ = Fehler).
 3. Ganz nach unten scrollen zu **„Artifacts“**. Dort liegen
-   `ParaEQ-<Version>-Windows-…` und `ParaEQ-<Version>-macOS-…` als ZIP zum Herunterladen.
+   `ParaEQ-<Version>-Windows-…` als ZIP zum Herunterladen.
 4. ZIP entpacken. Darin ist eine `LIESMICH.txt`, die erklärt, wohin die Dateien kopiert werden.
 
 Bei einem Pull Request geht es auch direkt: unten im PR bei den Checks auf **„Details“** klicken, dann
@@ -260,7 +260,6 @@ Das Plugin wird automatisch nach `~/Library/Audio/Plug-Ins/VST3/ParaEQ.vst3` kop
 liegt unter `build/ParaEQ_artefacts/Release/Standalone/ParaEQ.app`.
 Auf dem Mac wird zusätzlich eine **Audio Unit** (für Logic und GarageBand) gebaut und nach
 `~/Library/Audio/Plug-Ins/Components/ParaEQ.component` kopiert.
-Ohne eigenen Mac: fertige Mac-Dateien gibt es über die automatischen Builds (Abschnitt 7).
 
 ---
 
@@ -317,5 +316,5 @@ ctest --test-dir build -C Release --output-on-failure
 ```
 
 `.github/workflows/build.yml` baut bei Push auf main, bei Pull Requests und von Hand („Run workflow“) auf
-Windows und macOS (Universal), führt die Tests, [pluginval](https://github.com/Tracktion/pluginval)
-(Strictness 5) und auf dem Mac `auval` aus und lädt die Ergebnisse als Artifacts hoch.
+Windows, führt die Tests und [pluginval](https://github.com/Tracktion/pluginval)
+(Strictness 5) aus und lädt die Ergebnisse als Artifacts hoch.
