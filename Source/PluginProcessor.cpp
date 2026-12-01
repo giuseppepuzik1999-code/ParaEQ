@@ -528,6 +528,10 @@ void EQAudioProcessor::getStateInformation (juce::MemoryBlock& destData)
 {
     auto state = apvts.copyState();
     std::unique_ptr<juce::XmlElement> xml (state.createXml());
+
+    if (const int w = editorWidth.load(); w > 0)
+        xml->setAttribute ("editorWidth", w);
+
     copyXmlToBinary (*xml, destData);
 }
 
@@ -536,7 +540,14 @@ void EQAudioProcessor::setStateInformation (const void* data, int sizeInBytes)
     std::unique_ptr<juce::XmlElement> xml (getXmlFromBinary (data, sizeInBytes));
 
     if (xml != nullptr && xml->hasTagName (apvts.state.getType()))
+    {
+        // Fenstergroesse gehoert nicht zu den Parametern -> vor dem Laden herausnehmen
+        // (alte Projekte ohne diesen Eintrag oeffnen in der Grundgroesse)
+        editorWidth.store (xml->getIntAttribute ("editorWidth", 0));
+        xml->removeAttribute ("editorWidth");
+
         apvts.replaceState (juce::ValueTree::fromXml (*xml));
+    }
 }
 
 juce::AudioProcessor* JUCE_CALLTYPE createPluginFilter()

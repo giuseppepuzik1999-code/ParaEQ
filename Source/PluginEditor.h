@@ -5,12 +5,18 @@
 #include <array>
 #include <memory>
 
-class EQAudioProcessorEditor : public juce::AudioProcessorEditor,
-                               private juce::AudioProcessorParameter::Listener
+// Die gesamte Oberflaeche in ihrer Grundgroesse (baseWidth x baseHeight).
+// Das eigentliche Plugin-Fenster (EQAudioProcessorEditor unten) vergroessert oder
+// verkleinert sie als Ganzes, dadurch skalieren alle Elemente inklusive Schrift mit.
+class EditorContent : public juce::Component,
+                      private juce::AudioProcessorParameter::Listener
 {
 public:
-    explicit EQAudioProcessorEditor (EQAudioProcessor&);
-    ~EQAudioProcessorEditor() override;
+    static constexpr int baseWidth  = 1120;
+    static constexpr int baseHeight = 880;
+
+    explicit EditorContent (EQAudioProcessor&);
+    ~EditorContent() override;
 
     void paint (juce::Graphics&) override;
     void resized() override;
@@ -63,6 +69,28 @@ private:
 
     // Attachments zuletzt deklarieren, damit sie vor den Bedienelementen zerstoert werden
     std::unique_ptr<SliderAttachment> outGainAtt;
+
+    JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR (EditorContent)
+};
+
+//==============================================================================
+// Das Plugin-Fenster: in der Groesse veraenderbar (Ziehen an der rechten unteren Ecke
+// oder am Fensterrand der DAW). Das Seitenverhaeltnis bleibt fest, die Groesse wird im
+// Projekt gespeichert und beim naechsten Oeffnen wiederhergestellt.
+class EQAudioProcessorEditor : public juce::AudioProcessorEditor
+{
+public:
+    static constexpr double minScale = 0.6;   // kleinste Groesse: 60 %
+    static constexpr double maxScale = 2.0;   // groesste Groesse: 200 %
+
+    explicit EQAudioProcessorEditor (EQAudioProcessor&);
+
+    void resized() override;
+
+private:
+    EQAudioProcessor& audioProcessor;
+    EditorContent content;
+    bool restoringSize = true;
 
     JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR (EQAudioProcessorEditor)
 };
