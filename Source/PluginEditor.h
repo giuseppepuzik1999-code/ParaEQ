@@ -4,6 +4,7 @@
 #include "AnalyzerComponent.h"
 #include "InstanceBar.h"
 #include "InstanceOverview.h"
+#include "StageTabs.h"
 #include <array>
 #include <functional>
 #include <memory>
@@ -14,6 +15,7 @@
 //
 // Aufbau des Bandbereichs unter dem Analyzer:
 //   [Low Cut] [Band | Band | Band | ... | + Band] [High Cut] [Output]
+// Ueber dem Analyzer liegen die Reiter der EQs in Reihe (StageTabs, gehoeren zum Fenster).
 // Die Baender liegen in einem waagerecht scrollbaren Bereich, damit auch viele Baender Platz haben.
 class EditorContent : public juce::Component,
                       private juce::Timer
@@ -21,8 +23,10 @@ class EditorContent : public juce::Component,
 public:
     static constexpr int baseWidth  = 1120;
     static constexpr int baseHeight = 880;
+    static constexpr int tabsTop = 40, tabsHeight = 30;   // Bereich der EQ-Reiter
 
-    explicit EditorContent (EQAudioProcessor&);
+    // stage = welcher der EQs in Reihe angezeigt wird (0 = EQ 1)
+    EditorContent (EQAudioProcessor&, int stage);
     ~EditorContent() override;
 
     void paint (juce::Graphics&) override;
@@ -69,6 +73,7 @@ private:
     void addBandFromButton();
 
     EQAudioProcessor& audioProcessor;
+    const int stage;
 
     AnalyzerComponent analyzer;
     std::array<BandUI, numSlots> bands;
@@ -111,15 +116,19 @@ public:
     void resized() override;
 
 private:
-    // Oberflaeche fuer eine (eigene oder andere) Instanz neu aufbauen
+    // Oberflaeche fuer eine (eigene oder andere) Instanz neu aufbauen.
+    // Gezeigt wird der EQ, der bei der Instanz zuletzt offen war (editorStage).
     void showInstance (EQAudioProcessor&);
+    void showStage (int stage);
     void setOverviewShown (bool);
     void instanceAboutToBeRemoved (EQAudioProcessor&) override;
 
     EQAudioProcessor& audioProcessor;          // die eigene Instanz (Fenstergroesse usw.)
     EQAudioProcessor* viewed = nullptr;        // die gerade angezeigte Instanz
+    int viewedStage = -1;                      // der gerade angezeigte EQ dieser Instanz
     std::unique_ptr<EditorContent> content;
     InstanceBar instanceBar;
+    StageTabs stageTabs;         // Reiter fuer die EQs in Reihe
     InstanceOverview overview;   // Vergleich aller Instanzen, liegt bei Bedarf ueber der Oberflaeche
     juce::TooltipWindow tooltips { this, 500 };   // Hinweise beim Ueberfahren mit der Maus
     bool restoringSize = true;

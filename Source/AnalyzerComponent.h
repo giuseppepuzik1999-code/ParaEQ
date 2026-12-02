@@ -23,7 +23,8 @@ class AnalyzerComponent : public juce::Component,
                           private juce::Timer
 {
 public:
-    explicit AnalyzerComponent (EQAudioProcessor&);
+    // stage = welcher EQ (0 = EQ 1) angezeigt und bearbeitet wird
+    AnalyzerComponent (EQAudioProcessor&, int stage);
     ~AnalyzerComponent() override;
 
     void paint (juce::Graphics&) override;
@@ -111,6 +112,7 @@ private:
     juce::RangedAudioParameter* getParam (int band, const char* suffix) const;
 
     EQAudioProcessor& audioProcessor;
+    const int stage;
     std::atomic<float>* rtaPre  = nullptr;
     std::atomic<float>* rtaPost = nullptr;
     std::atomic<float>* viewLinear = nullptr;

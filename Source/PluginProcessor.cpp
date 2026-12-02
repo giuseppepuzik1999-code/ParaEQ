@@ -144,36 +144,71 @@ EQAudioProcessor::EQAudioProcessor()
     : AudioProcessor (BusesProperties()
                           .withInput  ("Input",  juce::AudioChannelSet::stereo(), true)
                           .withOutput ("Output", juce::AudioChannelSet::stereo(), true)),
-      apvts (*this, nullptr, "PARAMETERS", createLayout()),
-      spectral (std::make_unique<SpectralDynamics>())
+      apvts (*this, nullptr, "PARAMETERS", createLayout())
 {
-    for (int b = 0; b < numSlots; ++b)
+    for (int k = 0; k < maxEqStages; ++k)
     {
-        auto& p = params[(size_t) b];
-        p.on    = apvts.getRawParameterValue (paramId (b, "on"));
-        p.slope = apvts.getRawParameterValue (paramId (b, "slope"));
-        p.freq  = apvts.getRawParameterValue (paramId (b, "freq"));
-        p.q     = apvts.getRawParameterValue (paramId (b, "q"));
+        auto& st = *(stages[(size_t) k] = std::make_unique<Stage>());
+        st.spectral = std::make_unique<SpectralDynamics>();
+        st.onParam = apvts.getRawParameterValue (stageOnId (k));
 
-        // Low Cut / High Cut haben nur on, freq, slope, q
-        if (! isCutSlot (b))
+        for (int b = 0; b < numSlots; ++b)
         {
-            p.used  = apvts.getRawParameterValue (paramId (b, "used"));
-            p.type  = apvts.getRawParameterValue (paramId (b, "type"));
-            p.gain  = apvts.getRawParameterValue (paramId (b, "gain"));
-            p.thresh = apvts.getRawParameterValue (paramId (b, "thresh"));
-            p.range  = apvts.getRawParameterValue (paramId (b, "range"));
-            p.attack  = apvts.getRawParameterValue (paramId (b, "attack"));
-            p.release = apvts.getRawParameterValue (paramId (b, "release"));
-            p.spectral = apvts.getRawParameterValue (paramId (b, "spectral"));
-        }
+            auto& p = st.params[(size_t) b];
+            p.on    = apvts.getRawParameterValue (paramId (k, b, "on"));
+            p.slope = apvts.getRawParameterValue (paramId (k, b, "slope"));
+            p.freq  = apvts.getRawParameterValue (paramId (k, b, "freq"));
+            p.q     = apvts.getRawParameterValue (paramId (k, b, "q"));
 
-        levelDisplay[(size_t) b].store (-100.0f);   // noch kein Signal erkannt
+            // Low Cut / High Cut haben nur on, freq, slope, q
+            if (! isCutSlot (b))
+            {
+                p.used  = apvts.getRawParameterValue (paramId (k, b, "used"));
+                p.type  = apvts.getRawParameterValue (paramId (k, b, "type"));
+                p.gain  = apvts.getRawParameterValue (paramId (k, b, "gain"));
+                p.thresh = apvts.getRawParameterValue (paramId (k, b, "thresh"));
+                p.range  = apvts.getRawParameterValue (paramId (k, b, "range"));
+                p.attack  = apvts.getRawParameterValue (paramId (k, b, "attack"));
+                p.release = apvts.getRawParameterValue (paramId (k, b, "release"));
+                p.spectral = apvts.getRawParameterValue (paramId (k, b, "spectral"));
+            }
+
+            st.levelDisplay[(size_t) b].store (-100.0f);   // noch kein Signal erkannt
+        }
+    }
+
+    // Parameterlisten pro EQ in gleicher Reihenfolge (Kopieren/Verschieben von EQs).
+    // Die Parameter von EQ 1 haben kein Praefix, deshalb wird ueber die IDs von EQ 1 gegangen
+    // und fuer EQ 2.. das Praefix davorgesetzt.
+    for (auto* param : getParameters())
+    {
+        auto* rp = dynamic_cast<juce::RangedAudioParameter*> (param);
+
+        if (rp == nullptr)
+            continue;
+
+        const auto id = rp->getParameterID();
+        const bool belongsToStage1 = id == stageOnId (0) || id.startsWith ("lc_") || id.startsWith ("hc_")
+                                  || (id.startsWith ("b") && id.containsChar ('_'));
+
+        if (! belongsToStage1)
+            continue;
+
+        for (int k = 0; k < maxEqStages; ++k)
+        {
+            const auto stageId = (id == stageOnId (0)) ? stageOnId (k) : stagePrefix (k) + id;
+
+            if (auto* sp = apvts.getParameter (stageId))
+                stages[(size_t) k]->allParams.push_back (sp);
+            else
+                jassertfalse;
+        }
     }
 
     outGainParam   = apvts.getRawParameterValue (ParamIDs::outGain);
     rtaPreParam    = apvts.getRawParameterValue (ParamIDs::rtaPre);
     rtaPostParam   = apvts.getRawParameterValue (ParamIDs::rtaPost);
+    eqCountParam   = apvts.getRawParameterValue (ParamIDs::eqCount);
 
     InstanceRegistry::get().add (*this);   // fuer das Instanzen-Menue
 }
@@ -190,130 +225,144 @@ juce::AudioProcessorValueTreeState::ParameterLayout EQAudioProcessor::createLayo
     auto qAttributes = AudioParameterFloatAttributes()
                            .withStringFromValueFunction ([] (float v, int) { return String (v, 2); });
 
-    for (int b = 0; b < maxBands; ++b)
+    // Anzahl der EQs in Reihe (Standard: einer)
+    layout.add (std::make_unique<AudioParameterInt> (
+        ParameterID { ParamIDs::eqCount, 1 }, "EQ Count", 1, maxEqStages, 1));
+
+    for (int k = 0; k < maxEqStages; ++k)
     {
-        const String name = "Band " + String (b + 1);
-        const int defaultType = defaultTypeForBand (b);
-
-        // Band vorhanden? (Hinzufuegen/Entfernen in der Oberflaeche)
-        layout.add (std::make_unique<AudioParameterBool> (
-            ParameterID { paramId (b, "used"), 1 }, name + " Used", b < defaultNumBands));
+        // EQ 1 heisst in der Automation weiter "Band 1 Gain" usw., ab EQ 2 mit "EQ2 " davor
+        const String stageLabel = k == 0 ? String() : "EQ" + String (k + 1) + " ";
 
         layout.add (std::make_unique<AudioParameterBool> (
-            ParameterID { paramId (b, "on"), 1 }, name + " On", true));
+            ParameterID { stageOnId (k), 1 }, "EQ" + String (k + 1) + " On", true));
 
-        layout.add (std::make_unique<AudioParameterChoice> (
-            ParameterID { paramId (b, "type"), 1 }, name + " Type", bandTypeNames(), defaultType));
-
-        layout.add (std::make_unique<AudioParameterChoice> (
-            ParameterID { paramId (b, "slope"), 1 }, name + " Slope", slopeNames(), 1));
-
-        layout.add (std::make_unique<AudioParameterFloat> (
-            ParameterID { paramId (b, "freq"), 1 },
-            name + " Freq",
-            NormalisableRange<float> (20.0f, 20000.0f, 0.01f, 0.3f),
-            defaultFreqForBand (b),
-            freqAttributes));
-
-        layout.add (std::make_unique<AudioParameterFloat> (
-            ParameterID { paramId (b, "gain"), 1 },
-            name + " Gain",
-            NormalisableRange<float> (-18.0f, 18.0f, 0.1f),
-            0.0f,
-            AudioParameterFloatAttributes()
-                .withLabel ("dB")
-                .withStringFromValueFunction ([] (float v, int) { return String (v, 1) + " dB"; })));
-
-        layout.add (std::make_unique<AudioParameterFloat> (
-            ParameterID { paramId (b, "q"), 1 },
-            name + " Q",
-            NormalisableRange<float> (0.1f, 10.0f, 0.01f, 0.5f),
-            defaultType == typePeak ? 1.0f : flatCutQ,
-            qAttributes));
-
-        // Dynamik: ueberschreitet der Pegel im Band den Threshold, aendert sich der Gain
-        // um bis zu "Range" dB (negativ = absenken, positiv = anheben, 0 = aus)
-        layout.add (std::make_unique<AudioParameterFloat> (
-            ParameterID { paramId (b, "thresh"), 1 },
-            name + " Threshold",
-            NormalisableRange<float> (Dynamics::minThreshDb, Dynamics::maxThreshDb, 0.1f),
-            0.0f,
-            AudioParameterFloatAttributes()
-                .withLabel ("dB")
-                .withStringFromValueFunction ([] (float v, int) { return String (v, 1) + " dB"; })));
-
-        layout.add (std::make_unique<AudioParameterFloat> (
-            ParameterID { paramId (b, "range"), 1 },
-            name + " Range",
-            NormalisableRange<float> (-Dynamics::maxRangeDb, Dynamics::maxRangeDb, 0.1f),
-            0.0f,
-            AudioParameterFloatAttributes()
-                .withLabel ("dB")
-                .withStringFromValueFunction ([] (float v, int)
-                {
-                    if (std::abs (v) < 0.05f)
-                        return String ("Off");
-
-                    return (v > 0.0f ? "+" : "") + String (v, 1) + " dB";
-                })));
-
-        // Zeitkonstanten der Pegelerkennung (in der Oberflaeche unter Thresh)
-        auto msText = [] (float v, int)
+        for (int b = 0; b < maxBands; ++b)
         {
-            if (v >= 1000.0f) return String (v / 1000.0f, 2) + " s";
-            if (v < 10.0f)    return String (v, 1) + " ms";
-            return String (roundToInt (v)) + " ms";
-        };
+            const String name = stageLabel + "Band " + String (b + 1);
+            const int defaultType = defaultTypeForBand (b);
 
-        NormalisableRange<float> attackRange (Dynamics::minAttackMs, Dynamics::maxAttackMs, 0.01f);
-        attackRange.setSkewForCentre (5.0f);
+            // Band vorhanden? (Hinzufuegen/Entfernen in der Oberflaeche)
+            layout.add (std::make_unique<AudioParameterBool> (
+                ParameterID { paramId (k, b, "used"), 1 }, name + " Used", b < defaultNumBands));
 
-        NormalisableRange<float> releaseRange (Dynamics::minReleaseMs, Dynamics::maxReleaseMs, 0.1f);
-        releaseRange.setSkewForCentre (100.0f);
+            layout.add (std::make_unique<AudioParameterBool> (
+                ParameterID { paramId (k, b, "on"), 1 }, name + " On", true));
 
-        layout.add (std::make_unique<AudioParameterFloat> (
-            ParameterID { paramId (b, "attack"), 1 },
-            name + " Attack", attackRange, Dynamics::defaultAttackMs,
-            AudioParameterFloatAttributes().withLabel ("ms").withStringFromValueFunction (msText)));
+            layout.add (std::make_unique<AudioParameterChoice> (
+                ParameterID { paramId (k, b, "type"), 1 }, name + " Type", bandTypeNames(), defaultType));
 
-        layout.add (std::make_unique<AudioParameterFloat> (
-            ParameterID { paramId (b, "release"), 1 },
-            name + " Release", releaseRange, Dynamics::defaultReleaseMs,
-            AudioParameterFloatAttributes().withLabel ("ms").withStringFromValueFunction (msText)));
+            layout.add (std::make_unique<AudioParameterChoice> (
+                ParameterID { paramId (k, b, "slope"), 1 }, name + " Slope", slopeNames(), 1));
 
-        // Spectral-Modus: statt des ganzen Bands werden nur die einzelnen Frequenzen im Band
-        // geregelt, die den Threshold ueberschreiten (FFT-basiert, bringt etwas Latenz)
-        layout.add (std::make_unique<AudioParameterBool> (
-            ParameterID { paramId (b, "spectral"), 1 }, name + " Spectral", false));
-    }
+            layout.add (std::make_unique<AudioParameterFloat> (
+                ParameterID { paramId (k, b, "freq"), 1 },
+                name + " Freq",
+                NormalisableRange<float> (20.0f, 20000.0f, 0.01f, 0.3f),
+                defaultFreqForBand (b),
+                freqAttributes));
 
-    // Feste Filter: Low Cut (Hochpass) und High Cut (Tiefpass). Die Startfrequenzen (20 Hz / 20 kHz)
-    // sind so gewaehlt, dass beide beim Einfuegen des Plugins praktisch nichts veraendern.
-    for (int slot : { lowCutSlot, highCutSlot })
-    {
-        const bool low = (slot == lowCutSlot);
-        const String name = low ? "Low Cut" : "High Cut";
+            layout.add (std::make_unique<AudioParameterFloat> (
+                ParameterID { paramId (k, b, "gain"), 1 },
+                name + " Gain",
+                NormalisableRange<float> (-18.0f, 18.0f, 0.1f),
+                0.0f,
+                AudioParameterFloatAttributes()
+                    .withLabel ("dB")
+                    .withStringFromValueFunction ([] (float v, int) { return String (v, 1) + " dB"; })));
 
-        layout.add (std::make_unique<AudioParameterBool> (
-            ParameterID { paramId (slot, "on"), 1 }, name + " On", true));
+            layout.add (std::make_unique<AudioParameterFloat> (
+                ParameterID { paramId (k, b, "q"), 1 },
+                name + " Q",
+                NormalisableRange<float> (0.1f, 10.0f, 0.01f, 0.5f),
+                defaultType == typePeak ? 1.0f : flatCutQ,
+                qAttributes));
 
-        layout.add (std::make_unique<AudioParameterChoice> (
-            ParameterID { paramId (slot, "slope"), 1 }, name + " Slope", slopeNames(), 1));
+            // Dynamik: ueberschreitet der Pegel im Band den Threshold, aendert sich der Gain
+            // um bis zu "Range" dB (negativ = absenken, positiv = anheben, 0 = aus)
+            layout.add (std::make_unique<AudioParameterFloat> (
+                ParameterID { paramId (k, b, "thresh"), 1 },
+                name + " Threshold",
+                NormalisableRange<float> (Dynamics::minThreshDb, Dynamics::maxThreshDb, 0.1f),
+                0.0f,
+                AudioParameterFloatAttributes()
+                    .withLabel ("dB")
+                    .withStringFromValueFunction ([] (float v, int) { return String (v, 1) + " dB"; })));
 
-        layout.add (std::make_unique<AudioParameterFloat> (
-            ParameterID { paramId (slot, "freq"), 1 },
-            name + " Freq",
-            NormalisableRange<float> (20.0f, 20000.0f, 0.01f, 0.3f),
-            low ? 20.0f : 20000.0f,
-            freqAttributes));
+            layout.add (std::make_unique<AudioParameterFloat> (
+                ParameterID { paramId (k, b, "range"), 1 },
+                name + " Range",
+                NormalisableRange<float> (-Dynamics::maxRangeDb, Dynamics::maxRangeDb, 0.1f),
+                0.0f,
+                AudioParameterFloatAttributes()
+                    .withLabel ("dB")
+                    .withStringFromValueFunction ([] (float v, int)
+                    {
+                        if (std::abs (v) < 0.05f)
+                            return String ("Off");
 
-        // Resonanz an der Grenzfrequenz (0.71 = flach)
-        layout.add (std::make_unique<AudioParameterFloat> (
-            ParameterID { paramId (slot, "q"), 1 },
-            name + " Reso",
-            NormalisableRange<float> (0.1f, 10.0f, 0.01f, 0.5f),
-            flatCutQ,
-            qAttributes));
+                        return (v > 0.0f ? "+" : "") + String (v, 1) + " dB";
+                    })));
+
+            // Zeitkonstanten der Pegelerkennung (in der Oberflaeche unter Thresh)
+            auto msText = [] (float v, int)
+            {
+                if (v >= 1000.0f) return String (v / 1000.0f, 2) + " s";
+                if (v < 10.0f)    return String (v, 1) + " ms";
+                return String (roundToInt (v)) + " ms";
+            };
+
+            NormalisableRange<float> attackRange (Dynamics::minAttackMs, Dynamics::maxAttackMs, 0.01f);
+            attackRange.setSkewForCentre (5.0f);
+
+            NormalisableRange<float> releaseRange (Dynamics::minReleaseMs, Dynamics::maxReleaseMs, 0.1f);
+            releaseRange.setSkewForCentre (100.0f);
+
+            layout.add (std::make_unique<AudioParameterFloat> (
+                ParameterID { paramId (k, b, "attack"), 1 },
+                name + " Attack", attackRange, Dynamics::defaultAttackMs,
+                AudioParameterFloatAttributes().withLabel ("ms").withStringFromValueFunction (msText)));
+
+            layout.add (std::make_unique<AudioParameterFloat> (
+                ParameterID { paramId (k, b, "release"), 1 },
+                name + " Release", releaseRange, Dynamics::defaultReleaseMs,
+                AudioParameterFloatAttributes().withLabel ("ms").withStringFromValueFunction (msText)));
+
+            // Spectral-Modus: statt des ganzen Bands werden nur die einzelnen Frequenzen im Band
+            // geregelt, die den Threshold ueberschreiten (FFT-basiert, bringt etwas Latenz)
+            layout.add (std::make_unique<AudioParameterBool> (
+                ParameterID { paramId (k, b, "spectral"), 1 }, name + " Spectral", false));
+        }
+
+        // Feste Filter: Low Cut (Hochpass) und High Cut (Tiefpass). Die Startfrequenzen (20 Hz / 20 kHz)
+        // sind so gewaehlt, dass beide beim Einfuegen des Plugins praktisch nichts veraendern.
+        // In EQ 2.. sind sie anfangs aus, damit ein neuer EQ den Klang gar nicht veraendert.
+        for (int slot : { lowCutSlot, highCutSlot })
+        {
+            const bool low = (slot == lowCutSlot);
+            const String name = stageLabel + (low ? "Low Cut" : "High Cut");
+
+            layout.add (std::make_unique<AudioParameterBool> (
+                ParameterID { paramId (k, slot, "on"), 1 }, name + " On", k == 0));
+
+            layout.add (std::make_unique<AudioParameterChoice> (
+                ParameterID { paramId (k, slot, "slope"), 1 }, name + " Slope", slopeNames(), 1));
+
+            layout.add (std::make_unique<AudioParameterFloat> (
+                ParameterID { paramId (k, slot, "freq"), 1 },
+                name + " Freq",
+                NormalisableRange<float> (20.0f, 20000.0f, 0.01f, 0.3f),
+                low ? 20.0f : 20000.0f,
+                freqAttributes));
+
+            // Resonanz an der Grenzfrequenz (0.71 = flach)
+            layout.add (std::make_unique<AudioParameterFloat> (
+                ParameterID { paramId (k, slot, "q"), 1 },
+                name + " Reso",
+                NormalisableRange<float> (0.1f, 10.0f, 0.01f, 0.5f),
+                flatCutQ,
+                qAttributes));
+        }
     }
 
     layout.add (std::make_unique<AudioParameterFloat> (
@@ -339,9 +388,126 @@ juce::AudioProcessorValueTreeState::ParameterLayout EQAudioProcessor::createLayo
     return layout;
 }
 
-BandSettings EQAudioProcessor::getBandSettings (int band) const
+//==============================================================================
+int EQAudioProcessor::getNumStages() const
 {
-    const auto& p = params[(size_t) band];
+    return juce::jlimit (1, maxEqStages, juce::roundToInt (eqCountParam->load()));
+}
+
+bool EQAudioProcessor::isStageOn (int stage) const
+{
+    return stages[(size_t) juce::jlimit (0, maxEqStages - 1, stage)]->onParam->load() > 0.5f;
+}
+
+void EQAudioProcessor::setStageOn (int stage, bool on)
+{
+    setParameterFromUi (stageOnId (stage), on ? 1.0f : 0.0f);
+}
+
+void EQAudioProcessor::resetStageParams (int stage)
+{
+    for (auto* rp : stages[(size_t) stage]->allParams)
+    {
+        rp->beginChangeGesture();
+        rp->setValueNotifyingHost (rp->getDefaultValue());
+        rp->endChangeGesture();
+    }
+}
+
+void EQAudioProcessor::copyStageParams (int from, int to)
+{
+    const auto& src = stages[(size_t) from]->allParams;
+    const auto& dst = stages[(size_t) to]->allParams;
+
+    for (size_t i = 0; i < src.size() && i < dst.size(); ++i)
+    {
+        if (juce::exactlyEqual (dst[i]->getValue(), src[i]->getValue()))
+            continue;
+
+        dst[i]->beginChangeGesture();
+        dst[i]->setValueNotifyingHost (src[i]->getValue());
+        dst[i]->endChangeGesture();
+    }
+}
+
+int EQAudioProcessor::addStage()
+{
+    const int n = getNumStages();
+
+    if (n >= maxEqStages)
+        return -1;
+
+    resetStageParams (n);   // zuerst die Werte, erst dann wird der EQ hoerbar
+    setParameterFromUi (ParamIDs::eqCount, (float) (n + 1));
+    return n;
+}
+
+int EQAudioProcessor::duplicateStage (int stage)
+{
+    const int n = getNumStages();
+
+    if (n >= maxEqStages || stage < 0 || stage >= n)
+        return -1;
+
+    // Platz direkt hinter dem EQ schaffen, dann kopieren
+    for (int k = n; k > stage + 1; --k)
+        copyStageParams (k - 1, k);
+
+    copyStageParams (stage, stage + 1);
+    setParameterFromUi (ParamIDs::eqCount, (float) (n + 1));
+    return stage + 1;
+}
+
+void EQAudioProcessor::removeStage (int stage)
+{
+    const int n = getNumStages();
+
+    if (n <= 1 || stage < 0 || stage >= n)
+        return;
+
+    // Zuerst den letzten EQ abschalten (eq_count), dann die folgenden EQs nachruecken lassen
+    setParameterFromUi (ParamIDs::eqCount, (float) (n - 1));
+
+    for (int k = stage; k < n - 1; ++k)
+        copyStageParams (k + 1, k);
+
+    resetStageParams (n - 1);
+}
+
+int EQAudioProcessor::moveStage (int stage, int direction)
+{
+    const int n = getNumStages();
+    const int other = stage + (direction < 0 ? -1 : 1);
+
+    if (stage < 0 || stage >= n || other < 0 || other >= n)
+        return stage;
+
+    // Werte tauschen (ueber die normierten Parameterwerte)
+    auto& a = stages[(size_t) stage]->allParams;
+    auto& b = stages[(size_t) other]->allParams;
+
+    for (size_t i = 0; i < a.size() && i < b.size(); ++i)
+    {
+        const float va = a[i]->getValue(), vb = b[i]->getValue();
+
+        if (juce::exactlyEqual (va, vb))
+            continue;
+
+        for (auto [param, value] : { std::pair { a[i], vb }, std::pair { b[i], va } })
+        {
+            param->beginChangeGesture();
+            param->setValueNotifyingHost (value);
+            param->endChangeGesture();
+        }
+    }
+
+    return other;
+}
+
+//==============================================================================
+BandSettings EQAudioProcessor::getBandSettings (int stage, int band) const
+{
+    const auto& p = stages[(size_t) stage]->params[(size_t) band];
 
     BandSettings s;
     s.on         = p.on->load() > 0.5f;
@@ -366,23 +532,33 @@ BandSettings EQAudioProcessor::getBandSettings (int band) const
     return s;
 }
 
-bool EQAudioProcessor::isBandUsed (int slot) const
+bool EQAudioProcessor::isBandUsed (int stage, int slot) const
 {
     if (isCutSlot (slot))
         return true;
 
-    return params[(size_t) slot].used->load() > 0.5f;
+    return stages[(size_t) stage]->params[(size_t) slot].used->load() > 0.5f;
 }
 
-int EQAudioProcessor::getNumUsedBands() const
+int EQAudioProcessor::getNumUsedBands (int stage) const
 {
     int n = 0;
 
     for (int b = 0; b < maxBands; ++b)
-        if (isBandUsed (b))
+        if (isBandUsed (stage, b))
             ++n;
 
     return n;
+}
+
+float EQAudioProcessor::getDynamicGainDb (int stage, int band) const
+{
+    return stages[(size_t) stage]->dynGainDisplay[(size_t) band].load (std::memory_order_relaxed);
+}
+
+float EQAudioProcessor::getDetectedLevelDb (int stage, int band) const
+{
+    return stages[(size_t) stage]->levelDisplay[(size_t) band].load (std::memory_order_relaxed);
 }
 
 void EQAudioProcessor::setParameterFromUi (const juce::String& id, float value)
@@ -395,91 +571,119 @@ void EQAudioProcessor::setParameterFromUi (const juce::String& id, float value)
     }
 }
 
-int EQAudioProcessor::addBand (float freq, float gainDb, int type)
+int EQAudioProcessor::addBand (int stage, float freq, float gainDb, int type)
 {
     int band = -1;
 
     for (int b = 0; b < maxBands && band < 0; ++b)
-        if (! isBandUsed (b))
+        if (! isBandUsed (stage, b))
             band = b;
 
     if (band < 0)
         return -1;
 
     // Alle Werte des Bands auf Standard zuruecksetzen (auch Parameter, die spaeter dazukommen)
-    const auto prefix = paramPrefix (band);
+    const auto prefix = paramPrefix (stage, band);
 
-    for (auto* param : getParameters())
-        if (auto* rp = dynamic_cast<juce::RangedAudioParameter*> (param))
-            if (rp->getParameterID().startsWith (prefix) && rp->getParameterID() != paramId (band, "used"))
-                setParameterFromUi (rp->getParameterID(), rp->convertFrom0to1 (rp->getDefaultValue()));
+    for (auto* rp : stages[(size_t) stage]->allParams)
+        if (rp->getParameterID().startsWith (prefix) && rp->getParameterID() != paramId (stage, band, "used"))
+            setParameterFromUi (rp->getParameterID(), rp->convertFrom0to1 (rp->getDefaultValue()));
 
-    setParameterFromUi (paramId (band, "type"), (float) type);
-    setParameterFromUi (paramId (band, "freq"), juce::jlimit (20.0f, 20000.0f, freq));
-    setParameterFromUi (paramId (band, "gain"), juce::jlimit (-18.0f, 18.0f, gainDb));
-    setParameterFromUi (paramId (band, "q"), type == typePeak ? 1.0f : flatCutQ);
-    setParameterFromUi (paramId (band, "on"), 1.0f);
-    setParameterFromUi (paramId (band, "used"), 1.0f);   // zuletzt: erst jetzt hoert man das Band
+    setParameterFromUi (paramId (stage, band, "type"), (float) type);
+    setParameterFromUi (paramId (stage, band, "freq"), juce::jlimit (20.0f, 20000.0f, freq));
+    setParameterFromUi (paramId (stage, band, "gain"), juce::jlimit (-18.0f, 18.0f, gainDb));
+    setParameterFromUi (paramId (stage, band, "q"), type == typePeak ? 1.0f : flatCutQ);
+    setParameterFromUi (paramId (stage, band, "on"), 1.0f);
+    setParameterFromUi (paramId (stage, band, "used"), 1.0f);   // zuletzt: erst jetzt hoert man das Band
     return band;
 }
 
-void EQAudioProcessor::removeBand (int slot)
+void EQAudioProcessor::removeBand (int stage, int slot)
 {
     if (! isCutSlot (slot))
-        setParameterFromUi (paramId (slot, "used"), 0.0f);
+        setParameterFromUi (paramId (stage, slot, "used"), 0.0f);
 }
 
 void EQAudioProcessor::prepareToPlay (double sampleRate, int samplesPerBlock)
 {
     currentSampleRate = sampleRate;
-
-    spectral->prepare (sampleRate, juce::jmax (1, getTotalNumOutputChannels()));
-
-    for (int b = 0; b < numSlots; ++b)
-        resetBandState (b);
-
     monoScratch.assign ((size_t) juce::jmax (1, samplesPerBlock), 0.0f);
     lastOutGain = juce::Decibels::decibelsToGain (outGainParam->load());
 
-    // Erzwingt ein komplettes Neuberechnen aller Koeffizienten
-    for (auto& s : lastState)
+    const int numStages = getNumStages();
+
+    for (int k = 0; k < maxEqStages; ++k)
     {
-        s = BandSettings();
-        s.freq = -1.0f;
+        auto& st = *stages[(size_t) k];
+        st.spectral->prepare (sampleRate, juce::jmax (1, getTotalNumOutputChannels()));
+
+        for (int b = 0; b < numSlots; ++b)
+            resetBandState (k, b);
+
+        // Erzwingt ein komplettes Neuberechnen aller Koeffizienten
+        for (auto& s : st.lastState)
+        {
+            s = BandSettings();
+            s.freq = -1.0f;
+        }
+
+        updateFilters (k);
+        st.running = k < numStages && isStageOn (k);
+        st.spectralActive.store (false);
     }
 
-    updateFilters();
-
     // Latenz schon hier melden, damit der Host sie von Anfang an ausgleicht
-    bool anySpectral = false;
-
-    for (const auto& s : lastState)
-        anySpectral = anySpectral || isSpectralBand (s);
-
-    spectralActive.store (anySpectral);
-    setLatencySamples (anySpectral ? spectral->getLatencySamples() : 0);
+    reportedLatency = -1;
+    updateLatency();
 }
 
-float EQAudioProcessor::getSpectralGainDb (double frequency) const
+float EQAudioProcessor::getSpectralGainDb (int stage, double frequency) const
 {
-    return isSpectralProcessingActive() ? spectral->getDisplayGainDb (frequency) : 0.0f;
+    const auto& st = *stages[(size_t) stage];
+    return st.spectralActive.load (std::memory_order_relaxed) ? st.spectral->getDisplayGainDb (frequency) : 0.0f;
 }
 
-void EQAudioProcessor::updateSpectralState()
+bool EQAudioProcessor::isSpectralProcessingActive() const
 {
-    bool any = false;
+    for (const auto& st : stages)
+        if (st->spectralActive.load (std::memory_order_relaxed))
+            return true;
 
-    for (const auto& s : lastState)
-        any = any || isSpectralBand (s);
+    return false;
+}
 
-    if (any == spectralActive.load())
-        return;
+void EQAudioProcessor::updateLatency()
+{
+    // Jeder laufende EQ mit einem Spectral-Band verzoegert um seine FFT-Groesse.
+    // Die EQs liegen in Reihe, also addieren sich die Verzoegerungen.
+    int total = 0;
+
+    for (auto& stPtr : stages)
+    {
+        auto& st = *stPtr;
+        bool any = false;
+
+        if (st.running)
+            for (const auto& s : st.lastState)
+                any = any || isSpectralBand (s);
+
+        if (any != st.spectralActive.load())
+        {
+            st.spectralActive.store (any);
+            st.spectral->reset();
+        }
+
+        if (any)
+            total += st.spectral->getLatencySamples();
+    }
 
     // Beim Ein-/Ausschalten des Spectral-Modus aendert sich die Latenz. Der Host gleicht sie
     // aus (Plugin Delay Compensation), beim Umschalten kann es kurz knacken.
-    spectralActive.store (any);
-    spectral->reset();
-    setLatencySamples (any ? spectral->getLatencySamples() : 0);
+    if (total != reportedLatency)
+    {
+        reportedLatency = total;
+        setLatencySamples (total);
+    }
 }
 
 bool EQAudioProcessor::isBusesLayoutSupported (const BusesLayout& layouts) const
@@ -492,28 +696,32 @@ bool EQAudioProcessor::isBusesLayoutSupported (const BusesLayout& layouts) const
     return out == layouts.getMainInputChannelSet();
 }
 
-void EQAudioProcessor::resetBandState (int band)
+void EQAudioProcessor::resetBandState (int stage, int band)
 {
-    for (auto& channel : filters)
-        for (auto& stage : channel[(size_t) band])
-            stage.reset();
+    auto& st = *stages[(size_t) stage];
 
-    for (auto& sc : sidechainFilters[(size_t) band])
+    for (auto& channel : st.filters)
+        for (auto& f : channel[(size_t) band])
+            f.reset();
+
+    for (auto& sc : st.sidechainFilters[(size_t) band])
         sc.reset();
 
-    envelope[(size_t) band] = 0.0f;
-    appliedDynDb[(size_t) band] = 0.0f;
-    dynGainDisplay[(size_t) band].store (0.0f, std::memory_order_relaxed);
-    levelDisplay[(size_t) band].store (-100.0f, std::memory_order_relaxed);
+    st.envelope[(size_t) band] = 0.0f;
+    st.appliedDynDb[(size_t) band] = 0.0f;
+    st.dynGainDisplay[(size_t) band].store (0.0f, std::memory_order_relaxed);
+    st.levelDisplay[(size_t) band].store (-100.0f, std::memory_order_relaxed);
 }
 
-void EQAudioProcessor::updateFilters()
+void EQAudioProcessor::updateFilters (int stage)
 {
+    auto& st = *stages[(size_t) stage];
+
     for (int b = 0; b < numSlots; ++b)
     {
-        const BandSettings s = getBandSettings (b);
+        const BandSettings s = getBandSettings (stage, b);
 
-        auto& last = lastState[(size_t) b];
+        auto& last = st.lastState[(size_t) b];
         if (s == last)
             continue;
 
@@ -522,38 +730,38 @@ void EQAudioProcessor::updateFilters()
                                    || (s.spectral != last.spectral);
         last = s;
 
-        spectral->setBand (b, s, isSpectralBand (s) && hasDynamics (s));
+        st.spectral->setBand (b, s, isSpectralBand (s) && hasDynamics (s));
 
         if (! s.on)
         {
-            resetBandState (b);
+            resetBandState (stage, b);
             continue;
         }
 
         // Zustand loeschen, wenn das Band neu eingeschaltet wird oder sich die Struktur aendert
         if (! wasOn || structureChanged)
-            resetBandState (b);
+            resetBandState (stage, b);
 
         // Dynamik abgeschaltet (Range 0 oder Cut-Filter): keine Gain-Aenderung mehr
         if (! hasDynamics (s))
         {
-            appliedDynDb[(size_t) b] = 0.0f;
-            envelope[(size_t) b] = 0.0f;
-            dynGainDisplay[(size_t) b].store (0.0f, std::memory_order_relaxed);
-            levelDisplay[(size_t) b].store (-100.0f, std::memory_order_relaxed);
+            st.appliedDynDb[(size_t) b] = 0.0f;
+            st.envelope[(size_t) b] = 0.0f;
+            st.dynGainDisplay[(size_t) b].store (0.0f, std::memory_order_relaxed);
+            st.levelDisplay[(size_t) b].store (-100.0f, std::memory_order_relaxed);
         }
 
         // Im Spectral-Modus laufen die Filter nur mit dem statischen Gain,
         // die Dynamik passiert pro Frequenz in der FFT
         if (s.spectral)
-            appliedDynDb[(size_t) b] = 0.0f;
+            st.appliedDynDb[(size_t) b] = 0.0f;
 
-        computeBandStages (s, currentSampleRate, bandStages[(size_t) b], appliedDynDb[(size_t) b]);
-        sidechainCoeffs[(size_t) b] = makeSidechainCoeffs (s, currentSampleRate);
+        computeBandStages (s, currentSampleRate, st.bandStages[(size_t) b], st.appliedDynDb[(size_t) b]);
+        st.sidechainCoeffs[(size_t) b] = makeSidechainCoeffs (s, currentSampleRate);
 
         // Einpolige Glaettung der Huellkurve: coeff = exp (-1 / (Zeit * Samplerate))
-        attackCoeff[(size_t) b]  = (float) std::exp (-1.0 / (juce::jmax (0.01f, s.attack)  * 0.001 * currentSampleRate));
-        releaseCoeff[(size_t) b] = (float) std::exp (-1.0 / (juce::jmax (0.01f, s.release) * 0.001 * currentSampleRate));
+        st.attackCoeff[(size_t) b]  = (float) std::exp (-1.0 / (juce::jmax (0.01f, s.attack)  * 0.001 * currentSampleRate));
+        st.releaseCoeff[(size_t) b] = (float) std::exp (-1.0 / (juce::jmax (0.01f, s.release) * 0.001 * currentSampleRate));
     }
 }
 
@@ -580,40 +788,20 @@ void EQAudioProcessor::pushToAnalyzer (const juce::AudioBuffer<float>& buffer, S
     }
 }
 
-void EQAudioProcessor::processBlock (juce::AudioBuffer<float>& buffer, juce::MidiBuffer&)
+void EQAudioProcessor::processStage (Stage& st, float* const* channelData, int numChannels, int numSamples)
 {
-    juce::ScopedNoDenormals noDenormals;
-
-    for (int i = getTotalNumInputChannels(); i < getTotalNumOutputChannels(); ++i)
-        buffer.clear (i, 0, buffer.getNumSamples());
-
-    updateFilters();
-    updateSpectralState();
-
-    // Ausgeblendete Kurven werden gar nicht erst in den FIFO geschrieben
-    const bool rtaPreOn  = rtaPreParam->load()  > 0.5f;
-    const bool rtaPostOn = rtaPostParam->load() > 0.5f;
-
-    if (rtaPreOn)
-        pushToAnalyzer (buffer, preFifo);
-
-    const int numSamples  = buffer.getNumSamples();
-    const int numChannels = juce::jmin (2, buffer.getNumChannels());
-    std::array<float*, 2> channelData { buffer.getWritePointer (0),
-                                        buffer.getWritePointer (numChannels > 1 ? 1 : 0) };
-
-    // Spectral-Modus: zuerst die Dynamik pro Frequenz (Erkennung am unbearbeiteten Eingang),
+    // Spectral-Modus: zuerst die Dynamik pro Frequenz (Erkennung am Eingang dieses EQs),
     // danach wie gewohnt die Filter mit dem statischen Gain
-    if (spectralActive.load (std::memory_order_relaxed))
+    if (st.spectralActive.load (std::memory_order_relaxed))
     {
-        spectral->process (channelData.data(), numChannels, numSamples);
+        st.spectral->process (channelData, numChannels, numSamples);
 
         for (int b = 0; b < numSlots; ++b)
         {
-            if (isSpectralBand (lastState[(size_t) b]) && hasDynamics (lastState[(size_t) b]))
+            if (isSpectralBand (st.lastState[(size_t) b]) && hasDynamics (st.lastState[(size_t) b]))
             {
-                dynGainDisplay[(size_t) b].store (spectral->getBandGainDb (b), std::memory_order_relaxed);
-                levelDisplay[(size_t) b].store (spectral->getBandLevelDb (b), std::memory_order_relaxed);
+                st.dynGainDisplay[(size_t) b].store (st.spectral->getBandGainDb (b), std::memory_order_relaxed);
+                st.levelDisplay[(size_t) b].store (st.spectral->getBandLevelDb (b), std::memory_order_relaxed);
             }
         }
     }
@@ -628,7 +816,7 @@ void EQAudioProcessor::processBlock (juce::AudioBuffer<float>& buffer, juce::Mid
 
         for (size_t b = 0; b < (size_t) numSlots; ++b)
         {
-            const auto& s = lastState[b];
+            const auto& s = st.lastState[b];
 
             if (! s.on)
                 continue;
@@ -636,60 +824,117 @@ void EQAudioProcessor::processBlock (juce::AudioBuffer<float>& buffer, juce::Mid
             if (hasDynamics (s) && ! s.spectral)
             {
                 // Pegelerkennung: Spitzenwert des gefilterten Signals, Stereo gekoppelt
-                const auto& sc = sidechainCoeffs[b];
-                const float att = attackCoeff[b], rel = releaseCoeff[b];
-                float env = envelope[b];
+                const auto& sc = st.sidechainCoeffs[b];
+                const float att = st.attackCoeff[b], rel = st.releaseCoeff[b];
+                float env = st.envelope[b];
 
                 for (int i = 0; i < len; ++i)
                 {
                     float x = 0.0f;
 
                     for (int ch = 0; ch < numChannels; ++ch)
-                        x = juce::jmax (x, std::abs (sidechainFilters[b][(size_t) ch].process (channelData[(size_t) ch][start + i], sc)));
+                        x = juce::jmax (x, std::abs (st.sidechainFilters[b][(size_t) ch].process (channelData[ch][start + i], sc)));
 
                     const float coeff = x > env ? att : rel;
                     env = x + coeff * (env - x);
                 }
 
-                envelope[b] = env;
+                st.envelope[b] = env;
 
                 const float levelDb = juce::Decibels::gainToDecibels (env, -100.0f);
                 const float dynDb   = dynamicGainForLevel (s, levelDb);
 
                 // Koeffizienten nur neu berechnen, wenn sich die Gain-Aenderung merklich aendert
-                if (std::abs (dynDb - appliedDynDb[b]) > 0.01f)
+                if (std::abs (dynDb - st.appliedDynDb[b]) > 0.01f)
                 {
-                    appliedDynDb[b] = dynDb;
-                    computeBandStages (s, currentSampleRate, bandStages[b], dynDb);
+                    st.appliedDynDb[b] = dynDb;
+                    computeBandStages (s, currentSampleRate, st.bandStages[b], dynDb);
                 }
 
-                levelDisplay[b].store (levelDb, std::memory_order_relaxed);
-                dynGainDisplay[b].store (appliedDynDb[b], std::memory_order_relaxed);
+                st.levelDisplay[b].store (levelDb, std::memory_order_relaxed);
+                st.dynGainDisplay[b].store (st.appliedDynDb[b], std::memory_order_relaxed);
             }
         }
 
         // Filtern
         for (int ch = 0; ch < numChannels; ++ch)
         {
-            float* data = channelData[(size_t) ch] + start;
+            float* data = channelData[ch] + start;
 
             for (size_t b = 0; b < (size_t) numSlots; ++b)
             {
-                if (! lastState[b].on)
+                if (! st.lastState[b].on)
                     continue;
 
-                const auto& stages = bandStages[b];
+                const auto& bs = st.bandStages[b];
 
-                for (int st = 0; st < stages.numStages; ++st)
+                for (int si = 0; si < bs.numStages; ++si)
                 {
-                    auto& filter = filters[(size_t) ch][b][(size_t) st];
-                    const auto& c = stages.stages[(size_t) st];
+                    auto& filter = st.filters[(size_t) ch][b][(size_t) si];
+                    const auto& c = bs.stages[(size_t) si];
 
                     for (int i = 0; i < len; ++i)
                         data[i] = filter.process (data[i], c);
                 }
             }
         }
+    }
+}
+
+void EQAudioProcessor::processBlock (juce::AudioBuffer<float>& buffer, juce::MidiBuffer&)
+{
+    juce::ScopedNoDenormals noDenormals;
+
+    for (int i = getTotalNumInputChannels(); i < getTotalNumOutputChannels(); ++i)
+        buffer.clear (i, 0, buffer.getNumSamples());
+
+    const int numStages = getNumStages();
+
+    for (int k = 0; k < maxEqStages; ++k)
+    {
+        auto& st = *stages[(size_t) k];
+        const bool run = k < numStages && isStageOn (k);
+
+        // EQ kommt (wieder) dazu: alte Filterzustaende verwerfen, damit nichts knackt
+        if (run && ! st.running)
+            for (int b = 0; b < numSlots; ++b)
+                resetBandState (k, b);
+
+        st.running = run;
+
+        if (run)
+            updateFilters (k);
+    }
+
+    updateLatency();
+
+    // Ausgeblendete Kurven werden gar nicht erst in den FIFO geschrieben
+    const bool rtaPreOn  = rtaPreParam->load()  > 0.5f;
+    const bool rtaPostOn = rtaPostParam->load() > 0.5f;
+
+    // Der Analyzer zeigt Pre/Post des EQs, der gerade im Fenster angezeigt wird
+    const int viewedStage = juce::jlimit (0, numStages - 1, editorStage.load (std::memory_order_relaxed));
+
+    const int numSamples  = buffer.getNumSamples();
+    const int numChannels = juce::jmin (2, buffer.getNumChannels());
+    std::array<float*, 2> channelData { buffer.getWritePointer (0),
+                                        buffer.getWritePointer (numChannels > 1 ? 1 : 0) };
+
+    for (int k = 0; k < numStages; ++k)
+    {
+        auto& st = *stages[(size_t) k];
+
+        if (k == viewedStage && rtaPreOn)
+            pushToAnalyzer (buffer, preFifo);
+
+        if (st.running)
+            processStage (st, channelData.data(), numChannels, numSamples);
+
+        stageTaps[(size_t) k].push (buffer);   // nur aktiv, wenn die Instanzen-Uebersicht offen ist
+
+        // Post des letzten EQs erst nach dem Output Gain (wie bisher)
+        if (k == viewedStage && rtaPostOn && k < numStages - 1)
+            pushToAnalyzer (buffer, postFifo);
     }
 
     // Output Gain (mit kurzer Rampe gegen Knacken)
@@ -707,7 +952,7 @@ void EQAudioProcessor::processBlock (juce::AudioBuffer<float>& buffer, juce::Mid
 
     lastOutGain = targetGain;
 
-    if (rtaPostOn)
+    if (rtaPostOn && viewedStage == numStages - 1)
         pushToAnalyzer (buffer, postFifo);
 
     compareTap.push (buffer);   // nur aktiv, wenn die Instanzen-Uebersicht offen ist
@@ -732,6 +977,7 @@ void EQAudioProcessor::getStateInformation (juce::MemoryBlock& destData)
     xml->setAttribute ("zoomOn", zoomOn.load() ? 1 : 0);
     xml->setAttribute ("zoomMin", (double) zoomMinFreq.load());
     xml->setAttribute ("zoomMax", (double) zoomMaxFreq.load());
+    xml->setAttribute ("editorStage", editorStage.load());
 
     // Instanzen-Menue: eigener Name, Position in der Liste, ausgeblendet
     InstanceRegistry::get().saveToXml (*this, *xml);
@@ -837,15 +1083,18 @@ void EQAudioProcessor::setStateInformation (const void* data, int sizeInBytes)
         zoomOn.store (xml->getIntAttribute ("zoomOn", 0) != 0);
         zoomMinFreq.store ((float) xml->getDoubleAttribute ("zoomMin", 20.0));
         zoomMaxFreq.store ((float) xml->getDoubleAttribute ("zoomMax", 20000.0));
+        editorStage.store (juce::jlimit (0, maxEqStages - 1, xml->getIntAttribute ("editorStage", 0)));
 
         const int version = xml->getIntAttribute ("stateVersion", 1);
 
-        for (auto* attr : { "editorWidth", "zoomOn", "zoomMin", "zoomMax", "stateVersion" })
+        for (auto* attr : { "editorWidth", "zoomOn", "zoomMin", "zoomMax", "editorStage", "stateVersion" })
             xml->removeAttribute (attr);
 
         if (version < 2)
             migrateStateV1 (*xml);
 
+        // Fehlende Parameter (z. B. EQ 2..4 und eq_count aus Projekten vor Version 0.10)
+        // bekommen ihre Standardwerte -> ein EQ, Klang unveraendert
         addMissingParameters (*xml);
         InstanceRegistry::get().loadFromXml (*this, *xml);   // entfernt seine Eintraege aus xml
 

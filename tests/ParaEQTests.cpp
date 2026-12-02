@@ -189,14 +189,14 @@ public:
         beginTest ("Standard: 3 Baender, Low Cut und High Cut vorhanden");
         {
             EQAudioProcessor proc;
-            expectEquals (proc.getNumUsedBands(), defaultNumBands);
+            expectEquals (proc.getNumUsedBands (0), defaultNumBands);
 
             for (int b = 0; b < maxBands; ++b)
-                expect (proc.isBandUsed (b) == (b < defaultNumBands), "Band " + juce::String (b + 1));
+                expect (proc.isBandUsed (0, b) == (b < defaultNumBands), "Band " + juce::String (b + 1));
 
-            expect (proc.getBandSettings (lowCutSlot).type == typeLowCut);
-            expect (proc.getBandSettings (highCutSlot).type == typeHighCut);
-            expect (proc.isBandUsed (lowCutSlot) && proc.isBandUsed (highCutSlot));
+            expect (proc.getBandSettings (0, lowCutSlot).type == typeLowCut);
+            expect (proc.getBandSettings (0, highCutSlot).type == typeHighCut);
+            expect (proc.isBandUsed (0, lowCutSlot) && proc.isBandUsed (0, highCutSlot));
         }
 
         beginTest ("Band hinzufuegen und entfernen");
@@ -209,20 +209,20 @@ public:
             expectWithinAbsoluteError (measureGainDb (proc, 1000.0f), 0.0f, 0.2f);
 
             // Hinzufuegen nimmt das erste freie Band und setzt seine alten Werte zurueck
-            const int band = proc.addBand (3000.0f, 6.0f);
+            const int band = proc.addBand (0, 3000.0f, 6.0f);
             expectEquals (band, defaultNumBands);
-            expectEquals (proc.getNumUsedBands(), defaultNumBands + 1);
+            expectEquals (proc.getNumUsedBands (0), defaultNumBands + 1);
             expectWithinAbsoluteError (measureGainDb (proc, 3000.0f), 6.0f, 0.3f);
-            expectWithinAbsoluteError (proc.getBandSettings (band).gain, 6.0f, 0.01f);   // alte +12 dB sind weg
+            expectWithinAbsoluteError (proc.getBandSettings (0, band).gain, 6.0f, 0.01f);   // alte +12 dB sind weg
 
-            proc.removeBand (band);
-            expectEquals (proc.getNumUsedBands(), defaultNumBands);
+            proc.removeBand (0, band);
+            expectEquals (proc.getNumUsedBands (0), defaultNumBands);
             expectWithinAbsoluteError (measureGainDb (proc, 3000.0f), 0.0f, 0.2f);
 
             // Alle Plaetze belegt: weiteres Hinzufuegen geht nicht
-            while (proc.addBand (500.0f) >= 0) {}
-            expectEquals (proc.getNumUsedBands(), maxBands);
-            expectEquals (proc.addBand (500.0f), -1);
+            while (proc.addBand (0, 500.0f) >= 0) {}
+            expectEquals (proc.getNumUsedBands (0), maxBands);
+            expectEquals (proc.addBand (0, 500.0f), -1);
         }
 
         beginTest ("Alte Projekte (bis 0.6) laden: Cut-Baender werden zu Low/High Cut");
@@ -256,19 +256,19 @@ public:
             juce::AudioProcessor::copyXmlToBinary (xml, oldState);
 
             EQAudioProcessor proc;
-            proc.addBand (200.0f, 12.0f);   // vorher etwas verstellen: darf nicht stehen bleiben
+            proc.addBand (0, 200.0f, 12.0f);   // vorher etwas verstellen: darf nicht stehen bleiben
             proc.setStateInformation (oldState.getData(), (int) oldState.getSize());
 
             expectEquals (proc.editorWidth.load(), 1300);
-            expectEquals (proc.getNumUsedBands(), 1);   // nur das eingeschaltete Peak-Band
-            expect (proc.isBandUsed (2));
+            expectEquals (proc.getNumUsedBands (0), 1);   // nur das eingeschaltete Peak-Band
+            expect (proc.isBandUsed (0, 2));
 
-            const auto lc = proc.getBandSettings (lowCutSlot);
+            const auto lc = proc.getBandSettings (0, lowCutSlot);
             expect (lc.on);
             expectWithinAbsoluteError (lc.freq, 80.0f, 0.01f);
             expectEquals (lc.slopeIndex, 3);
 
-            expect (! proc.getBandSettings (highCutSlot).on);   // war im alten Projekt aus
+            expect (! proc.getBandSettings (0, highCutSlot).on);   // war im alten Projekt aus
 
             // Klang wie vorher: +6 dB bei 1 kHz, 30 Hz stark abgesenkt
             expectWithinAbsoluteError (measureGainDb (proc, 1000.0f), 6.0f, 0.3f);
@@ -295,9 +295,9 @@ public:
             EQAudioProcessor proc;
             proc.setStateInformation (oldState.getData(), (int) oldState.getSize());
 
-            expectEquals (proc.getNumUsedBands(), 0);
-            expect (! proc.getBandSettings (lowCutSlot).on);
-            expect (! proc.getBandSettings (highCutSlot).on);
+            expectEquals (proc.getNumUsedBands (0), 0);
+            expect (! proc.getBandSettings (0, lowCutSlot).on);
+            expect (! proc.getBandSettings (0, highCutSlot).on);
         }
 
         beginTest ("Zoom des Analyzers wird im Projekt gespeichert");
@@ -315,7 +315,7 @@ public:
             expect (restored.zoomOn.load());
             expectWithinAbsoluteError (restored.zoomMinFreq.load(), 200.0f, 0.01f);
             expectWithinAbsoluteError (restored.zoomMaxFreq.load(), 2000.0f, 0.01f);
-            expectEquals (restored.getNumUsedBands(), defaultNumBands);
+            expectEquals (restored.getNumUsedBands (0), defaultNumBands);
         }
 
         beginTest ("Output Gain -6 dB");
@@ -556,6 +556,135 @@ public:
                                            "Parameter " + b[i]->getName (64));
         }
 
+        beginTest ("EQs in Reihe: Standard ist ein EQ, neue EQs klingen neutral");
+        {
+            EQAudioProcessor proc;
+            expectEquals (proc.getNumStages(), 1);
+            expect (proc.isStageOn (0));
+
+            const float lowOneStage = measureGainDb (proc, 30.0f);   // Low Cut 20 Hz von EQ 1
+            expectEquals (proc.addStage(), 1);
+            expectEquals (proc.getNumStages(), 2);
+            expectWithinAbsoluteError (measureGainDb (proc, 30.0f), lowOneStage, 0.05f);   // kein zweiter Low Cut
+            expectWithinAbsoluteError (measureGainDb (proc, 1000.0f), 0.0f, 0.2f);
+            expect (! proc.getBandSettings (1, lowCutSlot).on);
+            expectEquals (proc.getNumUsedBands (1), defaultNumBands);
+
+            while (proc.addStage() >= 0) {}
+            expectEquals (proc.getNumStages(), maxEqStages);
+            expectEquals (proc.addStage(), -1);
+        }
+
+        beginTest ("EQs in Reihe: Gains addieren sich, Bypass und Entfernen");
+        {
+            EQAudioProcessor proc;
+            proc.addStage();
+            setParam (proc, paramId (0, 1, "gain"), 6.0f);   // EQ 1, Band 2 (Peak 1 kHz)
+            setParam (proc, paramId (1, 1, "gain"), 4.0f);   // EQ 2, Band 2 (Peak 1 kHz)
+            expectWithinAbsoluteError (measureGainDb (proc, 1000.0f), 10.0f, 0.3f);
+
+            proc.setStageOn (1, false);
+            expectWithinAbsoluteError (measureGainDb (proc, 1000.0f), 6.0f, 0.3f);
+            proc.setStageOn (1, true);
+
+            // Dritten EQ anhaengen, dann EQ 1 entfernen: EQ 2 und 3 ruecken nach
+            expectEquals (proc.addStage(), 2);
+            setParam (proc, paramId (2, 1, "gain"), -2.0f);
+            proc.removeStage (0);
+            expectEquals (proc.getNumStages(), 2);
+            expectWithinAbsoluteError (proc.getBandSettings (0, 1).gain, 4.0f, 0.01f);
+            expectWithinAbsoluteError (proc.getBandSettings (1, 1).gain, -2.0f, 0.01f);
+            expectWithinAbsoluteError (measureGainDb (proc, 1000.0f), 2.0f, 0.3f);
+
+            // Verschieben und Duplizieren
+            expectEquals (proc.moveStage (1, -1), 0);
+            expectWithinAbsoluteError (proc.getBandSettings (0, 1).gain, -2.0f, 0.01f);
+            expectWithinAbsoluteError (proc.getBandSettings (1, 1).gain, 4.0f, 0.01f);
+            expectEquals (proc.duplicateStage (0), 1);
+            expectEquals (proc.getNumStages(), 3);
+            expectWithinAbsoluteError (proc.getBandSettings (1, 1).gain, -2.0f, 0.01f);
+            expectWithinAbsoluteError (proc.getBandSettings (2, 1).gain, 4.0f, 0.01f);
+            expectWithinAbsoluteError (measureGainDb (proc, 1000.0f), 0.0f, 0.3f);
+        }
+
+        beginTest ("EQs in Reihe: Spectral-Latenz addiert sich");
+        {
+            EQAudioProcessor proc;
+            setupDynamicBand (proc, true);
+            proc.addStage();
+            setParam (proc, paramId (1, 3, "used"), 1.0f);
+            setParam (proc, paramId (1, 3, "range"), -6.0f);
+            setParam (proc, paramId (1, 3, "spectral"), 1.0f);
+            proc.setRateAndBufferSizeDetails (48000.0, 512);
+            proc.prepareToPlay (48000.0, 512);
+            expectEquals (proc.getLatencySamples(), 4096);
+
+            // Abgeschalteter EQ verzoegert nicht
+            juce::AudioBuffer<float> buffer (2, 512);
+            juce::MidiBuffer midi;
+            buffer.clear();
+            proc.setStageOn (1, false);
+            proc.processBlock (buffer, midi);
+            expectEquals (proc.getLatencySamples(), 2048);
+        }
+
+        beginTest ("EQs in Reihe: Speichern/Laden, alte Projekte haben einen EQ");
+        {
+            EQAudioProcessor proc;
+            proc.addStage();
+            setParam (proc, paramId (1, 1, "gain"), 5.0f);
+            proc.editorStage.store (1);
+
+            juce::MemoryBlock data;
+            proc.getStateInformation (data);
+
+            EQAudioProcessor loaded;
+            loaded.setStateInformation (data.getData(), (int) data.getSize());
+            expectEquals (loaded.getNumStages(), 2);
+            expectEquals (loaded.editorStage.load(), 1);
+            expectWithinAbsoluteError (loaded.getBandSettings (1, 1).gain, 5.0f, 0.01f);
+
+            // Zustand ohne eq_count (Version 0.9): ein EQ, auch wenn vorher mehr eingestellt waren
+            auto xml = loaded.apvts.copyState().createXml();
+            for (auto* child : xml->getChildWithTagNameIterator ("PARAM"))
+                if (child->getStringAttribute ("id") == ParamIDs::eqCount
+                    || child->getStringAttribute ("id").startsWith ("e2_") || child->getStringAttribute ("id").startsWith ("eq"))
+                    child->setAttribute ("id", "removed");
+            xml->setAttribute ("stateVersion", 2);
+            juce::MemoryBlock oldData;
+            juce::AudioProcessor::copyXmlToBinary (*xml, oldData);
+
+            loaded.setStateInformation (oldData.getData(), (int) oldData.getSize());
+            expectEquals (loaded.getNumStages(), 1);
+            expect (loaded.isStageOn (0));
+        }
+
+        beginTest ("EQs in Reihe: Oberflaeche mit Reitern und Vergleich");
+        {
+            EQAudioProcessor proc;
+            proc.setRateAndBufferSizeDetails (48000.0, 512);
+            proc.prepareToPlay (48000.0, 512);
+            proc.addStage();
+            proc.addStage();
+            proc.editorStage.store (2);
+
+            std::unique_ptr<juce::AudioProcessorEditor> editor (proc.createEditorIfNeeded());
+            juce::Image img (juce::Image::ARGB, editor->getWidth(), editor->getHeight(), true);
+            {
+                juce::Graphics g (img);
+                editor->paintEntireComponent (g, false);
+            }
+
+            // EQ entfernen, waehrend er angezeigt wird: Zeichnen darf nicht abstuerzen
+            proc.removeStage (2);
+            {
+                juce::Graphics g (img);
+                editor->paintEntireComponent (g, false);
+            }
+
+            proc.editorBeingDeleted (editor.get());
+        }
+
         beginTest ("Oberflaeche laesst sich oeffnen und schliessen");
         {
             EQAudioProcessor proc;
@@ -725,8 +854,8 @@ public:
             if (gainSlider != nullptr)
             {
                 gainSlider->setValue (5.0, juce::sendNotificationSync);   // Gain von Band 1 der anderen Instanz
-                expectWithinAbsoluteError (other->getBandSettings (0).gain, 5.0f, 0.01f);
-                expectWithinAbsoluteError (own.getBandSettings (0).gain, 0.0f, 0.01f);
+                expectWithinAbsoluteError (other->getBandSettings (0, 0).gain, 5.0f, 0.01f);
+                expectWithinAbsoluteError (own.getBandSettings (0, 0).gain, 0.0f, 0.01f);
             }
 
             // Vergleichsansicht mit Audio zeichnen

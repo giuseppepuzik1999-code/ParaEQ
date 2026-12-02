@@ -1,4 +1,5 @@
 #include "InstanceOverview.h"
+#include "StageTabs.h"
 
 namespace
 {
@@ -43,15 +44,31 @@ public:
         openButton.onClick = [this] { open(); };
         addAndMakeVisible (openButton);
 
-        processor.getCompareTap().addReader();
+        currentTap().addReader();
         spectrumDb.fill (specMinDb);
         eqDb.fill (0.0f);
+        for (auto& c : stageDb)
+            c.fill (0.0f);
+        numShownStages = processor.getNumStages();
         refresh();
     }
 
     ~Row() override
     {
-        processor.getCompareTap().removeReader();
+        currentTap().removeReader();
+    }
+
+    // Welcher EQ in dieser Zeile gezeigt wird: -1 = alle zusammen (Ausgang des Plugins)
+    void setViewStage (int stage)
+    {
+        if (stage == viewStage)
+            return;
+
+        currentTap().removeReader();
+        viewStage = stage;
+        currentTap().addReader();
+        lastWritten = 0;
+        repaint();
     }
 
     EQAudioProcessor& getProcessor() const { return processor; }
@@ -73,6 +90,19 @@ public:
         if (hidden)
             return;
 
+        // Anzahl der EQs kann sich jederzeit aendern
+        const int n = processor.getNumStages();
+
+        if (n != numShownStages)
+        {
+            numShownStages = n;
+
+            if (viewStage >= n || n < 2)
+                setViewStage (-1);
+
+            repaint();
+        }
+
         updateSpectrum (fft);
         updateEqCurve();
         repaint (spectrumArea());
@@ -80,11 +110,22 @@ public:
 
     void open()
     {
+        // Gewaehlten EQ direkt im Fenster zeigen
+        if (viewStage >= 0)
+            processor.editorStage.store (viewStage);
+
         if (overview.onOpenInstance)
             overview.onOpenInstance (processor);
     }
 
     void mouseDoubleClick (const juce::MouseEvent&) override { open(); }
+
+    void mouseDown (const juce::MouseEvent& e) override
+    {
+        for (int i = 0; i <= numShownStages; ++i)
+            if (chipBounds (i).contains (e.getPosition()))
+                setViewStage (i - 1);
+    }
 
     void resized() override
     {
@@ -144,17 +185,28 @@ public:
             return;
         }
 
-        // Kurzinfo: welche Baender aktiv sind
+        // Kurzinfo: welche Baender aktiv sind (im gewaehlten EQ bzw. in allen)
         int active = 0, dynamic = 0;
+        const int n = processor.getNumStages();
 
-        for (int b = 0; b < numSlots; ++b)
+        for (int k = 0; k < n; ++k)
         {
-            const auto s = processor.getBandSettings (b);
-            active  += s.on ? 1 : 0;
-            dynamic += hasDynamics (s) ? 1 : 0;
+            if (viewStage >= 0 && k != viewStage)
+                continue;
+
+            for (int b = 0; b < numSlots; ++b)
+            {
+                const auto s = processor.getBandSettings (k, b);
+                active  += s.on ? 1 : 0;
+                dynamic += hasDynamics (s) ? 1 : 0;
+            }
         }
 
         juce::String info;
+
+        if (n > 1)
+            info << (viewStage < 0 ? juce::String (n) + " EQs: " : stageName (viewStage) + ": ");
+
         info << active << (active == 1 ? " Band aktiv" : juce::String::fromUTF8 (" B\xc3\xa4nder aktiv"));
         if (dynamic > 0)
             info << ", " << dynamic << " dynamisch";
@@ -165,10 +217,43 @@ public:
         g.setFont (juce::FontOptions (12.0f));
         g.drawFittedText (info, juce::Rectangle<int> (42, 66, listWidth - 50, 34), juce::Justification::topLeft, 2);
 
+        // Auswahl des EQs: "Alle" oder ein einzelner EQ der Instanz
+        if (numShownStages > 1)
+        {
+            for (int i = 0; i <= numShownStages; ++i)
+            {
+                const auto r = chipBounds (i).toFloat();
+                const bool sel = (i - 1 == viewStage);
+                const auto c = i == 0 ? juce::Colours::white : stageColour (i - 1);
+                const bool off = i > 0 && ! processor.isStageOn (i - 1);
+
+                g.setColour (c.withAlpha (sel ? 0.3f : 0.06f));
+                g.fillRoundedRectangle (r, 4.0f);
+                g.setColour (c.withAlpha (sel ? 0.9f : 0.35f));
+                g.drawRoundedRectangle (r.reduced (0.5f), 4.0f, 1.0f);
+                g.setColour (juce::Colours::white.withAlpha (off ? 0.35f : (sel ? 1.0f : 0.7f)));
+                g.setFont (juce::FontOptions (11.5f, sel ? juce::Font::bold : juce::Font::plain));
+                g.drawText (i == 0 ? juce::String ("Alle") : stageName (i - 1), r, juce::Justification::centred);
+            }
+        }
+
         paintSpectrum (g, accent);
     }
 
 private:
+    SpectrumTap& currentTap() { return viewStage < 0 ? processor.getCompareTap() : processor.getStageTap (viewStage); }
+
+    // Knopf i: 0 = "Alle", 1.. = EQ 1..
+    juce::Rectangle<int> chipBounds (int i) const
+    {
+        if (hidden || numShownStages < 2)
+            return {};
+
+        const int w = i == 0 ? 40 : 46;
+        const int x = 42 + (i == 0 ? 0 : 44 + (i - 1) * 50);
+        return { x, 100, w, 20 };
+    }
+
     juce::Rectangle<int> spectrumArea() const
     {
         return getLocalBounds().withTrimmedLeft (listWidth).withTrimmedRight (10).reduced (0, 6);
@@ -176,7 +261,7 @@ private:
 
     void updateSpectrum (juce::dsp::FFT& fft)
     {
-        auto& tap = processor.getCompareTap();
+        auto& tap = currentTap();
         const auto written = tap.getSamplesWritten();
         const bool gotNew = written != lastWritten;
         lastWritten = written;
@@ -225,30 +310,57 @@ private:
     void updateEqCurve()
     {
         const double sr = processor.getSampleRate() > 0.0 ? processor.getSampleRate() : 44100.0;
-        std::array<BandStages, numSlots> stages;
-        std::array<bool, numSlots> active {};
+        const int n = processor.getNumStages();
 
-        for (int b = 0; b < numSlots; ++b)
+        // Kurve jedes EQs einzeln, die Gesamtkurve ist die Summe aller eingeschalteten EQs
+        for (auto& c : stageDb)
+            c.fill (0.0f);
+
+        for (int k = 0; k < n; ++k)
         {
-            const auto s = processor.getBandSettings (b);
-            active[(size_t) b] = s.on;
+            std::array<BandStages, numSlots> stages;
+            std::array<bool, numSlots> active {};
 
-            if (s.on)
-                computeBandStages (s, sr, stages[(size_t) b], hasDynamics (s) && ! s.spectral ? processor.getDynamicGainDb (b) : 0.0f);
+            for (int b = 0; b < numSlots; ++b)
+            {
+                const auto s = processor.getBandSettings (k, b);
+                active[(size_t) b] = s.on;
+
+                if (s.on)
+                    computeBandStages (s, sr, stages[(size_t) b],
+                                       hasDynamics (s) && ! s.spectral ? processor.getDynamicGainDb (k, b) : 0.0f);
+            }
+
+            for (int i = 0; i < numPoints; ++i)
+            {
+                const double f = pointFreq ((float) i);
+                double mag = 1.0;
+
+                for (int b = 0; b < numSlots; ++b)
+                    if (active[(size_t) b])
+                        mag *= stages[(size_t) b].getMagnitudeForFrequency (f, sr);
+
+                // Spectral-Modus: Gain-Aenderung genau bei dieser Frequenz dazu
+                stageDb[(size_t) k][(size_t) i] = (float) juce::Decibels::gainToDecibels (mag, -100.0)
+                                                  + processor.getSpectralGainDb (k, f);
+            }
         }
 
         for (int i = 0; i < numPoints; ++i)
         {
-            const double f = pointFreq ((float) i);
-            double mag = 1.0;
+            if (viewStage >= 0)
+            {
+                eqDb[(size_t) i] = stageDb[(size_t) viewStage][(size_t) i];
+                continue;
+            }
 
-            for (int b = 0; b < numSlots; ++b)
-                if (active[(size_t) b])
-                    mag *= stages[(size_t) b].getMagnitudeForFrequency (f, sr);
+            float sum = 0.0f;
 
-            // Spectral-Modus: Gain-Aenderung genau bei dieser Frequenz dazu
-            eqDb[(size_t) i] = (float) juce::Decibels::gainToDecibels (mag, -100.0)
-                               + processor.getSpectralGainDb (f);
+            for (int k = 0; k < n; ++k)
+                if (processor.isStageOn (k))
+                    sum += stageDb[(size_t) k][(size_t) i];
+
+            eqDb[(size_t) i] = sum;
         }
     }
 
@@ -296,19 +408,35 @@ private:
         g.strokePath (spec, juce::PathStrokeType (1.0f));
 
         // EQ-Kurve (+-24 dB um die Mittellinie)
-        juce::Path eq;
-
-        for (int i = 0; i < numPoints; ++i)
+        auto curvePath = [&] (const std::array<float, (size_t) numPoints>& values)
         {
-            const float db = juce::jlimit (-eqRangeDb, eqRangeDb, eqDb[(size_t) i]);
-            const float y = juce::jmap (db, -eqRangeDb, eqRangeDb, area.getBottom() - 2.0f, area.getY() + 2.0f);
+            juce::Path eq;
 
-            if (i == 0) eq.startNewSubPath (xAt (i), y);
-            else        eq.lineTo (xAt (i), y);
+            for (int i = 0; i < numPoints; ++i)
+            {
+                const float db = juce::jlimit (-eqRangeDb, eqRangeDb, values[(size_t) i]);
+                const float y = juce::jmap (db, -eqRangeDb, eqRangeDb, area.getBottom() - 2.0f, area.getY() + 2.0f);
+
+                if (i == 0) eq.startNewSubPath (xAt (i), y);
+                else        eq.lineTo (xAt (i), y);
+            }
+
+            return eq;
+        };
+
+        // Bei "Alle" mit mehreren EQs: jeder EQ duenn in seiner Farbe, weiss = Summe
+        if (viewStage < 0 && numShownStages > 1)
+        {
+            for (int k = 0; k < numShownStages; ++k)
+            {
+                const bool on = processor.isStageOn (k);
+                g.setColour (stageColour (k).withAlpha (on ? 0.75f : 0.25f));
+                g.strokePath (curvePath (stageDb[(size_t) k]), juce::PathStrokeType (1.2f));
+            }
         }
 
-        g.setColour (juce::Colours::white.withAlpha (0.9f));
-        g.strokePath (eq, juce::PathStrokeType (1.8f));
+        g.setColour (juce::Colours::white.withAlpha (viewStage >= 0 && ! processor.isStageOn (viewStage) ? 0.35f : 0.9f));
+        g.strokePath (curvePath (eqDb), juce::PathStrokeType (1.8f));
     }
 
     InstanceOverview& overview;
@@ -328,7 +456,10 @@ private:
     std::array<float, (size_t) SpectrumTap::size * 2> fftData {};
     std::array<float, (size_t) numPoints> spectrumDb {};
     std::array<float, (size_t) numPoints> eqDb {};
+    std::array<std::array<float, (size_t) numPoints>, maxEqStages> stageDb {};
     juce::uint32 lastWritten = 0;
+    int viewStage = -1;        // -1 = alle EQs zusammen
+    int numShownStages = 1;
 };
 
 //==============================================================================
@@ -483,6 +614,6 @@ void InstanceOverview::paint (juce::Graphics& g)
     }
 
     g.drawText ("Instanz", juce::Rectangle<int> (vp.getX() + 10, vp.getY() - 18, 200, 16), juce::Justification::centredLeft);
-    g.drawText (juce::String::fromUTF8 ("Spektrum nach dem EQ  \xc2\xb7  wei\xc3\x9f" "e Linie = EQ-Kurve (\xc2\xb1" "24 dB)"),
-                juce::Rectangle<int> (vp.getRight() - 420, vp.getY() - 48, 410, 18), juce::Justification::centredRight);
+    g.drawText (juce::String::fromUTF8 ("Spektrum nach dem EQ  \xc2\xb7  wei\xc3\x9f" "e Linie = EQ-Kurve (\xc2\xb1" "24 dB)  \xc2\xb7  farbig = einzelne EQs"),
+                juce::Rectangle<int> (vp.getRight() - 600, vp.getY() - 48, 590, 18), juce::Justification::centredRight);
 }
