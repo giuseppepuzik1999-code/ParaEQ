@@ -335,9 +335,20 @@ void EditorContent::resized()
 
 //==============================================================================
 EQAudioProcessorEditor::EQAudioProcessorEditor (EQAudioProcessor& p)
-    : AudioProcessorEditor (&p), audioProcessor (p), content (p)
+    : AudioProcessorEditor (&p), audioProcessor (p), instanceBar (p), overview (p)
 {
-    addAndMakeVisible (content);
+    showInstance (p);
+    addChildComponent (overview);
+    addAndMakeVisible (instanceBar);
+
+    instanceBar.onInstanceChosen = [this] (EQAudioProcessor& target)
+    {
+        setOverviewShown (false);
+        showInstance (target);
+    };
+    instanceBar.onOverviewToggled = [this] (bool shown) { setOverviewShown (shown); };
+    overview.onOpenInstance = instanceBar.onInstanceChosen;
+    InstanceRegistry::get().addListener (this);
 
     constexpr int w = EditorContent::baseWidth;
     constexpr int h = EditorContent::baseHeight;
@@ -356,13 +367,69 @@ EQAudioProcessorEditor::EQAudioProcessorEditor (EQAudioProcessor& p)
     restoringSize = false;
 }
 
+EQAudioProcessorEditor::~EQAudioProcessorEditor()
+{
+    InstanceRegistry::get().removeListener (this);
+}
+
+void EQAudioProcessorEditor::showInstance (EQAudioProcessor& target)
+{
+    if (viewed == &target && content != nullptr)
+        return;
+
+    content.reset();   // alte Oberflaeche (und ihre Verbindungen zur alten Instanz) zuerst loesen
+    viewed = &target;
+    content = std::make_unique<EditorContent> (target);
+    addAndMakeVisible (*content);
+    content->setVisible (! overview.isVisible());
+    content->toBack();   // Instanzen-Leiste bleibt darueber
+
+    instanceBar.setViewedInstance (target);
+    resized();
+}
+
+void EQAudioProcessorEditor::setOverviewShown (bool shown)
+{
+    overview.setVisible (shown);
+    instanceBar.setOverviewShown (shown);
+
+    if (content != nullptr)
+        content->setVisible (! shown);   // spart auch die Rechenzeit des Haupt-Analyzers
+}
+
+void EQAudioProcessorEditor::instanceAboutToBeRemoved (EQAudioProcessor& p)
+{
+    // Die angezeigte fremde Instanz wird geloescht -> zurueck zur eigenen
+    if (&p == viewed && &p != &audioProcessor)
+        showInstance (audioProcessor);
+}
+
+void EQAudioProcessorEditor::paint (juce::Graphics& g)
+{
+    // Hintergrund (sichtbar, solange die Vergleichsansicht die Oberflaeche ersetzt)
+    g.fillAll (getLookAndFeel().findColour (juce::ResizableWindow::backgroundColourId));
+}
+
 void EQAudioProcessorEditor::resized()
 {
     // Die Oberflaeche bleibt intern immer 1120 x 880 gross und wird als Ganzes skaliert
+    if (getWidth() <= 0)
+        return;   // noch keine Groesse (waehrend des Aufbaus)
+
     const float scale = (float) getWidth() / (float) EditorContent::baseWidth;
 
-    content.setTransform (juce::AffineTransform::scale (scale));
-    content.setBounds (0, 0, EditorContent::baseWidth, EditorContent::baseHeight);
+    if (content != nullptr)
+    {
+        content->setTransform (juce::AffineTransform::scale (scale));
+        content->setBounds (0, 0, EditorContent::baseWidth, EditorContent::baseHeight);
+    }
+
+    // Instanzen-Leiste links neben dem Titel, wird genauso skaliert
+    instanceBar.setTransform (juce::AffineTransform::scale (scale));
+    instanceBar.setBounds (10, 6, EditorContent::baseWidth - 20, 30);
+
+    overview.setTransform (juce::AffineTransform::scale (scale));
+    overview.setBounds (0, 40, EditorContent::baseWidth, EditorContent::baseHeight - 40);
 
     if (! restoringSize)
         audioProcessor.editorWidth.store (getWidth());

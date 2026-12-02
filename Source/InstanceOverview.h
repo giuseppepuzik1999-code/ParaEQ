@@ -1,0 +1,57 @@
+#pragma once
+
+#include "PluginProcessor.h"
+#include "InstanceRegistry.h"
+#include <functional>
+#include <memory>
+#include <vector>
+
+// Uebersicht aller ParaEQ-Instanzen im Projekt (ueber "Vergleich" in der Instanzen-Leiste):
+//  - Liste in frei waehlbarer Reihenfolge (Pfeile hoch/runter oder "Nach Name sortieren")
+//  - Instanzen aus- und wieder einblenden (Haekchen)
+//  - die Spektren (RTA nach dem EQ) und EQ-Kurven aller sichtbaren Instanzen untereinander,
+//    mit gleicher Frequenzachse, damit man sie direkt vergleichen kann
+//  - "Oeffnen" zeigt die Instanz im aktuellen Fenster zum Bearbeiten
+class InstanceOverview : public juce::Component,
+                         private juce::ChangeListener,
+                         private InstanceRegistry::Listener,
+                         private juce::Timer
+{
+public:
+    explicit InstanceOverview (EQAudioProcessor& ownProcessor);
+    ~InstanceOverview() override;
+
+    // Benutzer will eine Instanz bearbeiten
+    std::function<void (EQAudioProcessor&)> onOpenInstance;
+
+    void paint (juce::Graphics&) override;
+    void resized() override;
+    void visibilityChanged() override;
+
+    // Gemeinsame Frequenzachse aller Spektren (Bereich der Spektren innerhalb einer Zeile)
+    static constexpr int listWidth = 300;
+    static float freqToX (float freq, float width);
+
+    class Row;
+
+private:
+    void changeListenerCallback (juce::ChangeBroadcaster*) override;
+    void instanceAboutToBeRemoved (EQAudioProcessor&) override;
+    void timerCallback() override;
+
+    void rebuildRows (const EQAudioProcessor* excluded = nullptr);
+    void layoutRows();
+
+    EQAudioProcessor& own;
+
+    juce::TextButton sortButton { "Nach Name sortieren" };
+    juce::TextButton showAllButton { "Alle einblenden" };
+
+    juce::Viewport viewport;
+    juce::Component rowHolder;
+    std::vector<std::unique_ptr<Row>> rows;
+
+    juce::dsp::FFT fft { 13 };   // 8192 Samples, wie der Haupt-Analyzer
+
+    JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR (InstanceOverview)
+};

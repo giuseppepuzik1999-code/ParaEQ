@@ -1,5 +1,6 @@
 #include "PluginProcessor.h"
 #include "PluginEditor.h"
+#include "InstanceRegistry.h"
 
 namespace
 {
@@ -155,6 +156,8 @@ EQAudioProcessor::EQAudioProcessor()
     outGainParam   = apvts.getRawParameterValue (ParamIDs::outGain);
     rtaPreParam    = apvts.getRawParameterValue (ParamIDs::rtaPre);
     rtaPostParam   = apvts.getRawParameterValue (ParamIDs::rtaPost);
+
+    InstanceRegistry::get().add (*this);   // fuer das Instanzen-Menue
 }
 
 juce::AudioProcessorValueTreeState::ParameterLayout EQAudioProcessor::createLayout()
@@ -517,6 +520,8 @@ void EQAudioProcessor::processBlock (juce::AudioBuffer<float>& buffer, juce::Mid
 
     if (rtaPostOn)
         pushToAnalyzer (buffer, postFifo);
+
+    compareTap.push (buffer);   // nur aktiv, wenn die Instanzen-Uebersicht offen ist
 }
 
 juce::AudioProcessorEditor* EQAudioProcessor::createEditor()
@@ -532,6 +537,9 @@ void EQAudioProcessor::getStateInformation (juce::MemoryBlock& destData)
     if (const int w = editorWidth.load(); w > 0)
         xml->setAttribute ("editorWidth", w);
 
+    // Instanzen-Menue: eigener Name, Position in der Liste, ausgeblendet
+    InstanceRegistry::get().saveToXml (*this, *xml);
+
     copyXmlToBinary (*xml, destData);
 }
 
@@ -546,8 +554,26 @@ void EQAudioProcessor::setStateInformation (const void* data, int sizeInBytes)
         editorWidth.store (xml->getIntAttribute ("editorWidth", 0));
         xml->removeAttribute ("editorWidth");
 
+        InstanceRegistry::get().loadFromXml (*this, *xml);   // entfernt seine Eintraege aus xml
+
         apvts.replaceState (juce::ValueTree::fromXml (*xml));
     }
+}
+
+EQAudioProcessor::~EQAudioProcessor()
+{
+    InstanceRegistry::get().remove (*this);
+}
+
+void EQAudioProcessor::updateTrackProperties (const TrackProperties& properties)
+{
+    // Unbekannte Farbe meldet JUCE als transparentBlack
+    std::optional<juce::Colour> colour;
+
+    if (! properties.colour.isTransparent())
+        colour = properties.colour;
+
+    InstanceRegistry::get().setTrackInfo (*this, properties.name, colour);
 }
 
 juce::AudioProcessor* JUCE_CALLTYPE createPluginFilter()

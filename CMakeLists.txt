@@ -42,7 +42,14 @@ target_sources(ParaEQ PRIVATE
     Source/PluginEditor.cpp
     Source/PluginEditor.h
     Source/AnalyzerComponent.cpp
-    Source/AnalyzerComponent.h)
+    Source/AnalyzerComponent.h
+    Source/InstanceRegistry.cpp
+    Source/InstanceRegistry.h
+    Source/InstanceBar.cpp
+    Source/InstanceBar.h
+    Source/InstanceOverview.cpp
+    Source/InstanceOverview.h
+    Source/SpectrumTap.h)
 
 target_compile_definitions(ParaEQ PUBLIC
     JUCE_WEB_BROWSER=0

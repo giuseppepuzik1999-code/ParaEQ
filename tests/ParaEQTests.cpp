@@ -3,6 +3,8 @@
 // pruefen, ob das Ergebnis stimmt. Start: ctest --test-dir build -C Release --output-on-failure
 
 #include "PluginProcessor.h"
+#include "PluginEditor.h"
+#include "InstanceRegistry.h"
 #include <juce_gui_basics/juce_gui_basics.h>
 #include <iostream>
 
@@ -328,6 +330,131 @@ public:
             juce::Graphics g (img);
             editor->paintEntireComponent (g, false);
             restored.editorBeingDeleted (editor.get());
+        }
+
+        beginTest ("Instanzen-Menue: Liste, Namen, Reihenfolge, Ausblenden");
+        {
+            auto& registry = InstanceRegistry::get();
+            const auto before = registry.getInstances().size();
+
+            auto a = std::make_unique<EQAudioProcessor>();
+            auto b = std::make_unique<EQAudioProcessor>();
+            auto c = std::make_unique<EQAudioProcessor>();
+            expectEquals ((int) registry.getInstances().size(), (int) before + 3);
+
+            // Name: eigener Name > Spurname > "ParaEQ <Nummer>"
+            expect (registry.getDisplayName (*a).startsWith ("ParaEQ "));
+            juce::AudioProcessor::TrackProperties track;
+            track.name = "Vocals";
+            b->updateTrackProperties (track);
+            expectEquals (registry.getDisplayName (*b), juce::String ("Vocals"));
+            registry.setCustomName (*c, "Bass");
+            expectEquals (registry.getDisplayName (*c), juce::String ("Bass"));
+            registry.setCustomName (*a, "Drums");
+
+            auto order = [&]
+            {
+                juce::StringArray names;
+                for (auto* p : registry.getInstances())
+                    if (p == a.get() || p == b.get() || p == c.get())
+                        names.add (registry.getDisplayName (*p));
+                return names.joinIntoString (",");
+            };
+
+            expectEquals (order(), juce::String ("Drums,Vocals,Bass"));
+            registry.sortByName();
+            expectEquals (order(), juce::String ("Bass,Drums,Vocals"));
+            registry.move (*b, -1);
+            expectEquals (order(), juce::String ("Bass,Vocals,Drums"));
+
+            registry.setHidden (*a, true);
+            expect (registry.isHidden (*a));
+
+            // Name, Position und Ausblenden wandern mit dem Projekt, Parameter bleiben unberuehrt
+            juce::MemoryBlock state;
+            a->getStateInformation (state);
+            a.reset();
+            expectEquals ((int) registry.getInstances().size(), (int) before + 2);
+
+            auto restored = std::make_unique<EQAudioProcessor>();
+            restored->setStateInformation (state.getData(), (int) state.getSize());
+            expectEquals (registry.getDisplayName (*restored), juce::String ("Drums"));
+            expect (registry.isHidden (*restored));
+            expect (! restored->apvts.state.hasProperty ("instanceName"));
+        }
+
+        beginTest ("Instanzen-Menue: anderes Plugin im Fenster bearbeiten, Vergleich, Loeschen");
+        {
+            EQAudioProcessor own;
+            auto other = std::make_unique<EQAudioProcessor>();
+
+            for (auto* p : { &own, other.get() })
+            {
+                p->setRateAndBufferSizeDetails (48000.0, 512);
+                p->prepareToPlay (48000.0, 512);
+            }
+
+            std::unique_ptr<juce::AudioProcessorEditor> editor (own.createEditorIfNeeded());
+            InstanceBar* bar = nullptr;
+            for (auto* child : editor->getChildren())
+                if (auto* b = dynamic_cast<InstanceBar*> (child))
+                    bar = b;
+
+            expect (bar != nullptr);
+            if (bar == nullptr)
+                return;
+
+            // Andere Instanz anzeigen und ueber deren Oberflaeche einen Parameter aendern
+            bar->onInstanceChosen (*other);
+            auto* gainSlider = [&]() -> juce::Slider*
+            {
+                std::function<juce::Slider* (juce::Component&)> findGain = [&] (juce::Component& c) -> juce::Slider*
+                {
+                    for (auto* child : c.getChildren())
+                    {
+                        if (auto* s = dynamic_cast<juce::Slider*> (child); s != nullptr && s->isVisible()
+                                && s->getSliderStyle() == juce::Slider::LinearVertical)
+                            return s;
+                        if (auto* found = findGain (*child))
+                            return found;
+                    }
+                    return nullptr;
+                };
+                return findGain (*editor);
+            }();
+
+            expect (gainSlider != nullptr);
+            if (gainSlider != nullptr)
+            {
+                gainSlider->setValue (5.0, juce::sendNotificationSync);   // Gain von Band 1 der anderen Instanz
+                expectWithinAbsoluteError (other->getBandSettings (0).gain, 5.0f, 0.01f);
+                expectWithinAbsoluteError (own.getBandSettings (0).gain, 0.0f, 0.01f);
+            }
+
+            // Vergleichsansicht mit Audio zeichnen
+            bar->onOverviewToggled (true);
+            juce::AudioBuffer<float> buffer (2, 512);
+            juce::MidiBuffer midi;
+            for (int i = 0; i < 512; ++i)
+                buffer.setSample (0, i, 0.3f * std::sin ((float) i * 0.1f));
+            other->processBlock (buffer, midi);
+
+            juce::Image img (juce::Image::ARGB, editor->getWidth(), editor->getHeight(), true);
+            {
+                juce::Graphics g (img);
+                editor->paintEntireComponent (g, false);
+            }
+
+            // Angezeigte Instanz wird aus dem Projekt geloescht -> Fenster zeigt wieder die eigene
+            bar->onOverviewToggled (false);
+            bar->onInstanceChosen (*other);
+            other.reset();
+            {
+                juce::Graphics g (img);
+                editor->paintEntireComponent (g, false);
+            }
+
+            own.editorBeingDeleted (editor.get());
         }
     }
 };
