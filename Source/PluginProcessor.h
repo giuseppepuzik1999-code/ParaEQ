@@ -7,7 +7,26 @@
 #include <array>
 #include <vector>
 
-constexpr int numBands = 8;
+// Frei hinzufuegbare Baender (Peak/Shelf). Fuer die Host-Automation gibt es immer alle
+// maxBands Parametersaetze, ob ein Band benutzt wird, steuert der Parameter b<n>_used.
+constexpr int maxBands = 16;
+constexpr int defaultNumBands = 3;     // so viele Baender sind beim Einfuegen des Plugins da
+
+// Low Cut und High Cut sind feste, eigene Filter. Intern werden sie wie zwei zusaetzliche
+// Baender ("Slots") hinter den normalen Baendern behandelt.
+constexpr int lowCutSlot  = maxBands;
+constexpr int highCutSlot = maxBands + 1;
+constexpr int numSlots    = maxBands + 2;
+
+inline bool isCutSlot (int slot) { return slot == lowCutSlot || slot == highCutSlot; }
+
+// Kurzname fuer Anzeige: "1" ... "16", "LC", "HC"
+inline juce::String slotLabel (int slot)
+{
+    if (slot == lowCutSlot)  return "LC";
+    if (slot == highCutSlot) return "HC";
+    return juce::String (slot + 1);
+}
 
 namespace ParamIDs
 {
@@ -17,11 +36,19 @@ namespace ParamIDs
     inline constexpr const char* viewLinear = "view_linear"; // Frequenzachse linear statt logarithmisch
 }
 
-// Parameter-IDs der Baender: b1_on, b1_type, b1_slope, b1_freq, b1_gain, b1_q,
-// b1_thresh, b1_range, b1_attack, b1_release, b2_on, ...
-inline juce::String paramId (int band, const juce::String& suffix)
+// Parameter-IDs der Baender: b1_used, b1_on, b1_type, b1_slope, b1_freq, b1_gain, b1_q,
+// b1_thresh, b1_range, b1_attack, b1_release, b2_used, ...
+// Low Cut / High Cut: lc_on, lc_freq, lc_slope, lc_q bzw. hc_on, ...
+inline juce::String paramPrefix (int slot)
 {
-    return "b" + juce::String (band + 1) + "_" + suffix;
+    if (slot == lowCutSlot)  return "lc_";
+    if (slot == highCutSlot) return "hc_";
+    return "b" + juce::String (slot + 1) + "_";
+}
+
+inline juce::String paramId (int slot, const juce::String& suffix)
+{
+    return paramPrefix (slot) + suffix;
 }
 
 //==============================================================================
@@ -273,8 +300,22 @@ public:
     void getStateInformation (juce::MemoryBlock& destData) override;
     void setStateInformation (const void* data, int sizeInBytes) override;
 
-    // Aktuelle Einstellungen eines Bands (thread-sicher, wird auch von der GUI benutzt)
+    // Aktuelle Einstellungen eines Bands (thread-sicher, wird auch von der GUI benutzt).
+    // "on" ist nur true, wenn das Band benutzt wird und eingeschaltet ist.
     BandSettings getBandSettings (int band) const;
+
+    // Ist das Band vorhanden (hinzugefuegt)? Low Cut / High Cut sind immer vorhanden.
+    bool isBandUsed (int slot) const;
+    int getNumUsedBands() const;
+
+    // Band hinzufuegen (setzt alle Werte des freien Bands zurueck) bzw. entfernen.
+    // Nur vom Message-Thread aufrufen. addBand liefert das neue Band oder -1, wenn alle belegt sind.
+    int addBand (float freq, float gainDb = 0.0f, int type = typePeak);
+    void removeBand (int slot);
+
+    // Zoom der Frequenzachse im Analyzer (nur Anzeige, wird mit dem Projekt gespeichert)
+    std::atomic<bool>  zoomOn { false };
+    std::atomic<float> zoomMinFreq { 20.0f }, zoomMaxFreq { 20000.0f };
 
     // Momentane Gain-Aenderung der Dynamik pro Band (dB), fuer die Anzeige
     float getDynamicGainDb (int band) const { return dynGainDisplay[(size_t) band].load (std::memory_order_relaxed); }
@@ -298,6 +339,7 @@ private:
 
     struct BandParams
     {
+        std::atomic<float>* used  = nullptr;   // nur normale Baender
         std::atomic<float>* on    = nullptr;
         std::atomic<float>* type  = nullptr;
         std::atomic<float>* slope = nullptr;
@@ -310,9 +352,9 @@ private:
         std::atomic<float>* release = nullptr;
     };
 
-    std::array<BandParams, numBands> params;
-    std::array<BandSettings, numBands> lastState;
-    std::array<BandStages, numBands> bandStages {};
+    std::array<BandParams, numSlots> params;
+    std::array<BandSettings, numSlots> lastState;
+    std::array<BandStages, numSlots> bandStages {};
 
     std::atomic<float>* outGainParam   = nullptr;
     std::atomic<float>* rtaPreParam    = nullptr;
@@ -320,19 +362,22 @@ private:
     float lastOutGain = 1.0f;
 
     // [Kanal][Band][Stufe], maximal Stereo
-    std::array<std::array<std::array<Biquad, maxStages>, numBands>, 2> filters {};
+    std::array<std::array<std::array<Biquad, maxStages>, numSlots>, 2> filters {};
 
     // Dynamik: Sidechain-Filter [Band][Kanal], Huellkurve und aktuell angewendete Gain-Aenderung
-    std::array<StageCoeffs, numBands> sidechainCoeffs {};
-    std::array<std::array<Biquad, 2>, numBands> sidechainFilters {};
-    std::array<float, numBands> envelope {};
-    std::array<float, numBands> appliedDynDb {};
-    std::array<float, numBands> attackCoeff {}, releaseCoeff {};
+    std::array<StageCoeffs, numSlots> sidechainCoeffs {};
+    std::array<std::array<Biquad, 2>, numSlots> sidechainFilters {};
+    std::array<float, numSlots> envelope {};
+    std::array<float, numSlots> appliedDynDb {};
+    std::array<float, numSlots> attackCoeff {}, releaseCoeff {};
 
-    std::array<std::atomic<float>, numBands> dynGainDisplay {};
-    std::array<std::atomic<float>, numBands> levelDisplay {};
+    std::array<std::atomic<float>, numSlots> dynGainDisplay {};
+    std::array<std::atomic<float>, numSlots> levelDisplay {};
 
     void resetBandState (int band);
+    void setParameterFromUi (const juce::String& id, float value);
+    static void migrateStateV1 (juce::XmlElement& xml);
+    void addMissingParameters (juce::XmlElement& xml) const;
 
     std::vector<float> monoScratch;
     SampleFifo preFifo, postFifo;

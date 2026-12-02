@@ -3,11 +3,18 @@
 #include "PluginProcessor.h"
 #include <array>
 #include <functional>
+#include <vector>
 
-// Farbe eines Bands, wird im Analyzer und im Bandbereich darunter benutzt
-inline juce::Colour bandColour (int band)
+// Farbe eines Bands, wird im Analyzer und im Bandbereich darunter benutzt.
+// Low Cut / High Cut sind hellgrau, die Baender bekommen verteilte Farbtoene.
+inline juce::Colour bandColour (int slot)
 {
-    return juce::Colour::fromHSV ((float) band / (float) numBands, 0.6f, 0.95f, 1.0f);
+    if (isCutSlot (slot))
+        return juce::Colour (0xffc5ccd6);
+
+    // Goldener Winkel: auch benachbarte Baender haben deutlich verschiedene Farben
+    const float hue = std::fmod (0.02f + 0.381966f * (float) slot, 1.0f);
+    return juce::Colour::fromHSV (hue, 0.6f, 0.95f, 1.0f);
 }
 
 // Zeigt das Echtzeit-Spektrum (Pre und Post EQ), die Summenkurve aller EQ-Baender
@@ -35,6 +42,15 @@ public:
     int getSelectedBand() const { return selectedBand; }
     std::function<void (int)> onBandSelected;
 
+    // Band hinzufuegen/entfernen ueber den Analyzer (Doppelklick, Rechtsklick-Menue)
+    void addBandAt (float freq, float gainDb);
+    void removeBand (int slot);
+    std::function<void()> onBandsChanged;
+
+    // Sichtbarer Frequenzbereich (beruecksichtigt den Zoom)
+    float getViewMinFreq() const;
+    float getViewMaxFreq() const;
+
 private:
     static constexpr int fftOrder = 13;                 // 8192 Samples
     static constexpr int fftSize = 1 << fftOrder;
@@ -52,7 +68,9 @@ private:
 
     // Eintraege der Legende, ein Klick blendet die jeweilige Kurve ein oder aus
     // legendScale: Umschalter Log/Lin fuer die Frequenzachse (unten links)
-    enum LegendItem { legendNone = -1, legendPre = 0, legendPost = 1, legendScale = 2 };
+    // legendZoom: Zoom der Frequenzachse ein/aus, legendZoomReset: Zoom auf den ganzen Bereich
+    enum LegendItem { legendNone = -1, legendPre = 0, legendPost = 1, legendScale = 2,
+                      legendZoom = 3, legendZoomReset = 4 };
 
     void timerCallback() override;
     void updateTrack (Track&, SampleFifo&, bool active);
@@ -77,6 +95,16 @@ private:
     float freqAtX (float x) const;
     float eqDbToY (float db) const;
     float specDbToY (float db) const;
+
+    // Sichtbare Info-Felder/Punkte: Low Cut, die benutzten Baender, High Cut
+    std::vector<int> visibleSlots() const;
+    bool isNodeVisible (int slot) const;
+
+    bool isZoomed() const;
+    void setZoomRange (float lo, float hi);
+    void zoomAround (float x, float factor);
+    void showContextMenu (const juce::MouseEvent&, int band);
+    void drawFrequencyGrid (juce::Graphics&) const;
 
     juce::Point<float> nodePosition (int band) const;
     int findBandAt (juce::Point<float> position) const;
@@ -104,6 +132,8 @@ private:
     int selectedBand = 0;
     int draggedBand = -1;
     bool gainGestureActive = false;
+    bool panning = false;
+    float panStartMin = 0.0f, panStartMax = 0.0f;
     juce::Point<float> dragOffset;
 
     JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR (AnalyzerComponent)

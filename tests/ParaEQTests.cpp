@@ -80,6 +80,7 @@ public:
         beginTest ("Peak-Band +6 dB bei 1 kHz hebt genau dort um 6 dB an");
         {
             EQAudioProcessor proc;
+            setParam (proc, paramId (3, "used"), 1.0f);   // Band 4 hinzufuegen
             setParam (proc, paramId (3, "on"), 1.0f);
             setParam (proc, paramId (3, "type"), (float) typePeak);
             setParam (proc, paramId (3, "freq"), 1000.0f);
@@ -93,12 +94,153 @@ public:
         beginTest ("Low Cut bei 1 kHz daempft 50 Hz stark");
         {
             EQAudioProcessor proc;
-            setParam (proc, paramId (0, "on"), 1.0f);
-            setParam (proc, paramId (0, "type"), (float) typeLowCut);
-            setParam (proc, paramId (0, "freq"), 1000.0f);
+            setParam (proc, paramId (lowCutSlot, "on"), 1.0f);
+            setParam (proc, paramId (lowCutSlot, "freq"), 1000.0f);
 
             expectLessThan (measureGainDb (proc, 50.0f), -20.0f);
             expectWithinAbsoluteError (measureGainDb (proc, 10000.0f), 0.0f, 0.5f);
+        }
+
+        beginTest ("High Cut bei 2 kHz daempft 15 kHz stark");
+        {
+            EQAudioProcessor proc;
+            setParam (proc, paramId (highCutSlot, "freq"), 2000.0f);
+            setParam (proc, paramId (highCutSlot, "slope"), 3.0f);   // 24 dB/oct
+
+            expectLessThan (measureGainDb (proc, 15000.0f), -40.0f);
+            expectWithinAbsoluteError (measureGainDb (proc, 100.0f), 0.0f, 0.5f);
+        }
+
+        beginTest ("Standard: 3 Baender, Low Cut und High Cut vorhanden");
+        {
+            EQAudioProcessor proc;
+            expectEquals (proc.getNumUsedBands(), defaultNumBands);
+
+            for (int b = 0; b < maxBands; ++b)
+                expect (proc.isBandUsed (b) == (b < defaultNumBands), "Band " + juce::String (b + 1));
+
+            expect (proc.getBandSettings (lowCutSlot).type == typeLowCut);
+            expect (proc.getBandSettings (highCutSlot).type == typeHighCut);
+            expect (proc.isBandUsed (lowCutSlot) && proc.isBandUsed (highCutSlot));
+        }
+
+        beginTest ("Band hinzufuegen und entfernen");
+        {
+            EQAudioProcessor proc;
+
+            // Unbenutztes Band hat keine Wirkung, auch wenn seine Werte etwas einstellen
+            setParam (proc, paramId (defaultNumBands, "gain"), 12.0f);
+            setParam (proc, paramId (defaultNumBands, "freq"), 1000.0f);
+            expectWithinAbsoluteError (measureGainDb (proc, 1000.0f), 0.0f, 0.2f);
+
+            // Hinzufuegen nimmt das erste freie Band und setzt seine alten Werte zurueck
+            const int band = proc.addBand (3000.0f, 6.0f);
+            expectEquals (band, defaultNumBands);
+            expectEquals (proc.getNumUsedBands(), defaultNumBands + 1);
+            expectWithinAbsoluteError (measureGainDb (proc, 3000.0f), 6.0f, 0.3f);
+            expectWithinAbsoluteError (proc.getBandSettings (band).gain, 6.0f, 0.01f);   // alte +12 dB sind weg
+
+            proc.removeBand (band);
+            expectEquals (proc.getNumUsedBands(), defaultNumBands);
+            expectWithinAbsoluteError (measureGainDb (proc, 3000.0f), 0.0f, 0.2f);
+
+            // Alle Plaetze belegt: weiteres Hinzufuegen geht nicht
+            while (proc.addBand (500.0f) >= 0) {}
+            expectEquals (proc.getNumUsedBands(), maxBands);
+            expectEquals (proc.addBand (500.0f), -1);
+        }
+
+        beginTest ("Alte Projekte (bis 0.6) laden: Cut-Baender werden zu Low/High Cut");
+        {
+            // Zustand wie ihn Version 0.6 gespeichert hat: 8 Baender, Band 1 = Low Cut 80 Hz,
+            // Band 3 = Peak +6 dB bei 1 kHz, Band 8 = High Cut (aus), Rest aus
+            juce::XmlElement xml ("PARAMETERS");
+            xml.setAttribute ("editorWidth", 1300);
+
+            auto add = [&xml] (const juce::String& id, double value)
+            {
+                auto* e = xml.createNewChildElement ("PARAM");
+                e->setAttribute ("id", id);
+                e->setAttribute ("value", value);
+            };
+
+            for (int b = 0; b < 8; ++b)
+            {
+                const int type = b == 0 ? typeLowCut : b == 7 ? typeHighCut : typePeak;
+                add (paramId (b, "on"),    b == 0 || b == 2 ? 1.0 : 0.0);
+                add (paramId (b, "type"),  type);
+                add (paramId (b, "slope"), b == 0 ? 3.0 : 1.0);
+                add (paramId (b, "freq"),  b == 0 ? 80.0 : b == 2 ? 1000.0 : 5000.0);
+                add (paramId (b, "gain"),  b == 2 ? 6.0 : 0.0);
+                add (paramId (b, "q"),     b == 2 ? 1.0 : 0.71);
+            }
+
+            add (ParamIDs::outGain, 0.0);
+
+            juce::MemoryBlock oldState;
+            juce::AudioProcessor::copyXmlToBinary (xml, oldState);
+
+            EQAudioProcessor proc;
+            proc.addBand (200.0f, 12.0f);   // vorher etwas verstellen: darf nicht stehen bleiben
+            proc.setStateInformation (oldState.getData(), (int) oldState.getSize());
+
+            expectEquals (proc.editorWidth.load(), 1300);
+            expectEquals (proc.getNumUsedBands(), 1);   // nur das eingeschaltete Peak-Band
+            expect (proc.isBandUsed (2));
+
+            const auto lc = proc.getBandSettings (lowCutSlot);
+            expect (lc.on);
+            expectWithinAbsoluteError (lc.freq, 80.0f, 0.01f);
+            expectEquals (lc.slopeIndex, 3);
+
+            expect (! proc.getBandSettings (highCutSlot).on);   // war im alten Projekt aus
+
+            // Klang wie vorher: +6 dB bei 1 kHz, 30 Hz stark abgesenkt
+            expectWithinAbsoluteError (measureGainDb (proc, 1000.0f), 6.0f, 0.3f);
+            expectLessThan (measureGainDb (proc, 30.0f), -20.0f);
+        }
+
+        beginTest ("Alte Projekte ohne Low Cut: fester Low Cut bleibt aus");
+        {
+            juce::XmlElement xml ("PARAMETERS");
+
+            for (int b = 0; b < 8; ++b)
+            {
+                auto* on = xml.createNewChildElement ("PARAM");
+                on->setAttribute ("id", paramId (b, "on"));
+                on->setAttribute ("value", 0.0);
+                auto* type = xml.createNewChildElement ("PARAM");
+                type->setAttribute ("id", paramId (b, "type"));
+                type->setAttribute ("value", (double) typePeak);
+            }
+
+            juce::MemoryBlock oldState;
+            juce::AudioProcessor::copyXmlToBinary (xml, oldState);
+
+            EQAudioProcessor proc;
+            proc.setStateInformation (oldState.getData(), (int) oldState.getSize());
+
+            expectEquals (proc.getNumUsedBands(), 0);
+            expect (! proc.getBandSettings (lowCutSlot).on);
+            expect (! proc.getBandSettings (highCutSlot).on);
+        }
+
+        beginTest ("Zoom des Analyzers wird im Projekt gespeichert");
+        {
+            EQAudioProcessor proc;
+            proc.zoomOn.store (true);
+            proc.zoomMinFreq.store (200.0f);
+            proc.zoomMaxFreq.store (2000.0f);
+
+            juce::MemoryBlock state;
+            proc.getStateInformation (state);
+
+            EQAudioProcessor restored;
+            restored.setStateInformation (state.getData(), (int) state.getSize());
+            expect (restored.zoomOn.load());
+            expectWithinAbsoluteError (restored.zoomMinFreq.load(), 200.0f, 0.01f);
+            expectWithinAbsoluteError (restored.zoomMaxFreq.load(), 2000.0f, 0.01f);
+            expectEquals (restored.getNumUsedBands(), defaultNumBands);
         }
 
         beginTest ("Output Gain -6 dB");
@@ -111,6 +253,7 @@ public:
         beginTest ("Dynamik: lautes Signal ueber dem Threshold wird abgesenkt");
         {
             EQAudioProcessor proc;
+            setParam (proc, paramId (3, "used"), 1.0f);   // Band 4 hinzufuegen
             setParam (proc, paramId (3, "on"), 1.0f);
             setParam (proc, paramId (3, "type"), (float) typePeak);
             setParam (proc, paramId (3, "freq"), 1000.0f);
@@ -202,8 +345,13 @@ public:
         beginTest ("Stille rein, Stille raus");
         {
             EQAudioProcessor proc;
-            for (int b = 0; b < numBands; ++b)
+            for (int b = 0; b < numSlots; ++b)
+            {
                 setParam (proc, paramId (b, "on"), 1.0f);
+
+                if (! isCutSlot (b))
+                    setParam (proc, paramId (b, "used"), 1.0f);
+            }
 
             proc.setRateAndBufferSizeDetails (48000.0, 256);
             proc.prepareToPlay (48000.0, 256);

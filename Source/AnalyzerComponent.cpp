@@ -10,6 +10,10 @@ namespace
     constexpr int   timerHz   = 30;
     constexpr float nodeHitRadius = 12.0f;
 
+    // Zoom: kleinster sichtbarer Bereich
+    constexpr float minZoomRatio = 1.5f;     // Log-Ansicht: hoechste/tiefste Frequenz mindestens 1.5
+    constexpr float minZoomSpanHz = 100.0f;  // Lin-Ansicht: mindestens 100 Hz breit
+
     const juce::Colour preColour   (0xff4dd0e1);
     const juce::Colour postColour  (0xff9ccc65);
     const juce::Colour curveColour (0xffffa94d);
@@ -20,6 +24,23 @@ namespace
             return juce::String (f / 1000.0f, 2) + " kHz";
 
         return juce::String (juce::roundToInt (f)) + " Hz";
+    }
+
+    // Kurze Beschriftung der Frequenzachse: 50, 1.5k, 12k ...
+    juce::String formatAxisFreq (float f)
+    {
+        if (f >= 1000.0f)
+        {
+            const float k = f / 1000.0f;
+            const bool whole = std::abs (k - std::round (k)) < 0.001f;
+            const bool tenth = std::abs (k * 10.0f - std::round (k * 10.0f)) < 0.01f;
+            return juce::String (k, whole ? 0 : (tenth ? 1 : 2)) + "k";
+        }
+
+        if (f < 100.0f && std::abs (f - std::round (f)) > 0.01f)
+            return juce::String (f, 1);
+
+        return juce::String (juce::roundToInt (f));
     }
 
     void setParamValue (juce::RangedAudioParameter* p, float value)
@@ -70,21 +91,160 @@ bool AnalyzerComponent::isLinearView() const
     return viewLinear->load() > 0.5f;
 }
 
+float AnalyzerComponent::getViewMinFreq() const
+{
+    return audioProcessor.zoomOn.load() ? juce::jlimit (minFreq, maxFreq, audioProcessor.zoomMinFreq.load()) : minFreq;
+}
+
+float AnalyzerComponent::getViewMaxFreq() const
+{
+    return audioProcessor.zoomOn.load() ? juce::jlimit (minFreq, maxFreq, audioProcessor.zoomMaxFreq.load()) : maxFreq;
+}
+
 float AnalyzerComponent::freqToX (float freq) const
 {
-    const float norm = isLinearView() ? (freq - minFreq) / (maxFreq - minFreq)
-                                      : std::log (freq / minFreq) / std::log (maxFreq / minFreq);
+    const float lo = getViewMinFreq(), hi = getViewMaxFreq();
+    const float norm = isLinearView() ? (freq - lo) / (hi - lo)
+                                      : std::log (freq / lo) / std::log (hi / lo);
     return plot.getX() + plot.getWidth() * norm;
 }
 
 float AnalyzerComponent::freqAtX (float x) const
 {
+    const float lo = getViewMinFreq(), hi = getViewMaxFreq();
     const float norm = (x - plot.getX()) / plot.getWidth();
 
     if (isLinearView())
-        return minFreq + norm * (maxFreq - minFreq);
+        return lo + norm * (hi - lo);
 
-    return minFreq * std::exp (norm * std::log (maxFreq / minFreq));
+    return lo * std::exp (norm * std::log (hi / lo));
+}
+
+//==============================================================================
+// Zoom der Frequenzachse. Ein- und ausgeschaltet wird er mit dem Knopf "Zoom" unten im
+// Analyzer. Ist er an, zoomt das Mausrad (ueber einer freien Stelle) um die Mausposition,
+// Ziehen auf einer freien Stelle verschiebt den Ausschnitt. Ausschalten zeigt wieder den
+// ganzen Bereich, der Ausschnitt bleibt aber fuer das naechste Einschalten gespeichert.
+bool AnalyzerComponent::isZoomed() const
+{
+    return audioProcessor.zoomOn.load()
+        && (getViewMinFreq() > minFreq * 1.001f || getViewMaxFreq() < maxFreq * 0.999f);
+}
+
+void AnalyzerComponent::setZoomRange (float lo, float hi)
+{
+    const bool linear = isLinearView();
+
+    // Mindestbreite einhalten
+    if (linear && hi - lo < minZoomSpanHz)
+    {
+        const float mid = 0.5f * (lo + hi);
+        lo = mid - 0.5f * minZoomSpanHz;
+        hi = mid + 0.5f * minZoomSpanHz;
+    }
+    else if (! linear && hi / lo < minZoomRatio)
+    {
+        const float mid = std::sqrt (lo * hi);
+        lo = mid / std::sqrt (minZoomRatio);
+        hi = mid * std::sqrt (minZoomRatio);
+    }
+
+    // Am Rand anstossen, ohne die Breite zu veraendern
+    if (lo < minFreq)
+    {
+        hi = linear ? hi + (minFreq - lo) : hi * (minFreq / lo);
+        lo = minFreq;
+    }
+
+    if (hi > maxFreq)
+    {
+        lo = linear ? lo - (hi - maxFreq) : lo / (hi / maxFreq);
+        hi = maxFreq;
+    }
+
+    audioProcessor.zoomMinFreq.store (juce::jlimit (minFreq, maxFreq, lo));
+    audioProcessor.zoomMaxFreq.store (juce::jlimit (minFreq, maxFreq, hi));
+    updateResponse();
+    repaint();
+}
+
+void AnalyzerComponent::zoomAround (float x, float factor)
+{
+    // factor < 1: hineinzoomen, > 1: herauszoomen. Die Frequenz unter der Maus bleibt stehen.
+    const float lo = getViewMinFreq(), hi = getViewMaxFreq();
+    const float anchor = freqAtX (x);
+
+    if (isLinearView())
+        setZoomRange (anchor - (anchor - lo) * factor, anchor + (hi - anchor) * factor);
+    else
+        setZoomRange (anchor * std::pow (lo / anchor, factor), anchor * std::pow (hi / anchor, factor));
+}
+
+std::vector<int> AnalyzerComponent::visibleSlots() const
+{
+    std::vector<int> slots { lowCutSlot };
+
+    for (int b = 0; b < maxBands; ++b)
+        if (audioProcessor.isBandUsed (b))
+            slots.push_back (b);
+
+    slots.push_back (highCutSlot);
+    return slots;
+}
+
+bool AnalyzerComponent::isNodeVisible (int slot) const
+{
+    if (! audioProcessor.isBandUsed (slot))
+        return false;
+
+    // Punkte ausserhalb des gezoomten Bereichs werden nicht gezeigt
+    const float f = audioProcessor.getBandSettings (slot).freq;
+    return f >= getViewMinFreq() * 0.999f && f <= getViewMaxFreq() * 1.001f;
+}
+
+void AnalyzerComponent::addBandAt (float freq, float gainDb)
+{
+    const int band = audioProcessor.addBand (freq, std::round (gainDb * 10.0f) / 10.0f);
+
+    if (band >= 0)
+    {
+        if (onBandsChanged)
+            onBandsChanged();
+
+        setSelectedBand (band);
+    }
+
+    repaint();
+}
+
+void AnalyzerComponent::removeBand (int slot)
+{
+    if (isCutSlot (slot))
+        return;
+
+    audioProcessor.removeBand (slot);
+
+    if (onBandsChanged)
+        onBandsChanged();
+
+    // Auswahl auf ein anderes vorhandenes Band legen
+    if (slot == selectedBand)
+    {
+        int next = lowCutSlot;
+
+        for (int b : visibleSlots())
+            if (! isCutSlot (b))
+            {
+                next = b;
+                if (b > slot)
+                    break;
+            }
+
+        selectedBand = -1;
+        setSelectedBand (next);
+    }
+
+    repaint();
 }
 
 void AnalyzerComponent::setSelectedBand (int band)
@@ -92,7 +252,7 @@ void AnalyzerComponent::setSelectedBand (int band)
     if (band == selectedBand)
         return;
 
-    selectedBand = juce::jlimit (0, numBands - 1, band);
+    selectedBand = juce::jlimit (0, numSlots - 1, band);
     repaint();
 
     if (onBandSelected)
@@ -101,13 +261,21 @@ void AnalyzerComponent::setSelectedBand (int band)
 
 juce::Rectangle<float> AnalyzerComponent::chipBounds (int band) const
 {
-    const float chipWidth = plot.getWidth() / (float) numBands;
-    return { plot.getX() + chipWidth * (float) band + 2.0f, 3.0f, chipWidth - 4.0f, 31.0f };
+    // Ein Info-Feld pro sichtbarem Band, nebeneinander, hoechstens 150 px breit
+    const auto slots = visibleSlots();
+    const auto it = std::find (slots.begin(), slots.end(), band);
+
+    if (it == slots.end())
+        return {};
+
+    const float chipWidth = juce::jmin (150.0f, plot.getWidth() / (float) slots.size());
+    const float startX = plot.getCentreX() - 0.5f * chipWidth * (float) slots.size();
+    return { startX + chipWidth * (float) (it - slots.begin()) + 2.0f, 3.0f, chipWidth - 4.0f, 31.0f };
 }
 
 int AnalyzerComponent::findChipAt (juce::Point<float> position) const
 {
-    for (int b = 0; b < numBands; ++b)
+    for (int b : visibleSlots())
         if (chipBounds (b).contains (position))
             return b;
 
@@ -243,11 +411,11 @@ void AnalyzerComponent::updateResponse()
 {
     const double sr = getSampleRate();
 
-    std::array<BandStages, numBands> dynamicStages, staticStages;
-    std::array<bool, numBands> active {}, dynamic {};
+    std::array<BandStages, numSlots> dynamicStages, staticStages;
+    std::array<bool, numSlots> active {}, dynamic {};
     anyDynamicActive = false;
 
-    for (int b = 0; b < numBands; ++b)
+    for (int b = 0; b < numSlots; ++b)
     {
         const auto s = audioProcessor.getBandSettings (b);
         active[(size_t) b] = s.on;
@@ -276,7 +444,7 @@ void AnalyzerComponent::updateResponse()
 
         double magnitude = 1.0, staticMagnitude = 1.0;
 
-        for (size_t b = 0; b < (size_t) numBands; ++b)
+        for (size_t b = 0; b < (size_t) numSlots; ++b)
         {
             if (! active[b])
                 continue;
@@ -336,11 +504,12 @@ void AnalyzerComponent::drawBandChips (juce::Graphics& g) const
 
     g.setFont (11.0f);
 
-    for (int b = 0; b < numBands; ++b)
+    for (int b : visibleSlots())
     {
         const auto s = audioProcessor.getBandSettings (b);
         const bool highlighted = (b == draggedBand || b == hoverBand || b == selectedBand);
         const auto chip = chipBounds (b);
+        const bool narrow = chip.getWidth() < 110.0f;   // viele Baender: kuerzere Texte
 
         const float alpha = s.on ? 1.0f : 0.35f;
 
@@ -353,8 +522,11 @@ void AnalyzerComponent::drawBandChips (juce::Graphics& g) const
         // Peak ist immer 12 dB/Oktave, bei den anderen Typen gilt die eingestellte Ordnung
         const int order = (s.type == typePeak) ? 2 : slopeOrders[(size_t) s.slopeIndex];
 
-        const juce::String line1 = juce::String (b + 1) + "  " + typeNames[s.type]
-                                 + (hasDynamics (s) ? "  DYN" : "");
+        static const juce::StringArray shortNames { "Peak", "LShelf", "HShelf", "LCut", "HCut" };
+        const juce::String name = isCutSlot (b) ? (b == lowCutSlot ? "Low Cut" : "High Cut")
+                                                : (narrow ? shortNames[s.type] : typeNames[s.type]);
+        const juce::String line1 = (isCutSlot (b) ? juce::String() : slotLabel (b) + "  ") + name
+                                 + (hasDynamics (s) ? (narrow ? " D" : "  DYN") : "");
         // Bei Cut-Filtern wirkt Q als Resonanz: Anzeige der Ueberhoehung statt des Q-Werts
         juce::String qText;
 
@@ -362,16 +534,19 @@ void AnalyzerComponent::drawBandChips (juce::Graphics& g) const
         {
             const float peakDb = resonancePeakDb (s.q);
 
-            if (s.q < flatCutQ - 0.005f)  qText = "Reso soft";
-            else if (peakDb < 0.05f)      qText = "Reso flat";
-            else                          qText = "Reso +" + juce::String (peakDb, 1) + " dB";
+            const juce::String reso = narrow ? "R " : "Reso ";
+
+            if (s.q < flatCutQ - 0.005f)  qText = reso + "soft";
+            else if (peakDb < 0.05f)      qText = reso + "flat";
+            else                          qText = reso + "+" + juce::String (peakDb, 1) + (narrow ? "" : " dB");
         }
         else
         {
             qText = "Q " + juce::String (s.q, 2);
         }
 
-        const juce::String line2 = qText + "  |  " + juce::String (6 * order) + " dB/oct";
+        const juce::String line2 = narrow ? qText + " | " + juce::String (6 * order)
+                                          : qText + "  |  " + juce::String (6 * order) + " dB/oct";
 
         auto area = chip;
         g.setColour (juce::Colours::white.withAlpha (alpha));
@@ -380,6 +555,91 @@ void AnalyzerComponent::drawBandChips (juce::Graphics& g) const
         g.setColour (juce::Colours::white.withAlpha (0.75f * alpha));
         g.drawText (line2, area, juce::Justification::centred);
     }
+}
+
+void AnalyzerComponent::drawFrequencyGrid (juce::Graphics& g) const
+{
+    // Rasterlinien passend zum sichtbaren Bereich (auch beim Zoomen).
+    // Wichtige Linien (z. B. 100, 200, 500 Hz) sind heller und werden zuerst beschriftet,
+    // die uebrigen nur, wenn Platz ist.
+    const float lo = getViewMinFreq(), hi = getViewMaxFreq();
+
+    struct Line { float freq; bool major; };
+    std::vector<Line> lines;
+
+    if (! isLinearView() && hi / lo >= 4.0f)
+    {
+        // Log: 1, 2, 3 ... 9 pro Dekade
+        for (float decade = 10.0f; decade <= 10000.0f; decade *= 10.0f)
+            for (int m = 1; m <= 9; ++m)
+            {
+                const float f = decade * (float) m;
+
+                if (f >= lo * 0.999f && f <= hi * 1.001f && f >= minFreq && f <= maxFreq)
+                    lines.push_back ({ f, m == 1 || m == 2 || m == 5 });
+            }
+
+        if (lo <= minFreq * 1.001f)
+            lines.push_back ({ minFreq, true });
+        if (hi >= maxFreq * 0.999f)
+            lines.push_back ({ maxFreq, true });
+    }
+    else
+    {
+        // Linear (oder stark gezoomt): "runde" Schrittweite 1, 2, 5 x 10^n, ca. 10 Linien
+        const float rough = (hi - lo) / 10.0f;
+        const float magnitude = std::pow (10.0f, std::floor (std::log10 (rough)));
+        float step = magnitude;
+
+        for (float m : { 1.0f, 2.0f, 5.0f, 10.0f })
+            if (magnitude * m >= rough)
+            {
+                step = magnitude * m;
+                break;
+            }
+
+        for (float f = std::ceil (lo / step) * step; f <= hi * 1.0001f; f += step)
+        {
+            const float rounded = std::round (f / step) * step;
+            lines.push_back ({ rounded, std::abs (std::fmod (rounded, step * 2.0f)) < step * 0.01f });
+        }
+    }
+
+    g.setFont (11.0f);
+
+    for (const auto& line : lines)
+    {
+        g.setColour (juce::Colours::white.withAlpha (line.major ? 0.09f : 0.04f));
+        g.drawVerticalLine (juce::roundToInt (freqToX (line.freq)), plot.getY(), plot.getBottom());
+    }
+
+    // Beschriftung: erst die wichtigen Linien, dann die anderen, ohne Ueberlappung
+    std::vector<juce::Rectangle<float>> used;
+    g.setColour (juce::Colours::grey);
+
+    for (bool majorPass : { true, false })
+        for (const auto& line : lines)
+        {
+            if (line.major != majorPass)
+                continue;
+
+            const juce::String text = formatAxisFreq (line.freq);
+            const float w = juce::GlyphArrangement::getStringWidth (juce::FontOptions (11.0f), text) + 8.0f;
+            const float x = freqToX (line.freq);
+            juce::Rectangle<float> box (x - w * 0.5f, plot.getBottom() + 3.0f, w, 14.0f);
+            box.setX (juce::jlimit (plot.getX() - 20.0f, plot.getRight() + 20.0f - w, box.getX()));
+
+            bool overlaps = false;
+
+            for (const auto& u : used)
+                overlaps = overlaps || u.expanded (3.0f, 0.0f).intersects (box);
+
+            if (overlaps)
+                continue;
+
+            used.push_back (box);
+            g.drawText (text, box, juce::Justification::centred);
+        }
 }
 
 void AnalyzerComponent::paint (juce::Graphics& g)
@@ -393,26 +653,7 @@ void AnalyzerComponent::paint (juce::Graphics& g)
     g.fillRect (plot);
 
     // ---- Raster: Frequenzen ----
-    g.setFont (11.0f);
-
-    static const std::vector<float> logGrid { 20.0f, 50.0f, 100.0f, 200.0f, 500.0f, 1000.0f, 2000.0f, 5000.0f, 10000.0f, 20000.0f };
-    static const std::vector<float> linGrid { 20.0f, 2000.0f, 4000.0f, 6000.0f, 8000.0f, 10000.0f,
-                                              12000.0f, 14000.0f, 16000.0f, 18000.0f, 20000.0f };
-
-    for (float f : isLinearView() ? linGrid : logGrid)
-    {
-        const float x = freqToX (f);
-
-        g.setColour (juce::Colours::white.withAlpha (0.08f));
-        g.drawVerticalLine ((int) x, plot.getY(), plot.getBottom());
-
-        const juce::String text = f >= 1000.0f ? juce::String ((int) (f / 1000.0f)) + "k"
-                                                : juce::String ((int) f);
-
-        g.setColour (juce::Colours::grey);
-        g.drawText (text, juce::Rectangle<float> (x - 20.0f, plot.getBottom() + 3.0f, 40.0f, 14.0f),
-                    juce::Justification::centred);
-    }
+    drawFrequencyGrid (g);
 
     // ---- Raster: EQ-Gain (rechte Skala) ----
     for (int db = -18; db <= 18; db += 6)
@@ -504,8 +745,11 @@ void AnalyzerComponent::paint (juce::Graphics& g)
     // ---- Band-Punkte (verschiebbar) ----
     g.setFont (10.0f);
 
-    for (int b = 0; b < numBands; ++b)
+    for (int b : visibleSlots())
     {
+        if (! isNodeVisible (b))
+            continue;
+
         const auto s = audioProcessor.getBandSettings (b);
         const auto pos = nodePosition (b);
         const bool highlighted = (b == draggedBand || b == hoverBand || b == selectedBand);
@@ -542,7 +786,7 @@ void AnalyzerComponent::paint (juce::Graphics& g)
         }
 
         g.setColour (juce::Colours::black.withAlpha (alpha));
-        g.drawText (juce::String (b + 1),
+        g.drawText (slotLabel (b),
                     juce::Rectangle<float> (pos.x - radius, pos.y - radius, radius * 2.0f, radius * 2.0f),
                     juce::Justification::centred);
     }
@@ -603,12 +847,18 @@ juce::Rectangle<float> AnalyzerComponent::legendBounds (int item) const
     if (item == legendScale)   // unten links: Umschalter Log/Lin
         return { plot.getX() + 4.0f, y, 74.0f, h };
 
+    if (item == legendZoom)    // daneben: Zoom ein/aus
+        return { plot.getX() + 82.0f, y, 58.0f, h };
+
+    if (item == legendZoomReset)   // nur bei aktivem Zoom: ganzen Bereich zeigen
+        return isZoomed() ? juce::Rectangle<float> { plot.getX() + 144.0f, y, 40.0f, h } : juce::Rectangle<float>();
+
     return { item == legendPre ? xPost - w - gap : xPost, y, w, h };
 }
 
 int AnalyzerComponent::findLegendAt (juce::Point<float> position) const
 {
-    for (int item : { legendPre, legendPost, legendScale })
+    for (int item : { legendPre, legendPost, legendScale, legendZoom, legendZoomReset })
         if (legendBounds (item).contains (position))
             return item;
 
@@ -623,6 +873,20 @@ bool AnalyzerComponent::isTrackVisible (int item) const
 
 void AnalyzerComponent::toggleTrack (int item)
 {
+    if (item == legendZoom)
+    {
+        audioProcessor.zoomOn.store (! audioProcessor.zoomOn.load());
+        updateResponse();
+        repaint();
+        return;
+    }
+
+    if (item == legendZoomReset)
+    {
+        setZoomRange (minFreq, maxFreq);
+        return;
+    }
+
     const char* id = item == legendPre ? ParamIDs::rtaPre
                    : item == legendPost ? ParamIDs::rtaPost
                                         : ParamIDs::viewLinear;
@@ -695,6 +959,53 @@ void AnalyzerComponent::drawLegend (juce::Graphics& g) const
         g.drawText ("Lin", halves, juce::Justification::centred);
     }
 
+    // Zoom-Knopf: an = hell hinterlegt, daneben bei Bedarf "1:1" und ein kurzer Hinweis
+    {
+        const auto box = legendBounds (legendZoom);
+        const bool on = audioProcessor.zoomOn.load();
+        const bool hovered = (hoverLegend == legendZoom);
+
+        g.setColour (on ? curveColour.withAlpha (hovered ? 0.45f : 0.32f)
+                        : juce::Colours::black.withAlpha (hovered ? 0.55f : 0.35f));
+        g.fillRoundedRectangle (box, 4.0f);
+
+        g.setColour (on ? curveColour : juce::Colours::white.withAlpha (hovered ? 0.4f : 0.0f));
+        g.drawRoundedRectangle (box, 4.0f, 1.0f);
+
+        // Lupe
+        const juce::Rectangle<float> lens (box.getX() + 6.0f, box.getCentreY() - 5.0f, 8.0f, 8.0f);
+        g.setColour (juce::Colours::white.withAlpha (on ? 1.0f : 0.6f));
+        g.drawEllipse (lens, 1.3f);
+        g.drawLine (lens.getRight() - 1.0f, lens.getBottom() - 1.0f, lens.getRight() + 2.5f, lens.getBottom() + 2.5f, 1.5f);
+        g.drawText ("Zoom", box.withTrimmedLeft (18.0f), juce::Justification::centred);
+
+        if (isZoomed())
+        {
+            const auto reset = legendBounds (legendZoomReset);
+            const bool resetHovered = (hoverLegend == legendZoomReset);
+
+            g.setColour (juce::Colours::black.withAlpha (resetHovered ? 0.55f : 0.35f));
+            g.fillRoundedRectangle (reset, 4.0f);
+
+            if (resetHovered)
+            {
+                g.setColour (juce::Colours::white.withAlpha (0.4f));
+                g.drawRoundedRectangle (reset, 4.0f, 1.0f);
+            }
+
+            g.setColour (juce::Colours::white.withAlpha (0.85f));
+            g.drawText ("1:1", reset, juce::Justification::centred);
+        }
+
+        if (on && hoverLegend == legendZoom)
+        {
+            g.setColour (juce::Colours::white.withAlpha (0.55f));
+            g.drawText ("Mausrad: zoomen   Ziehen: verschieben",
+                        juce::Rectangle<float> (box.getRight() + 52.0f, box.getY(), 260.0f, box.getHeight()),
+                        juce::Justification::centredLeft);
+        }
+    }
+
     for (int item : { legendPre, legendPost })
     {
         const auto box = legendBounds (item);
@@ -752,8 +1063,11 @@ int AnalyzerComponent::findBandAt (juce::Point<float> position) const
     int best = -1;
     float bestDistance = nodeHitRadius;
 
-    for (int b = 0; b < numBands; ++b)
+    for (int b : visibleSlots())
     {
+        if (! isNodeVisible (b))
+            continue;
+
         const float d = position.getDistanceFrom (nodePosition (b));
 
         if (d <= bestDistance)
@@ -770,8 +1084,13 @@ void AnalyzerComponent::mouseMove (const juce::MouseEvent& e)
 {
     hoverBand   = findBandAt (e.position);
     hoverLegend = hoverBand < 0 ? findLegendAt (e.position) : (int) legendNone;
+
+    const bool canPan = hoverBand < 0 && hoverLegend == legendNone && audioProcessor.zoomOn.load()
+                        && plot.contains (e.position);
+
     setMouseCursor (hoverBand >= 0 || hoverLegend != legendNone ? juce::MouseCursor::PointingHandCursor
-                                                                 : juce::MouseCursor::NormalCursor);
+                    : canPan                                    ? juce::MouseCursor::DraggingHandCursor
+                                                                : juce::MouseCursor::NormalCursor);
 }
 
 void AnalyzerComponent::mouseExit (const juce::MouseEvent&)
@@ -782,17 +1101,34 @@ void AnalyzerComponent::mouseExit (const juce::MouseEvent&)
 
 void AnalyzerComponent::mouseDown (const juce::MouseEvent& e)
 {
+    panning = false;
     draggedBand = findBandAt (e.position);
+
+    // Rechtsklick: Menue (Band entfernen, Typ, hinzufuegen, Zoom zuruecksetzen)
+    if (e.mods.isPopupMenu())
+    {
+        const int band = draggedBand >= 0 ? draggedBand : findChipAt (e.position);
+        draggedBand = -1;
+        showContextMenu (e, band);
+        return;
+    }
 
     if (draggedBand < 0)
     {
-        // Klick auf die Legende: Kurve ein-/ausblenden bzw. Log/Lin umschalten (Band-Punkte haben Vorrang)
+        // Klick auf die Legende: Kurve ein-/ausblenden bzw. Log/Lin oder Zoom umschalten (Band-Punkte haben Vorrang)
         const int item = findLegendAt (e.position);
 
         if (item != legendNone)
             toggleTrack (item);
         else if (const int chip = findChipAt (e.position); chip >= 0)
             setSelectedBand (chip);   // Klick auf ein Info-Feld waehlt das Band aus
+        else if (audioProcessor.zoomOn.load() && plot.contains (e.position))
+        {
+            // Freie Stelle bei aktivem Zoom: Ausschnitt verschieben
+            panning = true;
+            panStartMin = getViewMinFreq();
+            panStartMax = getViewMaxFreq();
+        }
 
         return;
     }
@@ -814,6 +1150,25 @@ void AnalyzerComponent::mouseDown (const juce::MouseEvent& e)
 
 void AnalyzerComponent::mouseDrag (const juce::MouseEvent& e)
 {
+    if (panning)
+    {
+        // Um die gezogene Strecke verschieben (in Log- bzw. Lin-Einheiten)
+        const float shift = (float) e.getDistanceFromDragStartX() / plot.getWidth();
+
+        if (isLinearView())
+        {
+            const float span = panStartMax - panStartMin;
+            setZoomRange (panStartMin - shift * span, panStartMax - shift * span);
+        }
+        else
+        {
+            const float ratio = std::pow (panStartMax / panStartMin, shift);
+            setZoomRange (panStartMin / ratio, panStartMax / ratio);
+        }
+
+        return;
+    }
+
     if (draggedBand < 0)
         return;
 
@@ -843,6 +1198,7 @@ void AnalyzerComponent::mouseUp (const juce::MouseEvent& e)
     }
 
     draggedBand = -1;
+    panning = false;
     gainGestureActive = false;
     hoverBand = findBandAt (e.position);
     hoverLegend = hoverBand < 0 ? findLegendAt (e.position) : (int) legendNone;
@@ -850,12 +1206,19 @@ void AnalyzerComponent::mouseUp (const juce::MouseEvent& e)
 
 void AnalyzerComponent::mouseDoubleClick (const juce::MouseEvent& e)
 {
-    // Doppelklick auf einen Punkt: Band ein-/ausschalten
     const int band = findBandAt (e.position);
 
+    // Doppelklick auf eine freie Stelle im Plot: neues Band an dieser Stelle
     if (band < 0)
-        return;
+    {
+        if (plot.contains (e.position) && findLegendAt (e.position) == legendNone && ! e.mods.isPopupMenu())
+            addBandAt (freqAtX (e.position.x),
+                       juce::jmap (e.position.y, plot.getBottom(), plot.getY(), -eqRangeDb, eqRangeDb));
 
+        return;
+    }
+
+    // Doppelklick auf einen Punkt: Band ein-/ausschalten
     if (auto* p = getParam (band, "on"))
     {
         p->beginChangeGesture();
@@ -868,25 +1231,111 @@ void AnalyzerComponent::mouseDoubleClick (const juce::MouseEvent& e)
 
 void AnalyzerComponent::mouseWheelMove (const juce::MouseEvent& e, const juce::MouseWheelDetails& wheel)
 {
-    // Mausrad ueber einem Punkt: Q aendern
-    const int band = findBandAt (e.position);
-
-    if (band < 0)
-        return;
-
-    auto* p = getParam (band, "q");
-
-    if (p == nullptr)
-        return;
-
     float delta = wheel.deltaY;
 
     if (wheel.isReversed)
         delta = -delta;
+
+    const int band = findBandAt (e.position);
+
+    // Mausrad ueber einer freien Stelle bei aktivem Zoom: Frequenzachse zoomen
+    if (band < 0)
+    {
+        if (audioProcessor.zoomOn.load() && plot.contains (e.position))
+            zoomAround (e.position.x, std::exp (-delta * 1.5f));
+
+        return;
+    }
+
+    // Mausrad ueber einem Punkt: Q aendern
+    auto* p = getParam (band, "q");
+
+    if (p == nullptr)
+        return;
 
     const float q = juce::jlimit (0.1f, 10.0f, audioProcessor.getBandSettings (band).q * std::exp (delta * 1.2f));
 
     p->beginChangeGesture();
     setParamValue (p, q);
     p->endChangeGesture();
+}
+
+void AnalyzerComponent::showContextMenu (const juce::MouseEvent& e, int band)
+{
+    enum { idToggle = 1, idRemove, idAdd, idZoomReset, idZoomToggle, idTypeBase = 100 };
+
+    juce::PopupMenu menu;
+    const float clickFreq = freqAtX (e.position.x);
+    const float clickGain = juce::jmap (e.position.y, plot.getBottom(), plot.getY(), -eqRangeDb, eqRangeDb);
+
+    if (band >= 0)
+    {
+        const auto s = audioProcessor.getBandSettings (band);
+        const juce::String name = band == lowCutSlot  ? juce::String ("Low Cut")
+                                : band == highCutSlot ? juce::String ("High Cut")
+                                                      : "Band " + slotLabel (band);
+        menu.addSectionHeader (name);
+        menu.addItem (idToggle, s.on ? "Ausschalten" : "Einschalten");
+
+        if (! isCutSlot (band))
+        {
+            juce::PopupMenu types;
+            const auto names = bandTypeNames();
+
+            for (int t : { (int) typePeak, (int) typeLowShelf, (int) typeHighShelf })
+                types.addItem (idTypeBase + t, names[t], true, s.type == t);
+
+            menu.addSubMenu ("Typ", types);
+            menu.addSeparator();
+            menu.addItem (idRemove, "Band entfernen");
+        }
+    }
+    else
+    {
+        const bool full = audioProcessor.getNumUsedBands() >= maxBands;
+        menu.addItem (idAdd, full ? "Band hinzufuegen (alle " + juce::String (maxBands) + " belegt)"
+                                  : "Band hier hinzufuegen (" + formatFreq (clickFreq) + ")",
+                      ! full && plot.contains (e.position));
+    }
+
+    menu.addSeparator();
+    menu.addItem (idZoomToggle, "Zoom", true, audioProcessor.zoomOn.load());
+    menu.addItem (idZoomReset, "Zoom zuruecksetzen", isZoomed());
+
+    juce::Component::SafePointer<AnalyzerComponent> safeThis (this);
+
+    menu.showMenuAsync (juce::PopupMenu::Options().withTargetComponent (this)
+                                                  .withTargetScreenArea ({ e.getScreenX(), e.getScreenY(), 1, 1 }),
+                        [safeThis, band, clickFreq, clickGain] (int result)
+    {
+        if (safeThis == nullptr || result == 0)
+            return;
+
+        auto& self = *safeThis;
+
+        if (result == idToggle)
+        {
+            if (auto* p = self.getParam (band, "on"))
+            {
+                p->beginChangeGesture();
+                p->setValueNotifyingHost (p->getValue() >= 0.5f ? 0.0f : 1.0f);
+                p->endChangeGesture();
+            }
+        }
+        else if (result == idRemove)       self.removeBand (band);
+        else if (result == idAdd)          self.addBandAt (clickFreq, clickGain);
+        else if (result == idZoomToggle)   self.toggleTrack (legendZoom);
+        else if (result == idZoomReset)    self.setZoomRange (minFreq, maxFreq);
+        else if (result >= idTypeBase)
+        {
+            if (auto* p = self.getParam (band, "type"))
+            {
+                p->beginChangeGesture();
+                setParamValue (p, (float) (result - idTypeBase));
+                p->endChangeGesture();
+            }
+        }
+
+        self.repaint();
+    });
 }
