@@ -102,6 +102,17 @@ void EditorContent::setupBand (int i)
         strip.addAndMakeVisible (b.typeBox);
         syncTypeBox (i);
 
+        // Spectral-Modus: Dynamik pro Frequenz statt fuer das ganze Band
+        b.spectralButton.setButtonText ("Spectral");
+        b.spectralButton.setClickingTogglesState (true);
+        b.spectralButton.setTooltip ("Spectral: Nur die Frequenzen im Band, die den Threshold ueberschreiten, "
+                                     "werden geregelt. Der Rest des Bands bleibt unberuehrt. "
+                                     "Bringt ca. 43 ms Latenz (gleicht die DAW automatisch aus).");
+        b.spectralButton.setColour (juce::TextButton::buttonOnColourId, bandColour (i).withAlpha (0.75f));
+        b.spectralButton.setColour (juce::TextButton::textColourOnId, juce::Colours::black);
+        strip.addAndMakeVisible (b.spectralButton);
+        b.spectralAtt = std::make_unique<ButtonAttachment> (apvts, paramId (i, "spectral"), b.spectralButton);
+
         setupKnob (strip, b.gain,    b.gainLabel,    "Gain");
         setupKnob (strip, b.thresh,  b.threshLabel,  "Thresh");
         setupKnob (strip, b.range,   b.rangeLabel,   "Range");
@@ -147,8 +158,8 @@ void EditorContent::setupBand (int i)
     updateBandEnablement (i);
 
     for (juce::Component* c : std::initializer_list<juce::Component*> {
-             &b.onButton, &b.typeBox, &b.freq, &b.slope, &b.gain, &b.q, &b.thresh, &b.range, &b.attack, &b.release,
-             &b.freqLabel, &b.slopeLabel, &b.gainLabel, &b.qLabel, &b.threshLabel, &b.rangeLabel,
+             &b.onButton, &b.spectralButton, &b.typeBox, &b.freq, &b.slope, &b.gain, &b.q, &b.thresh, &b.range,
+             &b.attack, &b.release, &b.freqLabel, &b.slopeLabel, &b.gainLabel, &b.qLabel, &b.threshLabel, &b.rangeLabel,
              &b.attackLabel, &b.releaseLabel })
         registerForSelection (*c, i);
 }
@@ -294,6 +305,7 @@ void EditorContent::updateBandEnablement (int band)
     b.gain.setEnabled (! cut);
     b.thresh.setEnabled (! cut);   // Cut-Filter haben keinen Gain -> keine Dynamik
     b.range.setEnabled (! cut);
+    b.spectralButton.setEnabled (! cut);
 
     // Attack/Release wirken nur, wenn die Dynamik aktiv ist (Range nicht "Off")
     const bool dynamic = ! cut && std::abs ((float) b.range.getValue()) >= 0.05f;
@@ -431,6 +443,11 @@ void EditorContent::layoutColumn (int i, juce::Rectangle<int> colArea)
 
     auto dynRow = col.removeFromBottom (96);
 
+    // Umschalter fuer den Spectral-Modus direkt ueber Thresh/Range
+    col.removeFromBottom (4);
+    b.spectralButton.setBounds (col.removeFromBottom (20).reduced (8, 0));
+    col.removeFromBottom (4);
+
     // Gain-Fader nimmt die ganze restliche Hoehe ein, Q steht daneben
     row = col;
     layoutCell (row.removeFromLeft (row.getWidth() / 2), b.gainLabel, b.gain);
@@ -458,7 +475,7 @@ void EditorContent::layoutBands()
         auto& ui = bands[(size_t) b];
 
         for (juce::Component* c : std::initializer_list<juce::Component*> {
-                 &ui.onButton, &ui.removeButton, &ui.typeBox, &ui.freq, &ui.slope, &ui.gain, &ui.q, &ui.thresh,
+                 &ui.onButton, &ui.removeButton, &ui.spectralButton, &ui.typeBox, &ui.freq, &ui.slope, &ui.gain, &ui.q, &ui.thresh,
                  &ui.range, &ui.attack, &ui.release, &ui.freqLabel, &ui.slopeLabel, &ui.gainLabel, &ui.qLabel,
                  &ui.threshLabel, &ui.rangeLabel, &ui.attackLabel, &ui.releaseLabel })
             c->setVisible (used);

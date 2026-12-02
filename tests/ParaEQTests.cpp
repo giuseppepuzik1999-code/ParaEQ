@@ -5,6 +5,7 @@
 #include "PluginProcessor.h"
 #include <juce_gui_basics/juce_gui_basics.h>
 #include <iostream>
+#include <complex>
 
 namespace
 {
@@ -60,6 +61,78 @@ namespace
         }
 
         return (float) (10.0 * std::log10 (sumOut / sumIn));
+    }
+
+    // Pegel (dB) einer einzelnen Frequenz in einem Signalabschnitt (Goertzel / Einzel-DFT
+    // mit Hann-Fenster), damit sich zwei gleichzeitige Toene getrennt messen lassen
+    double toneLevelDb (const std::vector<float>& x, size_t from, size_t len, double freqHz, double sampleRate)
+    {
+        std::complex<double> acc { 0.0, 0.0 };
+        double wsum = 0.0;
+
+        for (size_t n = 0; n < len; ++n)
+        {
+            const double w = 0.5 - 0.5 * std::cos (juce::MathConstants<double>::twoPi * (double) n / (double) len);
+            acc += (double) x[from + n] * w * std::polar (1.0, -juce::MathConstants<double>::twoPi * freqHz * (double) n / sampleRate);
+            wsum += w;
+        }
+
+        return 20.0 * std::log10 (2.0 * std::abs (acc) / wsum + 1.0e-12);
+    }
+
+    // Schickt ein Signal (Stereo, beide Kanaele gleich) blockweise durch den Prozessor
+    std::vector<float> runSignal (EQAudioProcessor& proc, const std::vector<float>& input,
+                                  double sampleRate = 48000.0, int blockSize = 480)
+    {
+        proc.setRateAndBufferSizeDetails (sampleRate, blockSize);
+        proc.prepareToPlay (sampleRate, blockSize);
+
+        const int numChannels = proc.getTotalNumOutputChannels();
+        juce::AudioBuffer<float> buffer (numChannels, blockSize);
+        juce::MidiBuffer midi;
+        std::vector<float> output (input.size());
+
+        for (size_t start = 0; start < input.size(); start += (size_t) blockSize)
+        {
+            const int n = (int) juce::jmin ((size_t) blockSize, input.size() - start);
+            buffer.setSize (numChannels, n, false, false, true);
+
+            for (int ch = 0; ch < numChannels; ++ch)
+                buffer.copyFrom (ch, 0, input.data() + start, n);
+
+            proc.processBlock (buffer, midi);
+            std::copy (buffer.getReadPointer (0), buffer.getReadPointer (0) + n, output.begin() + (long) start);
+        }
+
+        return output;
+    }
+
+    // Zwei Toene: 1 kHz laut (-6 dBFS) und 1,3 kHz leise (-46 dBFS), 2 Sekunden
+    std::vector<float> twoTones (double sampleRate = 48000.0)
+    {
+        std::vector<float> x ((size_t) (2 * sampleRate));
+
+        for (size_t n = 0; n < x.size(); ++n)
+        {
+            const double t = (double) n / sampleRate;
+            x[n] = (float) (0.5 * std::sin (juce::MathConstants<double>::twoPi * 1000.0 * t)
+                          + 0.005 * std::sin (juce::MathConstants<double>::twoPi * 1300.0 * t));
+        }
+
+        return x;
+    }
+
+    void setupDynamicBand (EQAudioProcessor& proc, bool spectralMode)
+    {
+        setParam (proc, paramId (3, "used"), 1.0f);
+        setParam (proc, paramId (3, "on"), 1.0f);
+        setParam (proc, paramId (3, "type"), (float) typePeak);
+        setParam (proc, paramId (3, "freq"), 1150.0f);
+        setParam (proc, paramId (3, "q"), 1.0f);
+        setParam (proc, paramId (3, "gain"), 0.0f);
+        setParam (proc, paramId (3, "thresh"), -30.0f);
+        setParam (proc, paramId (3, "range"), -12.0f);
+        setParam (proc, paramId (3, "spectral"), spectralMode ? 1.0f : 0.0f);
     }
 }
 
@@ -266,6 +339,83 @@ public:
 
             expectLessThan (loud, -3.0f);
             expectWithinAbsoluteError (quiet, 0.0f, 0.5f);
+        }
+
+        beginTest ("Spectral-Modus: Latenz wird gemeldet (nur wenn ein Band Spectral ist)");
+        {
+            EQAudioProcessor proc;
+            proc.setRateAndBufferSizeDetails (48000.0, 512);
+            proc.prepareToPlay (48000.0, 512);
+            expectEquals (proc.getLatencySamples(), 0);
+
+            setupDynamicBand (proc, true);
+            proc.prepareToPlay (48000.0, 512);
+            expectEquals (proc.getLatencySamples(), 2048);
+
+            proc.prepareToPlay (96000.0, 512);
+            expectEquals (proc.getLatencySamples(), 4096);
+
+            // Umschalten waehrend des Abspielens
+            juce::AudioBuffer<float> buffer (2, 512);
+            juce::MidiBuffer midi;
+            buffer.clear();
+            setParam (proc, paramId (3, "spectral"), 0.0f);
+            proc.processBlock (buffer, midi);
+            expectEquals (proc.getLatencySamples(), 0);
+        }
+
+        beginTest ("Spectral-Modus ohne Gain-Aenderung: Signal kommt exakt (verzoegert) wieder heraus");
+        {
+            EQAudioProcessor proc;
+            setupDynamicBand (proc, true);
+            setParam (proc, paramId (3, "thresh"), 0.0f);   // nichts ueberschreitet den Threshold
+            setParam (proc, paramId (lowCutSlot, "on"), 0.0f);  // Low/High Cut der Grundeinstellung aus,
+            setParam (proc, paramId (highCutSlot, "on"), 0.0f); // damit nur die FFT im Spiel ist
+
+            juce::Random rng (7);
+            std::vector<float> input (48000);
+            for (auto& v : input)
+                v = (rng.nextFloat() * 2.0f - 1.0f) * 0.25f;
+
+            const auto output = runSignal (proc, input);
+            const int latency = proc.getLatencySamples();
+            float maxError = 0.0f;
+
+            for (size_t n = (size_t) latency; n < input.size(); ++n)
+                maxError = juce::jmax (maxError, std::abs (output[n] - input[n - (size_t) latency]));
+
+            expectEquals (latency, 2048);
+            expectLessThan (maxError, 1.0e-4f);
+        }
+
+        beginTest ("Spectral-Modus: nur die laute Frequenz wird abgesenkt, die leise im selben Band nicht");
+        {
+            const double sr = 48000.0;
+            const auto input = twoTones (sr);
+            const size_t from = (size_t) sr, len = 16384;   // eingeschwungener Teil
+
+            const double in1000 = toneLevelDb (input, from, len, 1000.0, sr);
+            const double in1300 = toneLevelDb (input, from, len, 1300.0, sr);
+
+            EQAudioProcessor spectralProc;
+            setupDynamicBand (spectralProc, true);
+            const auto outSpectral = runSignal (spectralProc, input, sr);
+
+            EQAudioProcessor bandProc;
+            setupDynamicBand (bandProc, false);
+            const auto outBand = runSignal (bandProc, input, sr);
+
+            const double spec1000 = toneLevelDb (outSpectral, from, len, 1000.0, sr) - in1000;
+            const double spec1300 = toneLevelDb (outSpectral, from, len, 1300.0, sr) - in1300;
+            const double band1000 = toneLevelDb (outBand, from, len, 1000.0, sr) - in1000;
+            const double band1300 = toneLevelDb (outBand, from, len, 1300.0, sr) - in1300;
+
+            std::cout << "  Spectral: 1 kHz " << spec1000 << " dB, 1,3 kHz " << spec1300 << " dB" << std::endl;
+            std::cout << "  Ganzes Band: 1 kHz " << band1000 << " dB, 1,3 kHz " << band1300 << " dB" << std::endl;
+
+            expectLessThan (spec1000, -6.0);                         // laute Frequenz deutlich runter
+            expectWithinAbsoluteError (spec1300, 0.0, 1.0);          // leise Frequenz bleibt
+            expectLessThan (band1300, -6.0);                         // normaler Modus zieht alles mit
         }
 
         beginTest ("Zufaellige Einstellungen mit Automation: keine NaN/Inf, Filter bleiben stabil");

@@ -36,12 +36,13 @@ private:
     struct BandUI
     {
         juce::ToggleButton onButton;
-        juce::TextButton removeButton;   // "x": Band entfernen (nicht bei Low/High Cut)
+        juce::TextButton removeButton;     // "x": Band entfernen (nicht bei Low/High Cut)
+        juce::TextButton spectralButton;   // Spectral-Modus der Dynamik an/aus
         juce::ComboBox typeBox;
         juce::Slider freq, slope, gain, q, thresh, range, attack, release;   // gain = Fader, slope = Filterordnung
         juce::Label freqLabel, slopeLabel, gainLabel, qLabel, threshLabel, rangeLabel, attackLabel, releaseLabel;
 
-        std::unique_ptr<ButtonAttachment> onAtt;
+        std::unique_ptr<ButtonAttachment> onAtt, spectralAtt;
         std::unique_ptr<SliderAttachment> freqAtt, slopeAtt, gainAtt, qAtt, threshAtt, rangeAtt, attackAtt, releaseAtt;
     };
 
@@ -104,6 +105,7 @@ public:
 private:
     EQAudioProcessor& audioProcessor;
     EditorContent content;
+    juce::TooltipWindow tooltips { this, 500 };   // Hinweise beim Ueberfahren mit der Maus
     bool restoringSize = true;
 
     JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR (EQAudioProcessorEditor)

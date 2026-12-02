@@ -1,16 +1,30 @@
 # ParaEQ
 
-Ein parametrischer **8-Band-EQ mit dynamischen Bändern** als VST3-Plugin (plus Standalone-App),
+Ein parametrischer **EQ mit bis zu 16 dynamischen Bändern** als VST3-Plugin (plus Standalone-App),
 gebaut mit JUCE 8.
 
 ![ParaEQ](docs/screenshot.png)
 
-**Was er kann (Version 0.6.0):**
+**Was er kann (Version 0.8.0):**
 
-- 8 Bänder: Peak, Low/High Shelf, Low Cut und High Cut, Filter-Ordnung (Steilheit) per Drehregler
+- Bänder hinzufügen und entfernen (bis zu 16): Knopf „+ Band“, Doppelklick auf eine freie
+  Stelle im Analyzer oder Rechtsklick → „Band hier hinzufügen“. Entfernen mit dem „×“ oben in
+  der Band-Spalte oder Rechtsklick auf den Punkt → „Band entfernen“. Start: 3 Bänder
+  (Low Shelf 100 Hz, Peak 1 kHz, High Shelf 8 kHz). Viele Bänder: Bandbereich seitlich scrollen
+- Bandtypen: Peak, Low Shelf, High Shelf, Filter-Ordnung (Steilheit) per Drehregler
+- **Low Cut und High Cut** sind feste, eigene Filter (ganz links/rechts, Punkte „LC“/„HC“),
+  Voreinstellung 20 Hz / 20 kHz. Alte Projekte laden weiter und klingen gleich: ein Band, das dort
+  Low Cut oder High Cut war, wird automatisch zum festen Filter
 - Dynamischer EQ pro Band: Threshold, Range, Attack und Release
+- **Spectral-Modus** pro Band (Knopf „Spectral“ über Thresh/Range): Statt das ganze Band zu
+  regeln, werden nur die einzelnen Frequenzen im Band abgesenkt (oder angehoben), die den
+  Threshold überschreiten. Der Rest des Bands bleibt unberührt. Gut für wandernde
+  Resonanzen. Bringt ca. 43 ms Latenz, die FL Studio automatisch ausgleicht
 - Analyzer mit Pre/Post-Anzeige (Klick auf die Legende), Log/Lin-Frequenzachse
-- Voreinstellung: Band 1 = Low Cut 20 Hz, Band 8 = High Cut 20 kHz
+- **Zoom im Analyzer**: Knopf „Zoom“ unten links im Analyzer schaltet ihn ein/aus. Ist er an,
+  zoomt das Mausrad (über einer freien Stelle) in die Frequenzachse, Ziehen verschiebt den
+  Ausschnitt, „1:1“ zeigt wieder alles. Ausschalten zeigt den ganzen Bereich, der Ausschnitt
+  bleibt fürs nächste Einschalten gespeichert (auch im Projekt)
 - Doppelklick auf einen Regler setzt ihn zurück
 - Doppelklick auf einen Punkt im Analyzer schaltet das Band ein oder aus
 - Die Threshold-Anzeige („T“ + Pegelbalken) erscheint nur beim ausgewählten Band
@@ -172,6 +186,8 @@ Gute Dinge zum Ausprobieren:
 - Ein Band auf Peak stellen, Gain hochziehen, Frequenz durchfahren.
 - Dynamik testen: bei einem Band **Range** auf z. B. -6 dB stellen und **Thresh** absenken,
   bis das Band nur bei lauten Stellen eingreift.
+- Spectral testen: dasselbe Band zusätzlich auf **Spectral** schalten. Die Kurve im Analyzer
+  zeigt dann einzelne „Zacken“ genau bei den lauten Frequenzen statt einer Glocke.
 
 ---
 

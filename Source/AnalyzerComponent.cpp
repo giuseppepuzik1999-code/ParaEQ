@@ -426,7 +426,8 @@ void AnalyzerComponent::updateResponse()
         computeBandStages (s, sr, staticStages[(size_t) b]);
 
         // Bei aktiver Dynamik zusaetzlich die Kurve mit der momentanen Gain-Aenderung
-        const float dynDb = hasDynamics (s) ? audioProcessor.getDynamicGainDb (b) : 0.0f;
+        // (im Spectral-Modus kommt die Dynamik weiter unten pro Frequenz dazu)
+        const float dynDb = hasDynamics (s) && ! s.spectral ? audioProcessor.getDynamicGainDb (b) : 0.0f;
         dynamic[(size_t) b] = std::abs (dynDb) > 0.01f;
 
         if (dynamic[(size_t) b])
@@ -454,7 +455,13 @@ void AnalyzerComponent::updateResponse()
             magnitude *= dynamic[b] ? dynamicStages[b].getMagnitudeForFrequency (f, sr) : m;
         }
 
-        responseDb[(size_t) i]       = juce::Decibels::gainToDecibels ((float) magnitude);
+        // Spectral-Modus: Gain-Aenderung genau bei dieser Frequenz
+        const float spectralDb = audioProcessor.getSpectralGainDb (f);
+
+        if (std::abs (spectralDb) > 0.01f)
+            anyDynamicActive = true;
+
+        responseDb[(size_t) i]       = juce::Decibels::gainToDecibels ((float) magnitude) + spectralDb;
         staticResponseDb[(size_t) i] = juce::Decibels::gainToDecibels ((float) staticMagnitude);
     }
 }
@@ -526,7 +533,8 @@ void AnalyzerComponent::drawBandChips (juce::Graphics& g) const
         const juce::String name = isCutSlot (b) ? (b == lowCutSlot ? "Low Cut" : "High Cut")
                                                 : (narrow ? shortNames[s.type] : typeNames[s.type]);
         const juce::String line1 = (isCutSlot (b) ? juce::String() : slotLabel (b) + "  ") + name
-                                 + (hasDynamics (s) ? (narrow ? " D" : "  DYN") : "");
+                                 + (hasDynamics (s) ? (s.spectral ? (narrow ? " S" : "  SPEC")
+                                                                  : (narrow ? " D" : "  DYN")) : "");
         // Bei Cut-Filtern wirkt Q als Resonanz: Anzeige der Ueberhoehung statt des Q-Werts
         juce::String qText;
 
