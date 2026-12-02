@@ -2,14 +2,21 @@
 
 #include "PluginProcessor.h"
 #include "AnalyzerComponent.h"
+#include "InstanceBar.h"
+#include "InstanceOverview.h"
 #include <array>
+#include <functional>
 #include <memory>
 
 // Die gesamte Oberflaeche in ihrer Grundgroesse (baseWidth x baseHeight).
 // Das eigentliche Plugin-Fenster (EQAudioProcessorEditor unten) vergroessert oder
 // verkleinert sie als Ganzes, dadurch skalieren alle Elemente inklusive Schrift mit.
+//
+// Aufbau des Bandbereichs unter dem Analyzer:
+//   [Low Cut] [Band | Band | Band | ... | + Band] [High Cut] [Output]
+// Die Baender liegen in einem waagerecht scrollbaren Bereich, damit auch viele Baender Platz haben.
 class EditorContent : public juce::Component,
-                      private juce::AudioProcessorParameter::Listener
+                      private juce::Timer
 {
 public:
     static constexpr int baseWidth  = 1120;
@@ -27,42 +34,52 @@ public:
 private:
     using SliderAttachment   = juce::AudioProcessorValueTreeState::SliderAttachment;
     using ButtonAttachment   = juce::AudioProcessorValueTreeState::ButtonAttachment;
-    using ComboBoxAttachment = juce::AudioProcessorValueTreeState::ComboBoxAttachment;
 
     struct BandUI
     {
         juce::ToggleButton onButton;
+        juce::TextButton removeButton;     // "x": Band entfernen (nicht bei Low/High Cut)
+        juce::TextButton spectralButton;   // Spectral-Modus der Dynamik an/aus
         juce::ComboBox typeBox;
         juce::Slider freq, slope, gain, q, thresh, range, attack, release;   // gain = Fader, slope = Filterordnung
         juce::Label freqLabel, slopeLabel, gainLabel, qLabel, threshLabel, rangeLabel, attackLabel, releaseLabel;
 
-        std::unique_ptr<ButtonAttachment> onAtt;
-        std::unique_ptr<ComboBoxAttachment> typeAtt;
+        std::unique_ptr<ButtonAttachment> onAtt, spectralAtt;
         std::unique_ptr<SliderAttachment> freqAtt, slopeAtt, gainAtt, qAtt, threshAtt, rangeAtt, attackAtt, releaseAtt;
     };
 
-    void setupKnob (juce::Slider&, juce::Label&, const juce::String& labelText);
+    // Waagerecht scrollbarer Bereich mit den Band-Spalten
+    struct BandStrip : public juce::Component
+    {
+        std::function<void (juce::Graphics&)> onPaint;
+        void paint (juce::Graphics& g) override { if (onPaint) onPaint (g); }
+    };
+
+    void setupBand (int slot);
+    void setupKnob (juce::Component& parent, juce::Slider&, juce::Label&, const juce::String& labelText);
     void updateBandEnablement (int band);
     void selectBand (int band);
     void registerForSelection (juce::Component&, int band);
 
-    // Typwechsel durch den Benutzer erkennen (nur dann wird Q/Resonanz angepasst,
-    // nicht beim Laden eines Presets oder bei Automation)
-    void parameterValueChanged (int, float) override {}
-    void parameterGestureChanged (int parameterIndex, bool gestureIsStarting) override;
-    void handleUserTypeChange (int band, int oldType, int newType);
-    void setQ (int band, float q);
+    void timerCallback() override;
+    void layoutBands();
+    void layoutColumn (int slot, juce::Rectangle<int> column);
+    void paintColumn (juce::Graphics&, int slot) const;
+    void syncTypeBox (int band);
+    void addBandFromButton();
 
     EQAudioProcessor& audioProcessor;
 
     AnalyzerComponent analyzer;
-    std::array<BandUI, numBands> bands;
-    std::array<juce::Rectangle<int>, numBands> columnBounds;
+    std::array<BandUI, numSlots> bands;
+    std::array<juce::Rectangle<int>, numSlots> columnBounds;   // im Koordinatensystem des Elternteils
     int selectedBand = 0;
 
-    std::array<juce::RangedAudioParameter*, numBands> typeParams {};
-    std::array<int, numBands> typeAtGestureStart {};
-    std::array<float, numBands> qBeforeCut {};   // Q vor dem Wechsel auf einen Cut-Filter, < 0 = keiner
+    juce::Viewport viewport;
+    BandStrip strip;
+    juce::TextButton addButton;
+    std::array<bool, maxBands> usedState {};
+    bool syncingType = false;
 
     juce::Slider outGain;
     juce::Label outGainLabel;
@@ -77,19 +94,34 @@ private:
 // Das Plugin-Fenster: in der Groesse veraenderbar (Ziehen an der rechten unteren Ecke
 // oder am Fensterrand der DAW). Das Seitenverhaeltnis bleibt fest, die Groesse wird im
 // Projekt gespeichert und beim naechsten Oeffnen wiederhergestellt.
-class EQAudioProcessorEditor : public juce::AudioProcessorEditor
+//
+// Ueber das Instanzen-Menue oben links kann das Fenster auch eine andere ParaEQ-Instanz
+// im Projekt anzeigen und bearbeiten (siehe InstanceBar / InstanceRegistry).
+class EQAudioProcessorEditor : public juce::AudioProcessorEditor,
+                               private InstanceRegistry::Listener
 {
 public:
     static constexpr double minScale = 0.6;   // kleinste Groesse: 60 %
     static constexpr double maxScale = 2.0;   // groesste Groesse: 200 %
 
     explicit EQAudioProcessorEditor (EQAudioProcessor&);
+    ~EQAudioProcessorEditor() override;
 
+    void paint (juce::Graphics&) override;
     void resized() override;
 
 private:
-    EQAudioProcessor& audioProcessor;
-    EditorContent content;
+    // Oberflaeche fuer eine (eigene oder andere) Instanz neu aufbauen
+    void showInstance (EQAudioProcessor&);
+    void setOverviewShown (bool);
+    void instanceAboutToBeRemoved (EQAudioProcessor&) override;
+
+    EQAudioProcessor& audioProcessor;          // die eigene Instanz (Fenstergroesse usw.)
+    EQAudioProcessor* viewed = nullptr;        // die gerade angezeigte Instanz
+    std::unique_ptr<EditorContent> content;
+    InstanceBar instanceBar;
+    InstanceOverview overview;   // Vergleich aller Instanzen, liegt bei Bedarf ueber der Oberflaeche
+    juce::TooltipWindow tooltips { this, 500 };   // Hinweise beim Ueberfahren mit der Maus
     bool restoringSize = true;
 
     JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR (EQAudioProcessorEditor)

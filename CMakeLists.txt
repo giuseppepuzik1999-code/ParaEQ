@@ -1,6 +1,6 @@
 cmake_minimum_required(VERSION 3.22)
 
-project(ParaEQ VERSION 0.6.0)
+project(ParaEQ VERSION 0.9.0)
 
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -42,7 +42,17 @@ target_sources(ParaEQ PRIVATE
     Source/PluginEditor.cpp
     Source/PluginEditor.h
     Source/AnalyzerComponent.cpp
-    Source/AnalyzerComponent.h)
+    Source/AnalyzerComponent.h
+    Source/SpectralDynamics.cpp
+    Source/SpectralDynamics.h
+
+    Source/InstanceRegistry.cpp
+    Source/InstanceRegistry.h
+    Source/InstanceBar.cpp
+    Source/InstanceBar.h
+    Source/InstanceOverview.cpp
+    Source/InstanceOverview.h
+    Source/SpectrumTap.h)
 
 target_compile_definitions(ParaEQ PUBLIC
     JUCE_WEB_BROWSER=0

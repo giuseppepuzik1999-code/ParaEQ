@@ -3,8 +3,11 @@
 // pruefen, ob das Ergebnis stimmt. Start: ctest --test-dir build -C Release --output-on-failure
 
 #include "PluginProcessor.h"
+#include "PluginEditor.h"
+#include "InstanceRegistry.h"
 #include <juce_gui_basics/juce_gui_basics.h>
 #include <iostream>
+#include <complex>
 
 namespace
 {
@@ -61,6 +64,78 @@ namespace
 
         return (float) (10.0 * std::log10 (sumOut / sumIn));
     }
+
+    // Pegel (dB) einer einzelnen Frequenz in einem Signalabschnitt (Goertzel / Einzel-DFT
+    // mit Hann-Fenster), damit sich zwei gleichzeitige Toene getrennt messen lassen
+    double toneLevelDb (const std::vector<float>& x, size_t from, size_t len, double freqHz, double sampleRate)
+    {
+        std::complex<double> acc { 0.0, 0.0 };
+        double wsum = 0.0;
+
+        for (size_t n = 0; n < len; ++n)
+        {
+            const double w = 0.5 - 0.5 * std::cos (juce::MathConstants<double>::twoPi * (double) n / (double) len);
+            acc += (double) x[from + n] * w * std::polar (1.0, -juce::MathConstants<double>::twoPi * freqHz * (double) n / sampleRate);
+            wsum += w;
+        }
+
+        return 20.0 * std::log10 (2.0 * std::abs (acc) / wsum + 1.0e-12);
+    }
+
+    // Schickt ein Signal (Stereo, beide Kanaele gleich) blockweise durch den Prozessor
+    std::vector<float> runSignal (EQAudioProcessor& proc, const std::vector<float>& input,
+                                  double sampleRate = 48000.0, int blockSize = 480)
+    {
+        proc.setRateAndBufferSizeDetails (sampleRate, blockSize);
+        proc.prepareToPlay (sampleRate, blockSize);
+
+        const int numChannels = proc.getTotalNumOutputChannels();
+        juce::AudioBuffer<float> buffer (numChannels, blockSize);
+        juce::MidiBuffer midi;
+        std::vector<float> output (input.size());
+
+        for (size_t start = 0; start < input.size(); start += (size_t) blockSize)
+        {
+            const int n = (int) juce::jmin ((size_t) blockSize, input.size() - start);
+            buffer.setSize (numChannels, n, false, false, true);
+
+            for (int ch = 0; ch < numChannels; ++ch)
+                buffer.copyFrom (ch, 0, input.data() + start, n);
+
+            proc.processBlock (buffer, midi);
+            std::copy (buffer.getReadPointer (0), buffer.getReadPointer (0) + n, output.begin() + (long) start);
+        }
+
+        return output;
+    }
+
+    // Zwei Toene: 1 kHz laut (-6 dBFS) und 1,3 kHz leise (-46 dBFS), 2 Sekunden
+    std::vector<float> twoTones (double sampleRate = 48000.0)
+    {
+        std::vector<float> x ((size_t) (2 * sampleRate));
+
+        for (size_t n = 0; n < x.size(); ++n)
+        {
+            const double t = (double) n / sampleRate;
+            x[n] = (float) (0.5 * std::sin (juce::MathConstants<double>::twoPi * 1000.0 * t)
+                          + 0.005 * std::sin (juce::MathConstants<double>::twoPi * 1300.0 * t));
+        }
+
+        return x;
+    }
+
+    void setupDynamicBand (EQAudioProcessor& proc, bool spectralMode)
+    {
+        setParam (proc, paramId (3, "used"), 1.0f);
+        setParam (proc, paramId (3, "on"), 1.0f);
+        setParam (proc, paramId (3, "type"), (float) typePeak);
+        setParam (proc, paramId (3, "freq"), 1150.0f);
+        setParam (proc, paramId (3, "q"), 1.0f);
+        setParam (proc, paramId (3, "gain"), 0.0f);
+        setParam (proc, paramId (3, "thresh"), -30.0f);
+        setParam (proc, paramId (3, "range"), -12.0f);
+        setParam (proc, paramId (3, "spectral"), spectralMode ? 1.0f : 0.0f);
+    }
 }
 
 //==============================================================================
@@ -80,6 +155,7 @@ public:
         beginTest ("Peak-Band +6 dB bei 1 kHz hebt genau dort um 6 dB an");
         {
             EQAudioProcessor proc;
+            setParam (proc, paramId (3, "used"), 1.0f);   // Band 4 hinzufuegen
             setParam (proc, paramId (3, "on"), 1.0f);
             setParam (proc, paramId (3, "type"), (float) typePeak);
             setParam (proc, paramId (3, "freq"), 1000.0f);
@@ -93,12 +169,153 @@ public:
         beginTest ("Low Cut bei 1 kHz daempft 50 Hz stark");
         {
             EQAudioProcessor proc;
-            setParam (proc, paramId (0, "on"), 1.0f);
-            setParam (proc, paramId (0, "type"), (float) typeLowCut);
-            setParam (proc, paramId (0, "freq"), 1000.0f);
+            setParam (proc, paramId (lowCutSlot, "on"), 1.0f);
+            setParam (proc, paramId (lowCutSlot, "freq"), 1000.0f);
 
             expectLessThan (measureGainDb (proc, 50.0f), -20.0f);
             expectWithinAbsoluteError (measureGainDb (proc, 10000.0f), 0.0f, 0.5f);
+        }
+
+        beginTest ("High Cut bei 2 kHz daempft 15 kHz stark");
+        {
+            EQAudioProcessor proc;
+            setParam (proc, paramId (highCutSlot, "freq"), 2000.0f);
+            setParam (proc, paramId (highCutSlot, "slope"), 3.0f);   // 24 dB/oct
+
+            expectLessThan (measureGainDb (proc, 15000.0f), -40.0f);
+            expectWithinAbsoluteError (measureGainDb (proc, 100.0f), 0.0f, 0.5f);
+        }
+
+        beginTest ("Standard: 3 Baender, Low Cut und High Cut vorhanden");
+        {
+            EQAudioProcessor proc;
+            expectEquals (proc.getNumUsedBands(), defaultNumBands);
+
+            for (int b = 0; b < maxBands; ++b)
+                expect (proc.isBandUsed (b) == (b < defaultNumBands), "Band " + juce::String (b + 1));
+
+            expect (proc.getBandSettings (lowCutSlot).type == typeLowCut);
+            expect (proc.getBandSettings (highCutSlot).type == typeHighCut);
+            expect (proc.isBandUsed (lowCutSlot) && proc.isBandUsed (highCutSlot));
+        }
+
+        beginTest ("Band hinzufuegen und entfernen");
+        {
+            EQAudioProcessor proc;
+
+            // Unbenutztes Band hat keine Wirkung, auch wenn seine Werte etwas einstellen
+            setParam (proc, paramId (defaultNumBands, "gain"), 12.0f);
+            setParam (proc, paramId (defaultNumBands, "freq"), 1000.0f);
+            expectWithinAbsoluteError (measureGainDb (proc, 1000.0f), 0.0f, 0.2f);
+
+            // Hinzufuegen nimmt das erste freie Band und setzt seine alten Werte zurueck
+            const int band = proc.addBand (3000.0f, 6.0f);
+            expectEquals (band, defaultNumBands);
+            expectEquals (proc.getNumUsedBands(), defaultNumBands + 1);
+            expectWithinAbsoluteError (measureGainDb (proc, 3000.0f), 6.0f, 0.3f);
+            expectWithinAbsoluteError (proc.getBandSettings (band).gain, 6.0f, 0.01f);   // alte +12 dB sind weg
+
+            proc.removeBand (band);
+            expectEquals (proc.getNumUsedBands(), defaultNumBands);
+            expectWithinAbsoluteError (measureGainDb (proc, 3000.0f), 0.0f, 0.2f);
+
+            // Alle Plaetze belegt: weiteres Hinzufuegen geht nicht
+            while (proc.addBand (500.0f) >= 0) {}
+            expectEquals (proc.getNumUsedBands(), maxBands);
+            expectEquals (proc.addBand (500.0f), -1);
+        }
+
+        beginTest ("Alte Projekte (bis 0.6) laden: Cut-Baender werden zu Low/High Cut");
+        {
+            // Zustand wie ihn Version 0.6 gespeichert hat: 8 Baender, Band 1 = Low Cut 80 Hz,
+            // Band 3 = Peak +6 dB bei 1 kHz, Band 8 = High Cut (aus), Rest aus
+            juce::XmlElement xml ("PARAMETERS");
+            xml.setAttribute ("editorWidth", 1300);
+
+            auto add = [&xml] (const juce::String& id, double value)
+            {
+                auto* e = xml.createNewChildElement ("PARAM");
+                e->setAttribute ("id", id);
+                e->setAttribute ("value", value);
+            };
+
+            for (int b = 0; b < 8; ++b)
+            {
+                const int type = b == 0 ? typeLowCut : b == 7 ? typeHighCut : typePeak;
+                add (paramId (b, "on"),    b == 0 || b == 2 ? 1.0 : 0.0);
+                add (paramId (b, "type"),  type);
+                add (paramId (b, "slope"), b == 0 ? 3.0 : 1.0);
+                add (paramId (b, "freq"),  b == 0 ? 80.0 : b == 2 ? 1000.0 : 5000.0);
+                add (paramId (b, "gain"),  b == 2 ? 6.0 : 0.0);
+                add (paramId (b, "q"),     b == 2 ? 1.0 : 0.71);
+            }
+
+            add (ParamIDs::outGain, 0.0);
+
+            juce::MemoryBlock oldState;
+            juce::AudioProcessor::copyXmlToBinary (xml, oldState);
+
+            EQAudioProcessor proc;
+            proc.addBand (200.0f, 12.0f);   // vorher etwas verstellen: darf nicht stehen bleiben
+            proc.setStateInformation (oldState.getData(), (int) oldState.getSize());
+
+            expectEquals (proc.editorWidth.load(), 1300);
+            expectEquals (proc.getNumUsedBands(), 1);   // nur das eingeschaltete Peak-Band
+            expect (proc.isBandUsed (2));
+
+            const auto lc = proc.getBandSettings (lowCutSlot);
+            expect (lc.on);
+            expectWithinAbsoluteError (lc.freq, 80.0f, 0.01f);
+            expectEquals (lc.slopeIndex, 3);
+
+            expect (! proc.getBandSettings (highCutSlot).on);   // war im alten Projekt aus
+
+            // Klang wie vorher: +6 dB bei 1 kHz, 30 Hz stark abgesenkt
+            expectWithinAbsoluteError (measureGainDb (proc, 1000.0f), 6.0f, 0.3f);
+            expectLessThan (measureGainDb (proc, 30.0f), -20.0f);
+        }
+
+        beginTest ("Alte Projekte ohne Low Cut: fester Low Cut bleibt aus");
+        {
+            juce::XmlElement xml ("PARAMETERS");
+
+            for (int b = 0; b < 8; ++b)
+            {
+                auto* on = xml.createNewChildElement ("PARAM");
+                on->setAttribute ("id", paramId (b, "on"));
+                on->setAttribute ("value", 0.0);
+                auto* type = xml.createNewChildElement ("PARAM");
+                type->setAttribute ("id", paramId (b, "type"));
+                type->setAttribute ("value", (double) typePeak);
+            }
+
+            juce::MemoryBlock oldState;
+            juce::AudioProcessor::copyXmlToBinary (xml, oldState);
+
+            EQAudioProcessor proc;
+            proc.setStateInformation (oldState.getData(), (int) oldState.getSize());
+
+            expectEquals (proc.getNumUsedBands(), 0);
+            expect (! proc.getBandSettings (lowCutSlot).on);
+            expect (! proc.getBandSettings (highCutSlot).on);
+        }
+
+        beginTest ("Zoom des Analyzers wird im Projekt gespeichert");
+        {
+            EQAudioProcessor proc;
+            proc.zoomOn.store (true);
+            proc.zoomMinFreq.store (200.0f);
+            proc.zoomMaxFreq.store (2000.0f);
+
+            juce::MemoryBlock state;
+            proc.getStateInformation (state);
+
+            EQAudioProcessor restored;
+            restored.setStateInformation (state.getData(), (int) state.getSize());
+            expect (restored.zoomOn.load());
+            expectWithinAbsoluteError (restored.zoomMinFreq.load(), 200.0f, 0.01f);
+            expectWithinAbsoluteError (restored.zoomMaxFreq.load(), 2000.0f, 0.01f);
+            expectEquals (restored.getNumUsedBands(), defaultNumBands);
         }
 
         beginTest ("Output Gain -6 dB");
@@ -111,6 +328,7 @@ public:
         beginTest ("Dynamik: lautes Signal ueber dem Threshold wird abgesenkt");
         {
             EQAudioProcessor proc;
+            setParam (proc, paramId (3, "used"), 1.0f);   // Band 4 hinzufuegen
             setParam (proc, paramId (3, "on"), 1.0f);
             setParam (proc, paramId (3, "type"), (float) typePeak);
             setParam (proc, paramId (3, "freq"), 1000.0f);
@@ -123,6 +341,83 @@ public:
 
             expectLessThan (loud, -3.0f);
             expectWithinAbsoluteError (quiet, 0.0f, 0.5f);
+        }
+
+        beginTest ("Spectral-Modus: Latenz wird gemeldet (nur wenn ein Band Spectral ist)");
+        {
+            EQAudioProcessor proc;
+            proc.setRateAndBufferSizeDetails (48000.0, 512);
+            proc.prepareToPlay (48000.0, 512);
+            expectEquals (proc.getLatencySamples(), 0);
+
+            setupDynamicBand (proc, true);
+            proc.prepareToPlay (48000.0, 512);
+            expectEquals (proc.getLatencySamples(), 2048);
+
+            proc.prepareToPlay (96000.0, 512);
+            expectEquals (proc.getLatencySamples(), 4096);
+
+            // Umschalten waehrend des Abspielens
+            juce::AudioBuffer<float> buffer (2, 512);
+            juce::MidiBuffer midi;
+            buffer.clear();
+            setParam (proc, paramId (3, "spectral"), 0.0f);
+            proc.processBlock (buffer, midi);
+            expectEquals (proc.getLatencySamples(), 0);
+        }
+
+        beginTest ("Spectral-Modus ohne Gain-Aenderung: Signal kommt exakt (verzoegert) wieder heraus");
+        {
+            EQAudioProcessor proc;
+            setupDynamicBand (proc, true);
+            setParam (proc, paramId (3, "thresh"), 0.0f);   // nichts ueberschreitet den Threshold
+            setParam (proc, paramId (lowCutSlot, "on"), 0.0f);  // Low/High Cut der Grundeinstellung aus,
+            setParam (proc, paramId (highCutSlot, "on"), 0.0f); // damit nur die FFT im Spiel ist
+
+            juce::Random rng (7);
+            std::vector<float> input (48000);
+            for (auto& v : input)
+                v = (rng.nextFloat() * 2.0f - 1.0f) * 0.25f;
+
+            const auto output = runSignal (proc, input);
+            const int latency = proc.getLatencySamples();
+            float maxError = 0.0f;
+
+            for (size_t n = (size_t) latency; n < input.size(); ++n)
+                maxError = juce::jmax (maxError, std::abs (output[n] - input[n - (size_t) latency]));
+
+            expectEquals (latency, 2048);
+            expectLessThan (maxError, 1.0e-4f);
+        }
+
+        beginTest ("Spectral-Modus: nur die laute Frequenz wird abgesenkt, die leise im selben Band nicht");
+        {
+            const double sr = 48000.0;
+            const auto input = twoTones (sr);
+            const size_t from = (size_t) sr, len = 16384;   // eingeschwungener Teil
+
+            const double in1000 = toneLevelDb (input, from, len, 1000.0, sr);
+            const double in1300 = toneLevelDb (input, from, len, 1300.0, sr);
+
+            EQAudioProcessor spectralProc;
+            setupDynamicBand (spectralProc, true);
+            const auto outSpectral = runSignal (spectralProc, input, sr);
+
+            EQAudioProcessor bandProc;
+            setupDynamicBand (bandProc, false);
+            const auto outBand = runSignal (bandProc, input, sr);
+
+            const double spec1000 = toneLevelDb (outSpectral, from, len, 1000.0, sr) - in1000;
+            const double spec1300 = toneLevelDb (outSpectral, from, len, 1300.0, sr) - in1300;
+            const double band1000 = toneLevelDb (outBand, from, len, 1000.0, sr) - in1000;
+            const double band1300 = toneLevelDb (outBand, from, len, 1300.0, sr) - in1300;
+
+            std::cout << "  Spectral: 1 kHz " << spec1000 << " dB, 1,3 kHz " << spec1300 << " dB" << std::endl;
+            std::cout << "  Ganzes Band: 1 kHz " << band1000 << " dB, 1,3 kHz " << band1300 << " dB" << std::endl;
+
+            expectLessThan (spec1000, -6.0);                         // laute Frequenz deutlich runter
+            expectWithinAbsoluteError (spec1300, 0.0, 1.0);          // leise Frequenz bleibt
+            expectLessThan (band1300, -6.0);                         // normaler Modus zieht alles mit
         }
 
         beginTest ("Zufaellige Einstellungen mit Automation: keine NaN/Inf, Filter bleiben stabil");
@@ -202,8 +497,13 @@ public:
         beginTest ("Stille rein, Stille raus");
         {
             EQAudioProcessor proc;
-            for (int b = 0; b < numBands; ++b)
+            for (int b = 0; b < numSlots; ++b)
+            {
                 setParam (proc, paramId (b, "on"), 1.0f);
+
+                if (! isCutSlot (b))
+                    setParam (proc, paramId (b, "used"), 1.0f);
+            }
 
             proc.setRateAndBufferSizeDetails (48000.0, 256);
             proc.prepareToPlay (48000.0, 256);
@@ -328,6 +628,131 @@ public:
             juce::Graphics g (img);
             editor->paintEntireComponent (g, false);
             restored.editorBeingDeleted (editor.get());
+        }
+
+        beginTest ("Instanzen-Menue: Liste, Namen, Reihenfolge, Ausblenden");
+        {
+            auto& registry = InstanceRegistry::get();
+            const auto before = registry.getInstances().size();
+
+            auto a = std::make_unique<EQAudioProcessor>();
+            auto b = std::make_unique<EQAudioProcessor>();
+            auto c = std::make_unique<EQAudioProcessor>();
+            expectEquals ((int) registry.getInstances().size(), (int) before + 3);
+
+            // Name: eigener Name > Spurname > "ParaEQ <Nummer>"
+            expect (registry.getDisplayName (*a).startsWith ("ParaEQ "));
+            juce::AudioProcessor::TrackProperties track;
+            track.name = "Vocals";
+            b->updateTrackProperties (track);
+            expectEquals (registry.getDisplayName (*b), juce::String ("Vocals"));
+            registry.setCustomName (*c, "Bass");
+            expectEquals (registry.getDisplayName (*c), juce::String ("Bass"));
+            registry.setCustomName (*a, "Drums");
+
+            auto order = [&]
+            {
+                juce::StringArray names;
+                for (auto* p : registry.getInstances())
+                    if (p == a.get() || p == b.get() || p == c.get())
+                        names.add (registry.getDisplayName (*p));
+                return names.joinIntoString (",");
+            };
+
+            expectEquals (order(), juce::String ("Drums,Vocals,Bass"));
+            registry.sortByName();
+            expectEquals (order(), juce::String ("Bass,Drums,Vocals"));
+            registry.move (*b, -1);
+            expectEquals (order(), juce::String ("Bass,Vocals,Drums"));
+
+            registry.setHidden (*a, true);
+            expect (registry.isHidden (*a));
+
+            // Name, Position und Ausblenden wandern mit dem Projekt, Parameter bleiben unberuehrt
+            juce::MemoryBlock state;
+            a->getStateInformation (state);
+            a.reset();
+            expectEquals ((int) registry.getInstances().size(), (int) before + 2);
+
+            auto restored = std::make_unique<EQAudioProcessor>();
+            restored->setStateInformation (state.getData(), (int) state.getSize());
+            expectEquals (registry.getDisplayName (*restored), juce::String ("Drums"));
+            expect (registry.isHidden (*restored));
+            expect (! restored->apvts.state.hasProperty ("instanceName"));
+        }
+
+        beginTest ("Instanzen-Menue: anderes Plugin im Fenster bearbeiten, Vergleich, Loeschen");
+        {
+            EQAudioProcessor own;
+            auto other = std::make_unique<EQAudioProcessor>();
+
+            for (auto* p : { &own, other.get() })
+            {
+                p->setRateAndBufferSizeDetails (48000.0, 512);
+                p->prepareToPlay (48000.0, 512);
+            }
+
+            std::unique_ptr<juce::AudioProcessorEditor> editor (own.createEditorIfNeeded());
+            InstanceBar* bar = nullptr;
+            for (auto* child : editor->getChildren())
+                if (auto* b = dynamic_cast<InstanceBar*> (child))
+                    bar = b;
+
+            expect (bar != nullptr);
+            if (bar == nullptr)
+                return;
+
+            // Andere Instanz anzeigen und ueber deren Oberflaeche einen Parameter aendern
+            bar->onInstanceChosen (*other);
+            auto* gainSlider = [&]() -> juce::Slider*
+            {
+                std::function<juce::Slider* (juce::Component&)> findGain = [&] (juce::Component& c) -> juce::Slider*
+                {
+                    for (auto* child : c.getChildren())
+                    {
+                        if (auto* s = dynamic_cast<juce::Slider*> (child); s != nullptr && s->isVisible()
+                                && s->getSliderStyle() == juce::Slider::LinearVertical)
+                            return s;
+                        if (auto* found = findGain (*child))
+                            return found;
+                    }
+                    return nullptr;
+                };
+                return findGain (*editor);
+            }();
+
+            expect (gainSlider != nullptr);
+            if (gainSlider != nullptr)
+            {
+                gainSlider->setValue (5.0, juce::sendNotificationSync);   // Gain von Band 1 der anderen Instanz
+                expectWithinAbsoluteError (other->getBandSettings (0).gain, 5.0f, 0.01f);
+                expectWithinAbsoluteError (own.getBandSettings (0).gain, 0.0f, 0.01f);
+            }
+
+            // Vergleichsansicht mit Audio zeichnen
+            bar->onOverviewToggled (true);
+            juce::AudioBuffer<float> buffer (2, 512);
+            juce::MidiBuffer midi;
+            for (int i = 0; i < 512; ++i)
+                buffer.setSample (0, i, 0.3f * std::sin ((float) i * 0.1f));
+            other->processBlock (buffer, midi);
+
+            juce::Image img (juce::Image::ARGB, editor->getWidth(), editor->getHeight(), true);
+            {
+                juce::Graphics g (img);
+                editor->paintEntireComponent (g, false);
+            }
+
+            // Angezeigte Instanz wird aus dem Projekt geloescht -> Fenster zeigt wieder die eigene
+            bar->onOverviewToggled (false);
+            bar->onInstanceChosen (*other);
+            other.reset();
+            {
+                juce::Graphics g (img);
+                editor->paintEntireComponent (g, false);
+            }
+
+            own.editorBeingDeleted (editor.get());
         }
     }
 };
