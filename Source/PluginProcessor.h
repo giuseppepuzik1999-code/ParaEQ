@@ -2,6 +2,7 @@
 
 #include <juce_audio_processors/juce_audio_processors.h>
 #include <juce_dsp/juce_dsp.h>
+#include "SpectrumTap.h"
 #include <algorithm>
 #include <complex>
 #include <array>
@@ -310,6 +311,9 @@ public:
     void getStateInformation (juce::MemoryBlock& destData) override;
     void setStateInformation (const void* data, int sizeInBytes) override;
 
+    // Spurname/-farbe aus der DAW, fuer das Instanzen-Menue (InstanceRegistry)
+    void updateTrackProperties (const TrackProperties&) override;
+
     // Aktuelle Einstellungen eines Bands (thread-sicher, wird auch von der GUI benutzt).
     // "on" ist nur true, wenn das Band benutzt wird und eingeschaltet ist.
     BandSettings getBandSettings (int band) const;
@@ -342,6 +346,9 @@ public:
 
     SampleFifo& getPreFifo()  { return preFifo; }
     SampleFifo& getPostFifo() { return postFifo; }
+
+    // Spektrum fuer die Vergleichsansicht im Instanzen-Menue (mehrere Leser moeglich)
+    SpectrumTap& getCompareTap() { return compareTap; }
 
     juce::AudioProcessorValueTreeState apvts;
 
@@ -404,6 +411,7 @@ private:
 
     std::vector<float> monoScratch;
     SampleFifo preFifo, postFifo;
+    SpectrumTap compareTap;
 
     double currentSampleRate = 44100.0;
 

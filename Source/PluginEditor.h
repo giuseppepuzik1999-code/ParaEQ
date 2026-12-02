@@ -2,6 +2,8 @@
 
 #include "PluginProcessor.h"
 #include "AnalyzerComponent.h"
+#include "InstanceBar.h"
+#include "InstanceOverview.h"
 #include <array>
 #include <functional>
 #include <memory>
@@ -92,19 +94,33 @@ private:
 // Das Plugin-Fenster: in der Groesse veraenderbar (Ziehen an der rechten unteren Ecke
 // oder am Fensterrand der DAW). Das Seitenverhaeltnis bleibt fest, die Groesse wird im
 // Projekt gespeichert und beim naechsten Oeffnen wiederhergestellt.
-class EQAudioProcessorEditor : public juce::AudioProcessorEditor
+//
+// Ueber das Instanzen-Menue oben links kann das Fenster auch eine andere ParaEQ-Instanz
+// im Projekt anzeigen und bearbeiten (siehe InstanceBar / InstanceRegistry).
+class EQAudioProcessorEditor : public juce::AudioProcessorEditor,
+                               private InstanceRegistry::Listener
 {
 public:
     static constexpr double minScale = 0.6;   // kleinste Groesse: 60 %
     static constexpr double maxScale = 2.0;   // groesste Groesse: 200 %
 
     explicit EQAudioProcessorEditor (EQAudioProcessor&);
+    ~EQAudioProcessorEditor() override;
 
+    void paint (juce::Graphics&) override;
     void resized() override;
 
 private:
-    EQAudioProcessor& audioProcessor;
-    EditorContent content;
+    // Oberflaeche fuer eine (eigene oder andere) Instanz neu aufbauen
+    void showInstance (EQAudioProcessor&);
+    void setOverviewShown (bool);
+    void instanceAboutToBeRemoved (EQAudioProcessor&) override;
+
+    EQAudioProcessor& audioProcessor;          // die eigene Instanz (Fenstergroesse usw.)
+    EQAudioProcessor* viewed = nullptr;        // die gerade angezeigte Instanz
+    std::unique_ptr<EditorContent> content;
+    InstanceBar instanceBar;
+    InstanceOverview overview;   // Vergleich aller Instanzen, liegt bei Bedarf ueber der Oberflaeche
     juce::TooltipWindow tooltips { this, 500 };   // Hinweise beim Ueberfahren mit der Maus
     bool restoringSize = true;
 

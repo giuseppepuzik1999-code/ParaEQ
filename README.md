@@ -5,7 +5,7 @@ gebaut mit JUCE 8.
 
 ![ParaEQ](docs/screenshot.png)
 
-**Was er kann (Version 0.8.0):**
+**Was er kann (Version 0.9.0):**
 
 - Bänder hinzufügen und entfernen (bis zu 16): Knopf „+ Band“, Doppelklick auf eine freie
   Stelle im Analyzer oder Rechtsklick → „Band hier hinzufügen“. Entfernen mit dem „×“ oben in
@@ -30,6 +30,13 @@ gebaut mit JUCE 8.
 - Die Threshold-Anzeige („T“ + Pegelbalken) erscheint nur beim ausgewählten Band
 - Fenster in der Größe veränderbar (60 % bis 200 %): an der Ecke unten rechts ziehen.
   Alles wächst mit, die Größe wird im Projekt gespeichert
+- **Instanzen-Menü** (oben links): zeigt alle ParaEQ-Instanzen im Projekt (mit Spurname, falls
+  die DAW ihn mitteilt, sonst „ParaEQ 1, 2 …“). Ein Klick öffnet die Instanz zum Bearbeiten im
+  selben Fenster, „Zurück zu …“ führt zur eigenen. Doppelklick auf den Namen = umbenennen.
+  **Vergleich**: alle Instanzen untereinander mit Spektrum und EQ-Kurve; Reihenfolge per Pfeilen
+  oder „Nach Name sortieren“, Häkchen blendet Instanzen aus und wieder ein. Name, Reihenfolge und
+  Ausblenden werden im Projekt gespeichert. Hinweis: Instanzen, die in FL Studio „gebridged“ bzw. in
+  einem eigenen Prozess laufen, erscheinen nicht in der Liste.
 
 ---
 
