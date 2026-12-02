@@ -18,6 +18,16 @@ EditorContent::EditorContent (EQAudioProcessor& p)
         b.typeBox.addItemList (apvts.getParameter (paramId (i, "type"))->getAllValueStrings(), 1);
         addAndMakeVisible (b.typeBox);
 
+        // Spectral-Modus: Dynamik pro Frequenz statt fuer das ganze Band
+        b.spectralButton.setButtonText ("Spectral");
+        b.spectralButton.setClickingTogglesState (true);
+        b.spectralButton.setTooltip ("Spectral: Nur die Frequenzen im Band, die den Threshold ueberschreiten, "
+                                     "werden geregelt. Der Rest des Bands bleibt unberuehrt. "
+                                     "Bringt ca. 43 ms Latenz (gleicht die DAW automatisch aus).");
+        b.spectralButton.setColour (juce::TextButton::buttonOnColourId, bandColour (i).withAlpha (0.75f));
+        b.spectralButton.setColour (juce::TextButton::textColourOnId, juce::Colours::black);
+        addAndMakeVisible (b.spectralButton);
+
         setupKnob (b.freq,  b.freqLabel,  "Freq");
         setupKnob (b.slope, b.slopeLabel, "Order");
         setupKnob (b.gain,  b.gainLabel,  "Gain");
@@ -38,6 +48,7 @@ EditorContent::EditorContent (EQAudioProcessor& p)
         }
 
         b.onAtt     = std::make_unique<ButtonAttachment>   (apvts, paramId (i, "on"),      b.onButton);
+        b.spectralAtt = std::make_unique<ButtonAttachment> (apvts, paramId (i, "spectral"), b.spectralButton);
         b.typeAtt   = std::make_unique<ComboBoxAttachment> (apvts, paramId (i, "type"),    b.typeBox);
         b.slopeAtt  = std::make_unique<SliderAttachment>   (apvts, paramId (i, "slope"),   b.slope);
         b.freqAtt   = std::make_unique<SliderAttachment>   (apvts, paramId (i, "freq"),    b.freq);
@@ -70,7 +81,7 @@ EditorContent::EditorContent (EQAudioProcessor& p)
         updateBandEnablement (i);
 
         for (juce::Component* c : std::initializer_list<juce::Component*> {
-                 &b.onButton, &b.typeBox, &b.freq, &b.slope, &b.gain, &b.q, &b.thresh, &b.range, &b.attack, &b.release,
+                 &b.onButton, &b.spectralButton, &b.typeBox, &b.freq, &b.slope, &b.gain, &b.q, &b.thresh, &b.range, &b.attack, &b.release,
                  &b.freqLabel, &b.slopeLabel, &b.gainLabel, &b.qLabel, &b.threshLabel, &b.rangeLabel,
                  &b.attackLabel, &b.releaseLabel })
             registerForSelection (*c, i);
@@ -139,6 +150,7 @@ void EditorContent::updateBandEnablement (int band)
     b.gain.setEnabled (! cut);
     b.thresh.setEnabled (! cut);   // Cut-Filter haben keinen Gain -> keine Dynamik
     b.range.setEnabled (! cut);
+    b.spectralButton.setEnabled (! cut);
 
     // Attack/Release wirken nur, wenn die Dynamik aktiv ist (Range nicht "Off")
     const bool dynamic = ! cut && std::abs ((float) b.range.getValue()) >= 0.05f;
@@ -318,6 +330,11 @@ void EditorContent::resized()
         layoutCell (row, b.slopeLabel, b.slope);
 
         auto dynRow = col.removeFromBottom (96);
+
+        // Umschalter fuer den Spectral-Modus direkt ueber Thresh/Range
+        col.removeFromBottom (4);
+        b.spectralButton.setBounds (col.removeFromBottom (20).reduced (8, 0));
+        col.removeFromBottom (4);
 
         // Gain-Fader nimmt die ganze restliche Hoehe ein, Q steht daneben
         row = col;

@@ -1,5 +1,6 @@
 #include "PluginProcessor.h"
 #include "PluginEditor.h"
+#include "SpectralDynamics.h"
 
 namespace
 {
@@ -133,7 +134,8 @@ EQAudioProcessor::EQAudioProcessor()
     : AudioProcessor (BusesProperties()
                           .withInput  ("Input",  juce::AudioChannelSet::stereo(), true)
                           .withOutput ("Output", juce::AudioChannelSet::stereo(), true)),
-      apvts (*this, nullptr, "PARAMETERS", createLayout())
+      apvts (*this, nullptr, "PARAMETERS", createLayout()),
+      spectral (std::make_unique<SpectralDynamics>())
 {
     for (int b = 0; b < numBands; ++b)
     {
@@ -148,6 +150,7 @@ EQAudioProcessor::EQAudioProcessor()
         p.range  = apvts.getRawParameterValue (paramId (b, "range"));
         p.attack  = apvts.getRawParameterValue (paramId (b, "attack"));
         p.release = apvts.getRawParameterValue (paramId (b, "release"));
+        p.spectral = apvts.getRawParameterValue (paramId (b, "spectral"));
 
         levelDisplay[(size_t) b].store (-100.0f);   // noch kein Signal erkannt
     }
@@ -252,6 +255,11 @@ juce::AudioProcessorValueTreeState::ParameterLayout EQAudioProcessor::createLayo
             ParameterID { paramId (b, "release"), 1 },
             name + " Release", releaseRange, Dynamics::defaultReleaseMs,
             AudioParameterFloatAttributes().withLabel ("ms").withStringFromValueFunction (msText)));
+
+        // Spectral-Modus: statt des ganzen Bands werden nur die einzelnen Frequenzen im Band
+        // geregelt, die den Threshold ueberschreiten (FFT-basiert, bringt etwas Latenz)
+        layout.add (std::make_unique<AudioParameterBool> (
+            ParameterID { paramId (b, "spectral"), 1 }, name + " Spectral", false));
     }
 
     layout.add (std::make_unique<AudioParameterFloat> (
@@ -292,12 +300,15 @@ BandSettings EQAudioProcessor::getBandSettings (int band) const
     s.range      = p.range->load();
     s.attack     = p.attack->load();
     s.release    = p.release->load();
+    s.spectral   = p.spectral->load() > 0.5f;
     return s;
 }
 
 void EQAudioProcessor::prepareToPlay (double sampleRate, int samplesPerBlock)
 {
     currentSampleRate = sampleRate;
+
+    spectral->prepare (sampleRate, juce::jmax (1, getTotalNumOutputChannels()));
 
     for (int b = 0; b < numBands; ++b)
         resetBandState (b);
@@ -313,6 +324,39 @@ void EQAudioProcessor::prepareToPlay (double sampleRate, int samplesPerBlock)
     }
 
     updateFilters();
+
+    // Latenz schon hier melden, damit der Host sie von Anfang an ausgleicht
+    bool anySpectral = false;
+
+    for (const auto& s : lastState)
+        anySpectral = anySpectral || isSpectralBand (s);
+
+    spectralActive.store (anySpectral);
+    setLatencySamples (anySpectral ? spectral->getLatencySamples() : 0);
+}
+
+EQAudioProcessor::~EQAudioProcessor() = default;
+
+float EQAudioProcessor::getSpectralGainDb (double frequency) const
+{
+    return isSpectralProcessingActive() ? spectral->getDisplayGainDb (frequency) : 0.0f;
+}
+
+void EQAudioProcessor::updateSpectralState()
+{
+    bool any = false;
+
+    for (const auto& s : lastState)
+        any = any || isSpectralBand (s);
+
+    if (any == spectralActive.load())
+        return;
+
+    // Beim Ein-/Ausschalten des Spectral-Modus aendert sich die Latenz. Der Host gleicht sie
+    // aus (Plugin Delay Compensation), beim Umschalten kann es kurz knacken.
+    spectralActive.store (any);
+    spectral->reset();
+    setLatencySamples (any ? spectral->getLatencySamples() : 0);
 }
 
 bool EQAudioProcessor::isBusesLayoutSupported (const BusesLayout& layouts) const
@@ -351,8 +395,11 @@ void EQAudioProcessor::updateFilters()
             continue;
 
         const bool wasOn = last.on;
-        const bool structureChanged = (s.type != last.type) || (s.slopeIndex != last.slopeIndex);
+        const bool structureChanged = (s.type != last.type) || (s.slopeIndex != last.slopeIndex)
+                                   || (s.spectral != last.spectral);
         last = s;
+
+        spectral->setBand (b, s, isSpectralBand (s) && hasDynamics (s));
 
         if (! s.on)
         {
@@ -372,6 +419,11 @@ void EQAudioProcessor::updateFilters()
             dynGainDisplay[(size_t) b].store (0.0f, std::memory_order_relaxed);
             levelDisplay[(size_t) b].store (-100.0f, std::memory_order_relaxed);
         }
+
+        // Im Spectral-Modus laufen die Filter nur mit dem statischen Gain,
+        // die Dynamik passiert pro Frequenz in der FFT
+        if (s.spectral)
+            appliedDynDb[(size_t) b] = 0.0f;
 
         computeBandStages (s, currentSampleRate, bandStages[(size_t) b], appliedDynDb[(size_t) b]);
         sidechainCoeffs[(size_t) b] = makeSidechainCoeffs (s, currentSampleRate);
@@ -413,6 +465,7 @@ void EQAudioProcessor::processBlock (juce::AudioBuffer<float>& buffer, juce::Mid
         buffer.clear (i, 0, buffer.getNumSamples());
 
     updateFilters();
+    updateSpectralState();
 
     // Ausgeblendete Kurven werden gar nicht erst in den FIFO geschrieben
     const bool rtaPreOn  = rtaPreParam->load()  > 0.5f;
@@ -425,6 +478,22 @@ void EQAudioProcessor::processBlock (juce::AudioBuffer<float>& buffer, juce::Mid
     const int numChannels = juce::jmin (2, buffer.getNumChannels());
     std::array<float*, 2> channelData { buffer.getWritePointer (0),
                                         buffer.getWritePointer (numChannels > 1 ? 1 : 0) };
+
+    // Spectral-Modus: zuerst die Dynamik pro Frequenz (Erkennung am unbearbeiteten Eingang),
+    // danach wie gewohnt die Filter mit dem statischen Gain
+    if (spectralActive.load (std::memory_order_relaxed))
+    {
+        spectral->process (channelData.data(), numChannels, numSamples);
+
+        for (int b = 0; b < numBands; ++b)
+        {
+            if (isSpectralBand (lastState[(size_t) b]) && hasDynamics (lastState[(size_t) b]))
+            {
+                dynGainDisplay[(size_t) b].store (spectral->getBandGainDb (b), std::memory_order_relaxed);
+                levelDisplay[(size_t) b].store (spectral->getBandLevelDb (b), std::memory_order_relaxed);
+            }
+        }
+    }
 
     // Verarbeitung in kurzen Abschnitten: Pro Abschnitt wird zuerst der Pegel im Band erkannt
     // (am noch unbearbeiteten Signal), dann werden bei Bedarf die Koeffizienten mit der neuen
@@ -441,7 +510,7 @@ void EQAudioProcessor::processBlock (juce::AudioBuffer<float>& buffer, juce::Mid
             if (! s.on)
                 continue;
 
-            if (hasDynamics (s))
+            if (hasDynamics (s) && ! s.spectral)
             {
                 // Pegelerkennung: Spitzenwert des gefilterten Signals, Stereo gekoppelt
                 const auto& sc = sidechainCoeffs[b];

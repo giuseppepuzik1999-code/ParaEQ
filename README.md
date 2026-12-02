@@ -5,10 +5,14 @@ gebaut mit JUCE 8.
 
 ![ParaEQ](docs/screenshot.png)
 
-**Was er kann (Version 0.6.0):**
+**Was er kann (Version 0.7.0):**
 
 - 8 Bänder: Peak, Low/High Shelf, Low Cut und High Cut, Filter-Ordnung (Steilheit) per Drehregler
 - Dynamischer EQ pro Band: Threshold, Range, Attack und Release
+- **Spectral-Modus** pro Band (Knopf „Spectral“ über Thresh/Range): Statt das ganze Band zu
+  regeln, werden nur die einzelnen Frequenzen im Band abgesenkt (oder angehoben), die den
+  Threshold überschreiten. Der Rest des Bands bleibt unberührt. Gut für wandernde
+  Resonanzen. Bringt ca. 43 ms Latenz, die FL Studio automatisch ausgleicht
 - Analyzer mit Pre/Post-Anzeige (Klick auf die Legende), Log/Lin-Frequenzachse
 - Voreinstellung: Band 1 = Low Cut 20 Hz, Band 8 = High Cut 20 kHz
 - Doppelklick auf einen Regler setzt ihn zurück
@@ -172,6 +176,8 @@ Gute Dinge zum Ausprobieren:
 - Ein Band auf Peak stellen, Gain hochziehen, Frequenz durchfahren.
 - Dynamik testen: bei einem Band **Range** auf z. B. -6 dB stellen und **Thresh** absenken,
   bis das Band nur bei lauten Stellen eingreift.
+- Spectral testen: dasselbe Band zusätzlich auf **Spectral** schalten. Die Kurve im Analyzer
+  zeigt dann einzelne „Zacken“ genau bei den lauten Frequenzen statt einer Glocke.
 
 ---
 

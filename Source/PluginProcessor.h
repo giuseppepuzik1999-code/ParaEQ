@@ -18,7 +18,7 @@ namespace ParamIDs
 }
 
 // Parameter-IDs der Baender: b1_on, b1_type, b1_slope, b1_freq, b1_gain, b1_q,
-// b1_thresh, b1_range, b1_attack, b1_release, b2_on, ...
+// b1_thresh, b1_range, b1_attack, b1_release, b1_spectral, b2_on, ...
 inline juce::String paramId (int band, const juce::String& suffix)
 {
     return "b" + juce::String (band + 1) + "_" + suffix;
@@ -104,6 +104,7 @@ struct BandSettings
     float range = 0.0f;      // dB, 0 = statisches Band ohne Dynamik
     float attack = Dynamics::defaultAttackMs;    // ms
     float release = Dynamics::defaultReleaseMs;  // ms
+    bool spectral = false;   // Spectral-Modus: Dynamik pro Frequenz statt fuer das ganze Band
 
     bool operator== (const BandSettings& o) const
     {
@@ -111,7 +112,7 @@ struct BandSettings
             && juce::exactlyEqual (freq, o.freq) && juce::exactlyEqual (gain, o.gain)
             && juce::exactlyEqual (q, o.q) && juce::exactlyEqual (thresh, o.thresh)
             && juce::exactlyEqual (range, o.range) && juce::exactlyEqual (attack, o.attack)
-            && juce::exactlyEqual (release, o.release);
+            && juce::exactlyEqual (release, o.release) && spectral == o.spectral;
     }
 };
 
@@ -119,6 +120,13 @@ struct BandSettings
 inline bool hasDynamics (const BandSettings& s)
 {
     return s.on && ! isCutType (s.type) && std::abs (s.range) >= 0.05f;
+}
+
+// Band laeuft im Spectral-Modus (dann geht das Signal durch die FFT -> Latenz).
+// Bewusst unabhaengig von Range, damit sich die Latenz beim Drehen an Range nicht aendert.
+inline bool isSpectralBand (const BandSettings& s)
+{
+    return s.on && ! isCutType (s.type) && s.spectral;
 }
 
 // Gain-Aenderung (dB) der Dynamik fuer einen erkannten Pegel (dBFS)
@@ -243,12 +251,14 @@ private:
     std::array<float, (size_t) capacity> buffer {};
 };
 
+class SpectralDynamics;
+
 //==============================================================================
 class EQAudioProcessor : public juce::AudioProcessor
 {
 public:
     EQAudioProcessor();
-    ~EQAudioProcessor() override = default;
+    ~EQAudioProcessor() override;
 
     void prepareToPlay (double sampleRate, int samplesPerBlock) override;
     void releaseResources() override {}
@@ -282,6 +292,13 @@ public:
     // Momentan erkannter Pegel pro Band (dBFS), fuer die Anzeige
     float getDetectedLevelDb (int band) const { return levelDisplay[(size_t) band].load (std::memory_order_relaxed); }
 
+    // Spectral-Modus: momentane Gain-Aenderung aller Spectral-Baender bei einer Frequenz (dB),
+    // fuer die Kurve im Analyzer
+    float getSpectralGainDb (double frequency) const;
+
+    // Ist gerade mindestens ein Band im Spectral-Modus (und damit Latenz gemeldet)?
+    bool isSpectralProcessingActive() const { return spectralActive.load (std::memory_order_relaxed); }
+
     SampleFifo& getPreFifo()  { return preFifo; }
     SampleFifo& getPostFifo() { return postFifo; }
 
@@ -308,6 +325,7 @@ private:
         std::atomic<float>* range  = nullptr;
         std::atomic<float>* attack  = nullptr;
         std::atomic<float>* release = nullptr;
+        std::atomic<float>* spectral = nullptr;
     };
 
     std::array<BandParams, numBands> params;
@@ -333,6 +351,11 @@ private:
     std::array<std::atomic<float>, numBands> levelDisplay {};
 
     void resetBandState (int band);
+    void updateSpectralState();
+
+    // Spectral-Modus (gemeinsame FFT fuer alle Spectral-Baender)
+    std::unique_ptr<SpectralDynamics> spectral;
+    std::atomic<bool> spectralActive { false };
 
     std::vector<float> monoScratch;
     SampleFifo preFifo, postFifo;
