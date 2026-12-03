@@ -33,6 +33,7 @@ public:
     static float freqToX (float freq, float width);
 
     class Row;
+    class LinkLayer;
 
 private:
     void changeListenerCallback (juce::ChangeBroadcaster*) override;
@@ -50,6 +51,7 @@ private:
     juce::Viewport viewport;
     juce::Component rowHolder;
     std::vector<std::unique_ptr<Row>> rows;
+    std::unique_ptr<LinkLayer> linkLayer;
 
     juce::dsp::FFT fft { 13 };   // 8192 Samples, wie der Haupt-Analyzer
 

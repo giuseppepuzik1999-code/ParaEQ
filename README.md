@@ -5,7 +5,7 @@ gebaut mit JUCE 8.
 
 ![ParaEQ](docs/screenshot.png)
 
-**Was er kann (Version 0.10.0):**
+**Was er kann (Version 0.11.0):**
 
 - **Mehrere EQs in Reihe** (bis zu 4) in einer Plugin-Instanz: Reiter oben über dem Analyzer
   („EQ 1“, „EQ 2“ …). Klick auf einen Reiter zeigt diesen EQ, „+ EQ“ hängt einen neuen an (startet
@@ -22,7 +22,9 @@ gebaut mit JUCE 8.
   übernimmt den Gain, der Klang bleibt gleich). Jeder Bereich hat dieselben Regler wie ein Band
   (Gain, Thresh/Range/Attack/Release, Spectral), „Ab“ ist seine untere Grenze. Der Knopf
   **„Smooth“** macht den Übergang zu den Nachbarbereichen weich (6 statt ca. 24 dB/Oktave),
-  im Analyzer ist die Grenze dann gestrichelt. Gleicher Gain in allen Bereichen = exakt flach
+  im Analyzer ist die Grenze dann gestrichelt. Gleicher Gain in allen Bereichen = exakt flach.
+  Beim Wechsel in den Range-Modus werden Low Cut und High Cut ausgeschaltet (lassen sich wieder
+  einschalten). Sind sie an, sieht man sie in der Kurve, der weggeschnittene Bereich ist abgedunkelt
 
 - Bänder hinzufügen und entfernen (bis zu 16): Knopf „+ Band“, Doppelklick auf eine freie
   Stelle im Analyzer oder Rechtsklick → „Band hier hinzufügen“. Entfernen mit dem „×“ oben in
@@ -32,7 +34,7 @@ gebaut mit JUCE 8.
 - **Low Cut und High Cut** sind feste, eigene Filter (ganz links/rechts, Punkte „LC“/„HC“),
   Voreinstellung 20 Hz / 20 kHz. Alte Projekte laden weiter und klingen gleich: ein Band, das dort
   Low Cut oder High Cut war, wird automatisch zum festen Filter
-- Dynamischer EQ pro Band: Threshold, Range, Attack und Release
+- Dynamischer EQ pro Band: Threshold (bis -80 dBFS), Range (-36 bis +36 dB), Attack und Release
 - **Spectral-Modus** pro Band (Knopf „Spectral“ über Thresh/Range): Statt das ganze Band zu
   regeln, werden nur die einzelnen Frequenzen im Band abgesenkt (oder angehoben), die den
   Threshold überschreiten. Der Rest des Bands bleibt unberührt. Gut für wandernde
@@ -57,6 +59,15 @@ gebaut mit JUCE 8.
   EQ. Name, Reihenfolge und
   Ausblenden werden im Projekt gespeichert. Hinweis: Instanzen, die in FL Studio „gebridged“ bzw. in
   einem eigenen Prozess laufen, erscheinen nicht in der Liste.
+- **Sidechain zwischen Instanzen** (im Vergleich, Knopf „Sidechain“ in der Zeile der Instanz, die
+  reagieren soll): Band wählen → Instanz → (EQ) → Band, auf dessen Pegel es hören soll. Beispiel:
+  Band 4 im EQ auf dem Bass reagiert auf Band 4 (60 Hz) im EQ auf der Kick. Threshold, Range,
+  Attack und Release des Bass-Bands gelten wie immer, nur der Pegel kommt von der Kick. Hat das
+  Band noch keine Dynamik, werden Range −6 dB und Threshold −30 dBFS vorgeschlagen. Die
+  Verbindung erscheint als orange Linie, das Band zeigt „SC“ und wird im Projekt gespeichert.
+  Grenzen: rechnet die DAW die Kick-Spur nach der Bass-Spur, kommt der Pegel einen Audio-Puffer
+  später an (bei 512 Samples ca. 11 ms). Gebridgte Instanzen bzw. eigene Prozesse gehen nicht.
+  Ein Band mit Sidechain läuft ohne Spectral-Modus.
 
 ---
 

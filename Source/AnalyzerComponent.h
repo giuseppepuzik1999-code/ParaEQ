@@ -120,7 +120,10 @@ private:
     std::vector<RangeInfo> getRanges() const;
     int findRangeEdgeAt (juce::Point<float> position) const;   // Slot, dessen untere Grenze dort liegt
     bool rangeSmooth (int slot) const;
-    void drawRanges (juce::Graphics&) const;
+    // foreground = false: Flaechen (unter der Kurve), true: Linien, Griffe, Grenzen (darueber)
+    void drawRanges (juce::Graphics&, bool foreground) const;
+    void drawCutShading (juce::Graphics&) const;
+    void cutLimits (float& lo, float& hi) const;
     static constexpr float rangeGrabDistance = 40.0f;
 
     juce::Point<float> nodePosition (int band) const;

@@ -35,6 +35,22 @@ void InstanceRegistry::add (EQAudioProcessor& p)
             Entry e;
             e.processor = &p;
             e.creationIndex = nextCreationIndex++;
+            e.uid = juce::Uuid().toString();
+
+            if (freeBuses.empty())
+            {
+                busPool.push_back (std::make_unique<SidechainBus>());
+                e.bus = busPool.back().get();
+            }
+            else
+            {
+                e.bus = freeBuses.back();
+                freeBuses.pop_back();
+            }
+
+            // Wiederverwendeter Bus: niemand liest ihn gerade
+            for (auto& k : e.bus->keys)
+                k.requestedMs.store (0);
 
             // Neue Instanzen ans Ende der Liste
             e.sortKey = 0.0;
@@ -58,11 +74,17 @@ void InstanceRegistry::remove (EQAudioProcessor& p)
 
     {
         const juce::ScopedLock sl (lock);
+
+        if (auto* e = find (p); e != nullptr && e->bus != nullptr)
+            freeBuses.push_back (e->bus);
+
         instances.erase (std::remove_if (instances.begin(), instances.end(),
                                          [&p] (const Entry& e) { return e.processor == &p; }),
                          instances.end());
     }
 
+    // Ziele, die auf diese Instanz gehoert haben, lassen ihren Bus los
+    resolveAllSidechains();
     notifyChanged();
 }
 
@@ -189,6 +211,8 @@ void InstanceRegistry::saveToXml (const EQAudioProcessor& p, juce::XmlElement& x
 
         if (e->hidden)
             xml.setAttribute ("instanceHidden", 1);
+
+        xml.setAttribute ("instanceUid", e->uid);
     }
 }
 
@@ -204,13 +228,25 @@ void InstanceRegistry::loadFromXml (const EQAudioProcessor& p, juce::XmlElement&
 
             if (xml.hasAttribute ("instanceOrder"))
                 e->sortKey = xml.getDoubleAttribute ("instanceOrder");
+
+            // Gespeicherte Kennung uebernehmen, ausser eine andere laufende Instanz hat sie schon
+            // (z. B. Spur in der DAW kopiert: die Kopie behaelt ihre neue Kennung)
+            const auto uid = xml.getStringAttribute ("instanceUid");
+            const bool taken = std::any_of (instances.begin(), instances.end(), [&] (const Entry& other)
+            {
+                return other.processor != &p && other.uid == uid;
+            });
+
+            if (uid.isNotEmpty() && ! taken)
+                e->uid = uid;
         }
     }
 
     // Diese Eintraege gehoeren nicht zu den Parametern
-    for (auto* attribute : { "instanceName", "instanceOrder", "instanceHidden" })
+    for (auto* attribute : { "instanceName", "instanceOrder", "instanceHidden", "instanceUid" })
         xml.removeAttribute (attribute);
 
+    resolveAllSidechains();
     notifyChanged();
 }
 
@@ -288,4 +324,47 @@ std::optional<juce::Colour> InstanceRegistry::getTrackColour (const EQAudioProce
     const juce::ScopedLock sl (lock);
     auto* e = find (p);
     return e != nullptr ? e->trackColour : std::nullopt;
+}
+
+juce::String InstanceRegistry::getUid (const EQAudioProcessor& p) const
+{
+    const juce::ScopedLock sl (lock);
+    auto* e = find (p);
+    return e != nullptr ? e->uid : juce::String();
+}
+
+EQAudioProcessor* InstanceRegistry::findByUid (const juce::String& uid) const
+{
+    const juce::ScopedLock sl (lock);
+
+    for (auto& e : instances)
+        if (e.uid == uid)
+            return e.processor;
+
+    return nullptr;
+}
+
+SidechainBus* InstanceRegistry::getBus (const EQAudioProcessor& p) const
+{
+    const juce::ScopedLock sl (lock);
+    auto* e = find (p);
+    return e != nullptr ? e->bus : nullptr;
+}
+
+SidechainBus* InstanceRegistry::findBusByUid (const juce::String& uid) const
+{
+    const juce::ScopedLock sl (lock);
+
+    for (auto& e : instances)
+        if (e.uid == uid)
+            return e.bus;
+
+    return nullptr;
+}
+
+void InstanceRegistry::resolveAllSidechains()
+{
+    // Ohne den Lock aufrufen: die Instanzen fragen selbst wieder hier nach
+    for (auto* p : getInstances())
+        p->resolveSidechains();
 }

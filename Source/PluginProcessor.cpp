@@ -292,6 +292,7 @@ EQAudioProcessor::EQAudioProcessor()
     for (int k = 0; k < maxEqStages; ++k)
     {
         auto& st = *(stages[(size_t) k] = std::make_unique<Stage>());
+        st.index = k;
         st.spectral = std::make_unique<SpectralDynamics>();
         st.onParam = apvts.getRawParameterValue (stageOnId (k));
         st.modeParam = apvts.getRawParameterValue (stageModeId (k));
@@ -358,6 +359,7 @@ EQAudioProcessor::EQAudioProcessor()
     eqCountParam   = apvts.getRawParameterValue (ParamIDs::eqCount);
 
     InstanceRegistry::get().add (*this);   // fuer das Instanzen-Menue
+    sidechainBus = InstanceRegistry::get().getBus (*this);
 }
 
 juce::AudioProcessorValueTreeState::ParameterLayout EQAudioProcessor::createLayout()
@@ -443,7 +445,7 @@ juce::AudioProcessorValueTreeState::ParameterLayout EQAudioProcessor::createLayo
             layout.add (std::make_unique<AudioParameterFloat> (
                 ParameterID { paramId (k, b, "range"), 1 },
                 name + " Range",
-                NormalisableRange<float> (-Dynamics::maxRangeDb, Dynamics::maxRangeDb, 0.1f),
+                NormalisableRange<float> (-Dynamics::maxRangeDb, Dynamics::maxRangeDb, 0.1f, Dynamics::rangeSkew, true),
                 0.0f,
                 AudioParameterFloatAttributes()
                     .withLabel ("dB")
@@ -566,6 +568,14 @@ bool EQAudioProcessor::isRangeMode (int stage) const
 
 void EQAudioProcessor::setRangeMode (int stage, bool range)
 {
+    // Wechsel in den Range-Modus: Low Cut / High Cut standardmaessig aus (lassen sich wieder
+    // einschalten). Zurueck in den Node-Modus bleiben sie, wie sie sind.
+    if (range && ! isRangeMode (stage))
+    {
+        setParameterFromUi (paramId (stage, lowCutSlot, "on"), 0.0f);
+        setParameterFromUi (paramId (stage, highCutSlot, "on"), 0.0f);
+    }
+
     setParameterFromUi (stageModeId (stage), range ? (float) modeRange : (float) modeNode);
 }
 
@@ -618,6 +628,9 @@ void EQAudioProcessor::getStageSettings (int stage, std::array<BandSettings, num
 
 void EQAudioProcessor::resetStageParams (int stage)
 {
+    for (int b = 0; b < maxBands; ++b)
+        setSidechainLink (stage, b, std::nullopt);
+
     for (auto* rp : stages[(size_t) stage]->allParams)
     {
         rp->beginChangeGesture();
@@ -628,6 +641,8 @@ void EQAudioProcessor::resetStageParams (int stage)
 
 void EQAudioProcessor::copyStageParams (int from, int to)
 {
+    moveSidechainLink (from, to);
+
     const auto& src = stages[(size_t) from]->allParams;
     const auto& dst = stages[(size_t) to]->allParams;
 
@@ -694,6 +709,14 @@ int EQAudioProcessor::moveStage (int stage, int direction)
     if (stage < 0 || stage >= n || other < 0 || other >= n)
         return stage;
 
+    // Sidechain-Verbindungen tauschen
+    for (int band = 0; band < maxBands; ++band)
+    {
+        const auto la = getSidechainLink (stage, band), lb = getSidechainLink (other, band);
+        setSidechainLink (stage, band, lb);
+        setSidechainLink (other, band, la);
+    }
+
     // Werte tauschen (ueber die normierten Parameterwerte)
     auto& a = stages[(size_t) stage]->allParams;
     auto& b = stages[(size_t) other]->allParams;
@@ -741,6 +764,12 @@ BandSettings EQAudioProcessor::getBandSettings (int stage, int band) const
     s.attack     = p.attack->load();
     s.release    = p.release->load();
     s.spectral   = p.spectral->load() > 0.5f;
+
+    // Sidechain von einem anderen Band: Erkennung wie ein normales dynamisches Band
+    s.externalKey = stages[(size_t) stage]->extLinked[(size_t) band].load (std::memory_order_relaxed);
+    if (s.externalKey)
+        s.spectral = false;
+
     return s;
 }
 
@@ -795,6 +824,7 @@ int EQAudioProcessor::addBand (int stage, float freq, float gainDb, int type)
         return -1;
 
     // Alle Werte des Bands auf Standard zuruecksetzen (auch Parameter, die spaeter dazukommen)
+    setSidechainLink (stage, band, std::nullopt);
     const auto prefix = paramPrefix (stage, band);
 
     for (auto* rp : stages[(size_t) stage]->allParams)
@@ -813,7 +843,148 @@ int EQAudioProcessor::addBand (int stage, float freq, float gainDb, int type)
 void EQAudioProcessor::removeBand (int stage, int slot)
 {
     if (! isCutSlot (slot))
+    {
         setParameterFromUi (paramId (stage, slot, "used"), 0.0f);
+        setSidechainLink (stage, slot, std::nullopt);
+    }
+}
+
+//==============================================================================
+std::optional<EQAudioProcessor::SidechainLink> EQAudioProcessor::getSidechainLink (int stage, int band) const
+{
+    if (stage < 0 || stage >= maxEqStages || band < 0 || band >= maxBands)
+        return std::nullopt;
+
+    const juce::ScopedLock sl (linkLock);
+    return sidechainLinks[(size_t) stage][(size_t) band];
+}
+
+void EQAudioProcessor::setSidechainLink (int stage, int band, std::optional<SidechainLink> link)
+{
+    if (stage < 0 || stage >= maxEqStages || band < 0 || band >= maxBands)
+        return;
+
+    {
+        const juce::ScopedLock sl (linkLock);
+        auto& current = sidechainLinks[(size_t) stage][(size_t) band];
+
+        const bool same = current.has_value() == link.has_value()
+                       && (! link.has_value() || (current->sourceUid == link->sourceUid
+                                                  && current->sourceStage == link->sourceStage
+                                                  && current->sourceBand == link->sourceBand));
+        if (same)
+            return;
+
+        current = link;
+    }
+
+    resolveSidechains();
+    InstanceRegistry::get().notifyChanged();
+}
+
+void EQAudioProcessor::connectSidechain (int stage, int band, const SidechainLink& link)
+{
+    setSidechainLink (stage, band, link);
+
+    // Ohne Range passiert nichts, Threshold 0 dBFS erreicht kaum ein Signal -> Startwerte
+    // fuer typisches Ducking (Kick drueckt den Bass etwas weg)
+    const auto s = getBandSettings (stage, band);
+
+    if (std::abs (s.range) < 0.05f)
+        setParameterFromUi (paramId (stage, band, "range"), -6.0f);
+
+    if (s.thresh > -0.5f)
+        setParameterFromUi (paramId (stage, band, "thresh"), -30.0f);
+}
+
+bool EQAudioProcessor::isSidechainResolved (int stage, int band) const
+{
+    if (stage < 0 || stage >= maxEqStages || band < 0 || band >= maxBands)
+        return false;
+
+    return stages[(size_t) stage]->extKey[(size_t) band].load (std::memory_order_acquire) != nullptr;
+}
+
+void EQAudioProcessor::resolveSidechains()
+{
+    auto& registry = InstanceRegistry::get();
+    const juce::ScopedLock sl (linkLock);
+
+    for (int k = 0; k < maxEqStages; ++k)
+    {
+        auto& st = *stages[(size_t) k];
+
+        for (int b = 0; b < maxBands; ++b)
+        {
+            const auto& link = sidechainLinks[(size_t) k][(size_t) b];
+            SidechainKey* key = nullptr;
+
+            if (link.has_value())
+                if (auto* bus = registry.findBusByUid (link->sourceUid))
+                    key = &bus->key (juce::jlimit (0, maxEqStages - 1, link->sourceStage),
+                                     juce::jlimit (0, maxBands - 1, link->sourceBand));
+
+            st.extKey[(size_t) b].store (key, std::memory_order_release);
+            st.extLinked[(size_t) b].store (link.has_value(), std::memory_order_relaxed);
+        }
+    }
+}
+
+void EQAudioProcessor::moveSidechainLink (int fromStage, int toStage)
+{
+    for (int b = 0; b < maxBands; ++b)
+        setSidechainLink (toStage, b, getSidechainLink (fromStage, b));
+}
+
+void EQAudioProcessor::readSidechainKeys (Stage& st, int numSamples)
+{
+    constexpr int ring = SidechainKey::ringSize;
+    const int numSub = juce::jmin (ring, (numSamples + Dynamics::blockSize - 1) / Dynamics::blockSize);
+    const int maxStaleSamples = (int) (0.1 * currentSampleRate);   // Quelle rechnet nicht mehr -> Stille
+
+    for (int b = 0; b < maxBands; ++b)
+    {
+        // Als Quelle: liest gerade jemand dieses Band?
+        st.publishKey[(size_t) b] = sidechainBus != nullptr && sidechainBus->key (st.index, b).isRequested (blockNowMs);
+
+        // Als Ziel: Pegel der Quelle fuer diesen Block holen
+        const auto& s = st.lastState[(size_t) b];
+
+        if (! (s.on && s.externalKey && hasDynamics (s)))
+            continue;
+
+        auto& peaks = st.extPeaks[(size_t) b];
+        auto* key = st.extKey[(size_t) b].load (std::memory_order_acquire);
+
+        if (key == nullptr)
+        {
+            std::fill (peaks.begin(), peaks.begin() + numSub, 0.0f);   // Quelle fehlt
+            continue;
+        }
+
+        key->requestedMs.store (juce::jmax ((juce::uint32) 1, blockNowMs), std::memory_order_relaxed);
+        const auto w = key->written.load (std::memory_order_acquire);
+
+        auto& stale = st.extStaleSamples[(size_t) b];
+        stale = (w == st.extLastSeen[(size_t) b]) ? stale + numSamples : 0;
+        st.extLastSeen[(size_t) b] = w;
+
+        if (stale > maxStaleSamples)
+        {
+            std::fill (peaks.begin(), peaks.begin() + numSub, 0.0f);
+            continue;
+        }
+
+        // Die neuesten Abschnitte der Quelle (mit Abstand zum gerade beschriebenen Teil des Rings)
+        const int n = juce::jmin (numSub, ring - 64);
+
+        for (int i = 0; i < n; ++i)
+            peaks[(size_t) i] = key->peaks[(size_t) ((w - (juce::uint32) (n - i)) & (juce::uint32) (ring - 1))]
+                                    .load (std::memory_order_relaxed);
+
+        for (int i = n; i < numSub; ++i)
+            peaks[(size_t) i] = peaks[(size_t) (n - 1)];
+    }
 }
 
 void EQAudioProcessor::prepareToPlay (double sampleRate, int samplesPerBlock)
@@ -1033,6 +1204,8 @@ void EQAudioProcessor::processStage (Stage& st, float* const* channelData, int n
         }
     }
 
+    readSidechainKeys (st, numSamples);
+
     // Verarbeitung in kurzen Abschnitten: Pro Abschnitt wird zuerst der Pegel im Band erkannt
     // (am noch unbearbeiteten Signal), dann werden bei Bedarf die Koeffizienten mit der neuen
     // Gain-Aenderung berechnet und schliesslich gefiltert. Es gibt keinen Lookahead, die
@@ -1049,27 +1222,52 @@ void EQAudioProcessor::processStage (Stage& st, float* const* channelData, int n
             if (! s.on)
                 continue;
 
-            if (hasDynamics (s) && ! s.spectral)
+            const bool dynamic = hasDynamics (s) && ! s.spectral;
+            const bool publish = b < (size_t) maxBands && st.publishKey[b] && ! isCutType (s.type);
+
+            if (dynamic || publish)
             {
-                // Pegelerkennung: Spitzenwert des gefilterten Signals, Stereo gekoppelt
+                // Pegelerkennung: Spitzenwert des gefilterten Signals, Stereo gekoppelt.
+                // Mit Sidechain kommt der Pegel stattdessen vom Quell-Band (extPeaks).
+                const bool external = dynamic && s.externalKey;
+                const bool ownDetection = publish || ! external;
+                const float externalPeak = external ? st.extPeaks[b][(size_t) juce::jmin (start / Dynamics::blockSize,
+                                                                                          SidechainKey::ringSize - 1)]
+                                                    : 0.0f;
                 const auto& sc  = st.sidechainCoeffs[b];
                 const auto& sc2 = st.sidechainCoeffs2[b];
                 const float att = st.attackCoeff[b], rel = st.releaseCoeff[b];
                 float env = st.envelope[b];
+                float peak = 0.0f;
 
                 for (int i = 0; i < len; ++i)
                 {
                     float x = 0.0f;
 
-                    for (int ch = 0; ch < numChannels; ++ch)
+                    if (ownDetection)
                     {
-                        const float y = st.sidechainFilters[b][(size_t) ch].process (channelData[ch][start + i], sc);
-                        x = juce::jmax (x, std::abs (st.sidechainFilters2[b][(size_t) ch].process (y, sc2)));
+                        for (int ch = 0; ch < numChannels; ++ch)
+                        {
+                            const float y = st.sidechainFilters[b][(size_t) ch].process (channelData[ch][start + i], sc);
+                            x = juce::jmax (x, std::abs (st.sidechainFilters2[b][(size_t) ch].process (y, sc2)));
+                        }
+
+                        peak = juce::jmax (peak, x);
                     }
+
+                    if (external)
+                        x = externalPeak;
 
                     const float coeff = x > env ? att : rel;
                     env = x + coeff * (env - x);
                 }
+
+                // Als Quelle: Pegel dieses Abschnitts fuer die Ziel-Baender ablegen
+                if (publish)
+                    sidechainBus->key (st.index, (int) b).write (peak);
+
+                if (! dynamic)
+                    continue;
 
                 st.envelope[b] = env;
 
@@ -1128,6 +1326,7 @@ void EQAudioProcessor::processBlock (juce::AudioBuffer<float>& buffer, juce::Mid
         buffer.clear (i, 0, buffer.getNumSamples());
 
     const int numStages = getNumStages();
+    blockNowMs = juce::Time::getMillisecondCounter();
 
     for (int k = 0; k < maxEqStages; ++k)
     {
@@ -1220,6 +1419,27 @@ void EQAudioProcessor::getStateInformation (juce::MemoryBlock& destData)
 
     // Instanzen-Menue: eigener Name, Position in der Liste, ausgeblendet
     InstanceRegistry::get().saveToXml (*this, *xml);
+
+    // Sidechain-Verbindungen (dieses Band reagiert auf ein Band einer anderen Instanz)
+    {
+        const juce::ScopedLock sl (linkLock);
+
+        for (int k = 0; k < maxEqStages; ++k)
+        {
+            for (int b = 0; b < maxBands; ++b)
+            {
+                if (const auto& link = sidechainLinks[(size_t) k][(size_t) b])
+                {
+                    auto* e = xml->createNewChildElement ("SIDECHAIN");
+                    e->setAttribute ("stage", k);
+                    e->setAttribute ("band", b);
+                    e->setAttribute ("source", link->sourceUid);
+                    e->setAttribute ("sourceStage", link->sourceStage);
+                    e->setAttribute ("sourceBand", link->sourceBand);
+                }
+            }
+        }
+    }
 
     copyXmlToBinary (*xml, destData);
 }
@@ -1335,6 +1555,27 @@ void EQAudioProcessor::setStateInformation (const void* data, int sizeInBytes)
         // Fehlende Parameter (z. B. EQ 2..4 und eq_count aus Projekten vor Version 0.10)
         // bekommen ihre Standardwerte -> ein EQ, Klang unveraendert
         addMissingParameters (*xml);
+
+        // Sidechain-Verbindungen (gehoeren nicht zu den Parametern -> herausnehmen)
+        {
+            const juce::ScopedLock sl (linkLock);
+
+            for (auto& row : sidechainLinks)
+                row.fill (std::nullopt);
+
+            while (auto* e = xml->getChildByName ("SIDECHAIN"))
+            {
+                const int k = e->getIntAttribute ("stage", -1), b = e->getIntAttribute ("band", -1);
+
+                if (k >= 0 && k < maxEqStages && b >= 0 && b < maxBands)
+                    sidechainLinks[(size_t) k][(size_t) b] = SidechainLink { e->getStringAttribute ("source"),
+                                                                             e->getIntAttribute ("sourceStage"),
+                                                                             e->getIntAttribute ("sourceBand") };
+                xml->removeChildElement (e, true);
+            }
+        }
+
+        // uebernimmt die gespeicherte Kennung und sucht danach alle Sidechain-Quellen neu
         InstanceRegistry::get().loadFromXml (*this, *xml);   // entfernt seine Eintraege aus xml
 
         apvts.replaceState (juce::ValueTree::fromXml (*xml));

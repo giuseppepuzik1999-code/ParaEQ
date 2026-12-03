@@ -3,9 +3,11 @@
 #include <juce_audio_processors/juce_audio_processors.h>
 #include <juce_dsp/juce_dsp.h>
 #include "SpectrumTap.h"
+#include "SidechainBus.h"
 #include <algorithm>
 #include <complex>
 #include <array>
+#include <optional>
 #include <vector>
 
 // Frei hinzufuegbare Baender (Peak/Shelf). Fuer die Host-Automation gibt es immer alle
@@ -26,6 +28,8 @@ inline bool isCutSlot (int slot) { return slot == lowCutSlot || slot == highCutS
 // Host-Automation gibt es immer alle maxEqStages Saetze, wie viele davon benutzt werden,
 // steuert der Parameter eq_count. Die EQs sind immer lueckenlos 0 .. eq_count-1.
 constexpr int maxEqStages = 4;
+
+using SidechainBus = SidechainBusT<maxEqStages, maxBands>;
 
 // Kurzname fuer Anzeige: "1" ... "16", "LC", "HC"
 inline juce::String slotLabel (int slot)
@@ -152,9 +156,12 @@ namespace Dynamics
     constexpr float dbPerDb    = 0.5f;     // pro dB ueber dem Threshold aendert sich der Gain um 0.5 dB (wie 2:1)
     constexpr int   blockSize  = 16;       // Gain-Update alle 16 Samples (0.33 ms bei 48 kHz)
 
-    constexpr float minThreshDb = -60.0f;
+    // Threshold reicht bis -80 dBFS, damit die grosse Range bei 2:1 auch erreichbar ist
+    // (volle 36 dB brauchen 72 dB ueber dem Threshold)
+    constexpr float minThreshDb = -80.0f;
     constexpr float maxThreshDb = 0.0f;
-    constexpr float maxRangeDb  = 18.0f;   // Range: -18 dB (absenken) ... +18 dB (anheben)
+    constexpr float maxRangeDb  = 36.0f;   // Range: -36 dB (absenken) ... +36 dB (anheben)
+    constexpr float rangeSkew   = 0.6f;    // feinere Aufloesung um 0 dB am Regler
 }
 
 struct BandSettings
@@ -179,6 +186,10 @@ struct BandSettings
     float rangeLo = 0.0f, rangeHi = 0.0f;
     bool smooth = false, smoothLo = false, smoothHi = false;
 
+    // Sidechain: das Band reagiert auf den Pegel eines anderen Bands (auch aus einer anderen
+    // Instanz) statt auf den eigenen. Dann immer ohne Spectral-Modus.
+    bool externalKey = false;
+
     bool operator== (const BandSettings& o) const
     {
         return on == o.on && type == o.type && slopeIndex == o.slopeIndex
@@ -188,7 +199,7 @@ struct BandSettings
             && juce::exactlyEqual (release, o.release) && spectral == o.spectral
             && rangeMode == o.rangeMode && juce::exactlyEqual (rangeLo, o.rangeLo)
             && juce::exactlyEqual (rangeHi, o.rangeHi) && smooth == o.smooth
-            && smoothLo == o.smoothLo && smoothHi == o.smoothHi;
+            && smoothLo == o.smoothLo && smoothHi == o.smoothHi && externalKey == o.externalKey;
     }
 };
 
@@ -450,6 +461,33 @@ public:
     // Ist gerade mindestens ein Band (in irgendeinem EQ) im Spectral-Modus?
     bool isSpectralProcessingActive() const;
 
+    //--------------------------------------------------------------------------
+    // Sidechain zwischen Baendern: Ziel-Band (stage, band) dieser Instanz reagiert auf den
+    // Pegel des Quell-Bands einer Instanz (sourceUid = InstanceRegistry::getUid, auch die eigene).
+    // Gespeichert wird die Verbindung beim Ziel. Nur normale Baender (keine Low/High Cuts).
+    struct SidechainLink
+    {
+        juce::String sourceUid;
+        int sourceStage = 0, sourceBand = 0;
+    };
+
+    std::optional<SidechainLink> getSidechainLink (int stage, int band) const;
+
+    // Verbindung setzen/trennen (std::nullopt). Nur Message-Thread.
+    void setSidechainLink (int stage, int band, std::optional<SidechainLink>);
+
+    // Verbinden und, falls das Band noch keine Dynamik hat, sinnvolle Startwerte setzen
+    // (Range -6 dB, Threshold -30 dBFS), damit man sofort etwas hoert.
+    void connectSidechain (int stage, int band, const SidechainLink&);
+
+    // Ist die Quelle gerade erreichbar (Instanz gefunden)?
+    bool isSidechainResolved (int stage, int band) const;
+
+    // Quellen neu suchen (vom InstanceRegistry aufgerufen, wenn Instanzen dazukommen/wegfallen)
+    void resolveSidechains();
+
+    SidechainBus& getSidechainBus() { return *sidechainBus; }
+
     SampleFifo& getPreFifo()  { return preFifo; }
     SampleFifo& getPostFifo() { return postFifo; }
 
@@ -517,6 +555,18 @@ private:
         std::atomic<bool> spectralActive { false };
 
         bool running = false;   // EQ wurde im letzten Block bearbeitet (benutzt und an)
+
+        int index = 0;          // Position (0 = EQ 1)
+
+        // Sidechain als Ziel: verbunden (auch wenn die Quelle fehlt) und gefundene Quelle
+        std::array<std::atomic<bool>, maxBands> extLinked {};
+        std::array<std::atomic<SidechainKey*>, maxBands> extKey {};
+        std::array<juce::uint32, maxBands> extLastSeen {};
+        std::array<int, maxBands> extStaleSamples {};
+        std::array<std::array<float, (size_t) SidechainKey::ringSize>, maxBands> extPeaks {};
+
+        // Sidechain als Quelle: dieses Band wird gerade von einem Ziel gelesen
+        std::array<bool, maxBands> publishKey {};
     };
 
     std::array<std::unique_ptr<Stage>, maxEqStages> stages;
@@ -530,6 +580,14 @@ private:
     void resetStageParams (int stage);
     static void migrateStateV1 (juce::XmlElement& xml);
     void addMissingParameters (juce::XmlElement& xml) const;
+    void readSidechainKeys (Stage&, int numSamples);
+    void moveSidechainLink (int fromStage, int toStage);   // to = Kopie von from (from bleibt)
+
+    // Sidechain-Verbindungen dieser Instanz als Ziel (nur Message-Thread, geschuetzt durch linkLock)
+    mutable juce::CriticalSection linkLock;
+    std::array<std::array<std::optional<SidechainLink>, maxBands>, maxEqStages> sidechainLinks;
+    SidechainBus* sidechainBus = nullptr;   // gehoert dem InstanceRegistry, wird nie geloescht
+    juce::uint32 blockNowMs = 0;            // Zeit des aktuellen Blocks (nur Audio-Thread)
 
     std::atomic<float>* outGainParam   = nullptr;
     std::atomic<float>* rtaPreParam    = nullptr;
