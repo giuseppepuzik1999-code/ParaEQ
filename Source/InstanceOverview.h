@@ -41,6 +41,7 @@ private:
     void timerCallback() override;
 
     void rebuildRows (const EQAudioProcessor* excluded = nullptr);
+    void repaintLinks();
     void layoutRows();
 
     EQAudioProcessor& own;
@@ -54,6 +55,17 @@ private:
     std::unique_ptr<LinkLayer> linkLayer;
 
     juce::dsp::FFT fft { 13 };   // 8192 Samples, wie der Haupt-Analyzer
+
+    // Sidechain per Rechtsklick-Ziehen: von der Quelle (Band) zur Maus (Koordinaten von rowHolder)
+    struct LinkDrag
+    {
+        bool active = false;
+        const EQAudioProcessor* source = nullptr;
+        int stage = 0, slot = 0;
+        juce::Point<float> to;
+    };
+
+    LinkDrag linkDrag;
 
     JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR (InstanceOverview)
 };

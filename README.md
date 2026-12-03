@@ -68,6 +68,16 @@ gebaut mit JUCE 8.
   Grenzen: rechnet die DAW die Kick-Spur nach der Bass-Spur, kommt der Pegel einen Audio-Puffer
   später an (bei 512 Samples ca. 11 ms). Gebridgte Instanzen bzw. eigene Prozesse gehen nicht.
   Ein Band mit Sidechain läuft ohne Spectral-Modus.
+  Schneller geht es direkt im Spektrum: **Rechtsklick auf ein Band halten und auf ein Band einer
+  anderen Instanz (oder eines anderen EQs) ziehen**. Gezogen wird von der Quelle zum Ziel, also von
+  der Kick zum Bass. Die orange Linie zeigt mit wandernden Pfeilen, in welche Richtung das Signal
+  läuft (Quelle → Ziel). Rechtsklick ohne Ziehen: Menü mit „Sidechain trennen“.
+- **Bänder im Vergleich bearbeiten**: Bänder per Drag and Drop im Spektrum verschieben wie im
+  normalen Fenster (Punkte frei, Low/High Cut nur die Frequenz, im Range-Modus Bereiche im Gain und
+  die Grenzen dazwischen seitlich). Ein Klick auf ein Band zeigt links neben dem Spektrum die
+  Regler **Frequenz** und **Q** (Doppelklick = Standardwert, Wert auch eintippbar). Hat das Band eine
+  Sidechain-Quelle, übernimmt **„Freq. der Quelle“** die Frequenz des Quell-Bands (z. B. 60 Hz von
+  der Kick). Klick auf eine freie Stelle oder „×“ hebt die Auswahl auf.
 
 ---
 
