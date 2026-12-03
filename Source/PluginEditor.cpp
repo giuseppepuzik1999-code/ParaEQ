@@ -39,6 +39,7 @@ EditorContent::EditorContent (EQAudioProcessor& p, int stageIndex)
     setupKnob (*this, outGain, outGainLabel, "Output");
     outGainAtt = std::make_unique<SliderAttachment> (audioProcessor.apvts, ParamIDs::outGain, outGain);
 
+    rangeView = audioProcessor.isRangeMode (stage);
     selectedBand = audioProcessor.isBandUsed (stage, 0) ? 0 : lowCutSlot;
     analyzer.setSelectedBand (selectedBand);
 
@@ -113,6 +114,16 @@ void EditorContent::setupBand (int i)
         strip.addAndMakeVisible (b.spectralButton);
         b.spectralAtt = std::make_unique<ButtonAttachment> (apvts, paramId (stage, i, "spectral"), b.spectralButton);
 
+        // Range-Modus: weicher Uebergang (statt Typ-Auswahl)
+        b.smoothButton.setButtonText ("Smooth");
+        b.smoothButton.setClickingTogglesState (true);
+        b.smoothButton.setTooltip ("Smooth: weicher Uebergang zu den Nachbarbereichen (6 statt 24 dB/Oktave). "
+                                   "Hilft, wenn benachbarte Bereiche sehr verschiedenen Gain haben.");
+        b.smoothButton.setColour (juce::TextButton::buttonOnColourId, bandColour (i).withAlpha (0.75f));
+        b.smoothButton.setColour (juce::TextButton::textColourOnId, juce::Colours::black);
+        strip.addChildComponent (b.smoothButton);
+        b.smoothAtt = std::make_unique<ButtonAttachment> (apvts, paramId (stage, i, "smooth"), b.smoothButton);
+
         setupKnob (strip, b.gain,    b.gainLabel,    "Gain");
         setupKnob (strip, b.thresh,  b.threshLabel,  "Thresh");
         setupKnob (strip, b.range,   b.rangeLabel,   "Range");
@@ -158,7 +169,7 @@ void EditorContent::setupBand (int i)
     updateBandEnablement (i);
 
     for (juce::Component* c : std::initializer_list<juce::Component*> {
-             &b.onButton, &b.spectralButton, &b.typeBox, &b.freq, &b.slope, &b.gain, &b.q, &b.thresh, &b.range,
+             &b.onButton, &b.spectralButton, &b.smoothButton, &b.typeBox, &b.freq, &b.slope, &b.gain, &b.q, &b.thresh, &b.range,
              &b.attack, &b.release, &b.freqLabel, &b.slopeLabel, &b.gainLabel, &b.qLabel, &b.threshLabel, &b.rangeLabel,
              &b.attackLabel, &b.releaseLabel })
         registerForSelection (*c, i);
@@ -261,12 +272,90 @@ void EditorContent::timerCallback()
     for (int b = 0; b < maxBands; ++b)
         changed = changed || (usedState[(size_t) b] != audioProcessor.isBandUsed (stage, b));
 
-    if (changed)
+    // Moduswechsel (Knopf in den Reitern, Automation, Undo)
+    if (audioProcessor.isRangeMode (stage) != rangeView)
+    {
+        rangeView = ! rangeView;
+        changed = true;
+    }
+
+    if (changed || (rangeView && computeColumnOrder() != columnOrder))
         layoutBands();
 
     for (int b = 0; b < maxBands; ++b)
         if (usedState[(size_t) b])
             syncTypeBox (b);
+
+    if (rangeView)
+        updateRangeEdges();
+}
+
+std::array<int, maxBands> EditorContent::computeColumnOrder() const
+{
+    std::array<int, maxBands> order {};
+
+    for (int b = 0; b < maxBands; ++b)
+        order[(size_t) b] = b;
+
+    if (rangeView)
+    {
+        // benutzte Bereiche nach Frequenz, unbenutzte dahinter
+        std::array<BandSettings, numSlots> settings;
+        audioProcessor.getStageSettings (stage, settings);
+        std::array<int, maxBands> sorted {};
+        const int n = sortRanges (settings, sorted);
+        int k = 0;
+
+        for (int p = 0; p < n; ++p)
+            order[(size_t) k++] = sorted[(size_t) p];
+
+        for (int b = 0; b < maxBands; ++b)
+            if (! settings[(size_t) b].on)
+                order[(size_t) k++] = b;
+    }
+
+    return order;
+}
+
+void EditorContent::applyMode()
+{
+    // Range-Modus: kein Typ, keine Ordnung, kein Q; dafuer "Smooth". Freq = untere Grenze.
+    for (int b = 0; b < maxBands; ++b)
+    {
+        auto& ui = bands[(size_t) b];
+        const bool used = usedState[(size_t) b];
+
+        ui.typeBox.setVisible (used && ! rangeView);
+        ui.smoothButton.setVisible (used && rangeView);
+
+        for (juce::Component* c : std::initializer_list<juce::Component*> { &ui.slope, &ui.slopeLabel, &ui.q, &ui.qLabel })
+            c->setVisible (used && ! rangeView);
+
+        ui.onButton.setButtonText ((rangeView ? "Bereich " : "Band ") + juce::String (b + 1));
+        ui.freqLabel.setText (rangeView ? "Ab" : "Freq", juce::dontSendNotification);
+        ui.freq.setEnabled (true);
+    }
+
+    addButton.setButtonText (rangeView ? "+ Bereich" : "+ Band");
+    addButton.setTooltip (rangeView ? "Bereich teilen: neuer Bereich in der Mitte des breitesten (oder Doppelklick in den Analyzer)"
+                                    : "Neues Band hinzufuegen (oder Doppelklick in den Analyzer)");
+
+    if (rangeView)
+        updateRangeEdges();
+}
+
+void EditorContent::updateRangeEdges()
+{
+    std::array<BandSettings, numSlots> settings;
+    audioProcessor.getStageSettings (stage, settings);
+
+    for (int b = 0; b < maxBands; ++b)
+    {
+        // Der unterste Bereich reicht bis ganz unten, seine Grenze wirkt nicht
+        const bool lowest = settings[(size_t) b].on && settings[(size_t) b].rangeLo <= 0.0f;
+        bands[(size_t) b].freq.setEnabled (! lowest);
+        bands[(size_t) b].freqLabel.setText (lowest ? "ab 20 Hz" : "Ab", juce::dontSendNotification);
+    }
 }
 
 void EditorContent::addBandFromButton()
@@ -274,8 +363,12 @@ void EditorContent::addBandFromButton()
     // Neues Band in die groesste Luecke zwischen den vorhandenen Baendern setzen (logarithmisch)
     std::vector<float> freqs { 20.0f, 20000.0f };
 
+    // Range-Modus: Grenzen der Bereiche (der unterste beginnt bei 20 Hz)
+    std::array<BandSettings, numSlots> settings;
+    audioProcessor.getStageSettings (stage, settings);
+
     for (int b = 0; b < maxBands; ++b)
-        if (audioProcessor.isBandUsed (stage, b))
+        if (audioProcessor.isBandUsed (stage, b) && ! (rangeView && settings[(size_t) b].rangeLo <= 0.0f))
             freqs.push_back (audioProcessor.getBandSettings (stage, b).freq);
 
     std::sort (freqs.begin(), freqs.end());
@@ -432,6 +525,7 @@ void EditorContent::layoutColumn (int i, juce::Rectangle<int> colArea)
     b.onButton.setBounds (header);
     col.removeFromTop (2);
     b.typeBox.setBounds (col.removeFromTop (24));
+    b.smoothButton.setBounds (b.typeBox.getBounds().reduced (8, 1));
     col.removeFromTop (4);
 
     auto subRow = col.removeFromBottom (80);
@@ -467,7 +561,10 @@ void EditorContent::layoutBands()
     const int height = juce::jmax (0, viewport.getHeight() - scrollBarSpace);
     int x = 0;
 
-    for (int b = 0; b < maxBands; ++b)
+    // Range-Modus: Spalten in der Reihenfolge der Bereiche (tief -> hoch)
+    columnOrder = computeColumnOrder();
+
+    for (int b : columnOrder)
     {
         const bool used = audioProcessor.isBandUsed (stage, b);
         usedState[(size_t) b] = used;
@@ -475,7 +572,7 @@ void EditorContent::layoutBands()
         auto& ui = bands[(size_t) b];
 
         for (juce::Component* c : std::initializer_list<juce::Component*> {
-                 &ui.onButton, &ui.removeButton, &ui.spectralButton, &ui.typeBox, &ui.freq, &ui.slope, &ui.gain, &ui.q, &ui.thresh,
+                 &ui.onButton, &ui.removeButton, &ui.spectralButton, &ui.smoothButton, &ui.typeBox, &ui.freq, &ui.slope, &ui.gain, &ui.q, &ui.thresh,
                  &ui.range, &ui.attack, &ui.release, &ui.freqLabel, &ui.slopeLabel, &ui.gainLabel, &ui.qLabel,
                  &ui.threshLabel, &ui.rangeLabel, &ui.attackLabel, &ui.releaseLabel })
             c->setVisible (used);
@@ -487,6 +584,8 @@ void EditorContent::layoutBands()
         syncTypeBox (b);
         x += bandColumnWidth;
     }
+
+    applyMode();
 
     const bool canAdd = audioProcessor.getNumUsedBands (stage) < maxBands;
     addButton.setVisible (canAdd);

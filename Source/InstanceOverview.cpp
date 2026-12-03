@@ -318,18 +318,23 @@ private:
 
         for (int k = 0; k < n; ++k)
         {
-            std::array<BandStages, numSlots> stages;
+            std::array<BandSettings, numSlots> settings;
+            processor.getStageSettings (k, settings);
+
+            std::array<float, numSlots> dyn {};
             std::array<bool, numSlots> active {};
 
             for (int b = 0; b < numSlots; ++b)
             {
-                const auto s = processor.getBandSettings (k, b);
+                const auto& s = settings[(size_t) b];
                 active[(size_t) b] = s.on;
 
-                if (s.on)
-                    computeBandStages (s, sr, stages[(size_t) b],
-                                       hasDynamics (s) && ! s.spectral ? processor.getDynamicGainDb (k, b) : 0.0f);
+                if (s.on && hasDynamics (s) && ! s.spectral)
+                    dyn[(size_t) b] = processor.getDynamicGainDb (k, b);
             }
+
+            std::array<BandStages, numSlots> stages;
+            computeStageFilters (settings, dyn, sr, stages);
 
             for (int i = 0; i < numPoints; ++i)
             {

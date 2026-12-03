@@ -76,6 +76,14 @@ inline juce::String stageOnId (int stage)
     return "eq" + juce::String (stage + 1) + "_on";
 }
 
+// Modus eines EQs: eq1_mode, eq2_mode, ... (0 = Node, 1 = Range)
+inline juce::String stageModeId (int stage)
+{
+    return "eq" + juce::String (stage + 1) + "_mode";
+}
+
+enum StageMode { modeNode = 0, modeRange = 1 };
+
 inline juce::String stageName (int stage)
 {
     return "EQ " + juce::String (stage + 1);
@@ -163,13 +171,24 @@ struct BandSettings
     float release = Dynamics::defaultReleaseMs;  // ms
     bool spectral = false;   // Spectral-Modus: Dynamik pro Frequenz statt fuer das ganze Band
 
+    // Range-Modus (ganzer EQ): das Band ist ein Frequenzbereich von rangeLo bis rangeHi
+    // (0 = keine Grenze, also bis ganz unten bzw. oben). freq ist die untere Grenze.
+    // smooth = weicher Uebergang zu den Nachbarbereichen; smoothLo/smoothHi gelten pro Grenze
+    // (weich, wenn einer der beiden angrenzenden Bereiche "Smooth" hat).
+    bool rangeMode = false;
+    float rangeLo = 0.0f, rangeHi = 0.0f;
+    bool smooth = false, smoothLo = false, smoothHi = false;
+
     bool operator== (const BandSettings& o) const
     {
         return on == o.on && type == o.type && slopeIndex == o.slopeIndex
             && juce::exactlyEqual (freq, o.freq) && juce::exactlyEqual (gain, o.gain)
             && juce::exactlyEqual (q, o.q) && juce::exactlyEqual (thresh, o.thresh)
             && juce::exactlyEqual (range, o.range) && juce::exactlyEqual (attack, o.attack)
-            && juce::exactlyEqual (release, o.release) && spectral == o.spectral;
+            && juce::exactlyEqual (release, o.release) && spectral == o.spectral
+            && rangeMode == o.rangeMode && juce::exactlyEqual (rangeLo, o.rangeLo)
+            && juce::exactlyEqual (rangeHi, o.rangeHi) && smooth == o.smooth
+            && smoothLo == o.smoothLo && smoothHi == o.smoothHi;
     }
 };
 
@@ -255,7 +274,29 @@ void computeBandStages (const BandSettings& settings, double sampleRate, BandSta
 
 // Sidechain-Filter fuer die Pegelerkennung: Peak = Bandpass mit Freq und Q des Bands,
 // Low Shelf = Tiefpass, High Shelf = Hochpass an der Eckfrequenz.
-StageCoeffs makeSidechainCoeffs (const BandSettings& settings, double sampleRate);
+// Range-Modus: Hochpass an der unteren und Tiefpass an der oberen Grenze (zwei Stufen).
+void makeSidechainCoeffs (const BandSettings& settings, double sampleRate, StageCoeffs& first, StageCoeffs& second);
+
+//==============================================================================
+// Range-Modus: Die Bereiche teilen das Spektrum lueckenlos auf, jeder hat seinen eigenen Gain.
+// Umgesetzt als Kette von Low-Shelf-Filtern an den Grenzen (Gain = Unterschied der beiden
+// Nachbarbereiche) plus einem breitbandigen Gain (= Gain des obersten Bereichs). Dadurch gibt
+// es keine Phasenprobleme wie bei Frequenzweichen und gleicher Gain ergibt exakt 0 dB.
+// Normaler Uebergang: steiles Shelf 4. Ordnung, "Smooth": Shelf 1. Ordnung (sehr weich).
+constexpr int rangeShelfOrder  = 4;
+constexpr int smoothShelfOrder = 1;
+
+// Filter aller Baender eines EQs. dynDb = momentane Gain-Aenderung der Dynamik pro Band.
+// Node-Modus: jedes Band fuer sich (wie computeBandStages). Range-Modus: siehe oben.
+void computeStageFilters (const std::array<BandSettings, numSlots>& settings,
+                          const std::array<float, numSlots>& dynDb, double sampleRate,
+                          std::array<BandStages, numSlots>& result);
+
+// Form eines Bereichs (gainDb innerhalb, 0 dB ausserhalb), fuer Spectral-Gewichte und Anzeige
+void computeRangeShapeStages (const BandSettings& settings, double sampleRate, BandStages& result, float gainDb);
+
+// Reihenfolge der benutzten Bereiche von tief nach hoch (Slots), liefert die Anzahl
+int sortRanges (const std::array<BandSettings, numSlots>& settings, std::array<int, maxBands>& order);
 
 // Biquad in Transposed Direct Form II
 struct Biquad
@@ -367,6 +408,14 @@ public:
 
     void setStageOn (int stage, bool on);
 
+    // Node-Modus (Punkte) oder Range-Modus (verschiebbare Frequenzbereiche) pro EQ
+    bool isRangeMode (int stage) const;
+    void setRangeMode (int stage, bool range);
+
+    // Einstellungen aller Baender eines EQs so, wie sie gerechnet werden (im Range-Modus mit
+    // Bereichsgrenzen; "on" = Bereich vorhanden, ausgeschaltete Bereiche haben 0 dB)
+    void getStageSettings (int stage, std::array<BandSettings, numSlots>& result) const;
+
     // Aktuelle Einstellungen eines Bands (thread-sicher, wird auch von der GUI benutzt).
     // "on" ist nur true, wenn das Band benutzt wird und eingeschaltet ist.
     BandSettings getBandSettings (int stage, int band) const;
@@ -433,6 +482,7 @@ private:
         std::atomic<float>* attack  = nullptr;
         std::atomic<float>* release = nullptr;
         std::atomic<float>* spectral = nullptr;
+        std::atomic<float>* smooth = nullptr;
     };
 
     // Alles, was ein einzelner EQ zum Rechnen braucht
@@ -440,6 +490,7 @@ private:
     {
         std::array<BandParams, numSlots> params;
         std::atomic<float>* onParam = nullptr;
+        std::atomic<float>* modeParam = nullptr;
 
         // alle Parameter dieses EQs in fester Reihenfolge (zum Kopieren/Verschieben von EQs)
         std::vector<juce::RangedAudioParameter*> allParams;
@@ -451,8 +502,9 @@ private:
         std::array<std::array<std::array<Biquad, maxStages>, numSlots>, 2> filters {};
 
         // Dynamik: Sidechain-Filter [Band][Kanal], Huellkurve und aktuell angewendete Gain-Aenderung
-        std::array<StageCoeffs, numSlots> sidechainCoeffs {};
-        std::array<std::array<Biquad, 2>, numSlots> sidechainFilters {};
+        std::array<StageCoeffs, numSlots> sidechainCoeffs {}, sidechainCoeffs2 {};
+        std::array<std::array<Biquad, 2>, numSlots> sidechainFilters {}, sidechainFilters2 {};
+        bool rangeMode = false;
         std::array<float, numSlots> envelope {};
         std::array<float, numSlots> appliedDynDb {};
         std::array<float, numSlots> attackCoeff {}, releaseCoeff {};

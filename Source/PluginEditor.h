@@ -44,11 +44,12 @@ private:
         juce::ToggleButton onButton;
         juce::TextButton removeButton;     // "x": Band entfernen (nicht bei Low/High Cut)
         juce::TextButton spectralButton;   // Spectral-Modus der Dynamik an/aus
+        juce::TextButton smoothButton;     // Range-Modus: weicher Uebergang zu den Nachbarbereichen
         juce::ComboBox typeBox;
         juce::Slider freq, slope, gain, q, thresh, range, attack, release;   // gain = Fader, slope = Filterordnung
         juce::Label freqLabel, slopeLabel, gainLabel, qLabel, threshLabel, rangeLabel, attackLabel, releaseLabel;
 
-        std::unique_ptr<ButtonAttachment> onAtt, spectralAtt;
+        std::unique_ptr<ButtonAttachment> onAtt, spectralAtt, smoothAtt;
         std::unique_ptr<SliderAttachment> freqAtt, slopeAtt, gainAtt, qAtt, threshAtt, rangeAtt, attackAtt, releaseAtt;
     };
 
@@ -71,6 +72,10 @@ private:
     void paintColumn (juce::Graphics&, int slot) const;
     void syncTypeBox (int band);
     void addBandFromButton();
+    std::array<int, maxBands> computeColumnOrder() const;
+    std::array<int, maxBands> columnOrder {};
+    void applyMode();          // Node-/Range-Modus: passende Bedienelemente zeigen
+    void updateRangeEdges();   // Range-Modus: unterster Bereich hat keine einstellbare Grenze
 
     EQAudioProcessor& audioProcessor;
     const int stage;
@@ -85,6 +90,7 @@ private:
     juce::TextButton addButton;
     std::array<bool, maxBands> usedState {};
     bool syncingType = false;
+    bool rangeView = false;    // dieser EQ ist im Range-Modus
 
     juce::Slider outGain;
     juce::Label outGainLabel;

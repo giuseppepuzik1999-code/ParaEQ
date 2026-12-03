@@ -14,6 +14,24 @@ StageTabs::StageTabs()
         }
     };
     addAndMakeVisible (addButton);
+
+    // Umschalter Node / Range fuer den angezeigten EQ
+    nodeButton.setTooltip ("Node-Modus: Baender als Punkte (Peak, Shelves)");
+    rangeButton.setTooltip ("Range-Modus: das Spektrum ist in Frequenzbereiche aufgeteilt (wie bei Multiband). "
+                            "Grenzen im Analyzer ziehen, Gain pro Bereich.");
+
+    for (auto* b : { &nodeButton, &rangeButton })
+    {
+        b->setClickingTogglesState (false);
+        b->setColour (juce::TextButton::buttonOnColourId, juce::Colour (0xff3a6ea5));
+        addAndMakeVisible (*b);
+    }
+
+    nodeButton.setConnectedEdges (juce::Button::ConnectedOnRight);
+    rangeButton.setConnectedEdges (juce::Button::ConnectedOnLeft);
+    nodeButton.onClick  = [this] { if (processor != nullptr) { processor->setRangeMode (current, false); timerCallback(); } };
+    rangeButton.onClick = [this] { if (processor != nullptr) { processor->setRangeMode (current, true);  timerCallback(); } };
+
     startTimerHz (10);
 }
 
@@ -47,8 +65,10 @@ void StageTabs::timerCallback()
     for (int k = 0; k < maxEqStages; ++k)
     {
         const bool on = processor->isStageOn (k);
-        changed = changed || on != lastOn[(size_t) k];
+        const bool range = processor->isRangeMode (k);
+        changed = changed || on != lastOn[(size_t) k] || range != lastRange[(size_t) k];
         lastOn[(size_t) k] = on;
+        lastRange[(size_t) k] = range;
     }
 
     const int latency = processor->getLatencySamples();
@@ -100,6 +120,13 @@ void StageTabs::resized()
 
     addButton.setVisible (count < maxEqStages);
     addButton.setBounds (x + 2, 4, 64, getHeight() - 6);
+
+    const bool range = processor != nullptr && processor->isRangeMode (current);
+    nodeButton.setToggleState (! range, juce::dontSendNotification);
+    rangeButton.setToggleState (range, juce::dontSendNotification);
+    const int modeX = x + 2 + (addButton.isVisible() ? 64 + 16 : 0);
+    nodeButton.setBounds (modeX, 4, 62, getHeight() - 6);
+    rangeButton.setBounds (modeX + 62, 4, 62, getHeight() - 6);
 }
 
 void StageTabs::paint (juce::Graphics& g)
@@ -148,6 +175,14 @@ void StageTabs::paint (juce::Graphics& g)
         g.setFont (juce::FontOptions (14.0f, selected ? juce::Font::bold : juce::Font::plain));
         g.drawText (stageName (k) + (on ? "" : " (aus)"), textArea, juce::Justification::centredLeft, true);
 
+        // Kennzeichen fuer den Range-Modus
+        if (processor->isRangeMode (k) && on)
+        {
+            g.setFont (juce::FontOptions (10.0f, juce::Font::bold));
+            g.setColour (colour.withAlpha (selected ? 0.9f : 0.6f));
+            g.drawText ("RANGE", textArea.withTrimmedLeft (selected ? 44 : 40), juce::Justification::centredLeft, true);
+        }
+
         // Entfernen
         if (selected && count > 1)
         {
@@ -181,7 +216,7 @@ void StageTabs::paint (juce::Graphics& g)
 
     g.setColour (juce::Colours::white.withAlpha (0.45f));
     g.setFont (juce::FontOptions (12.0f));
-    const int left = addButton.isVisible() ? addButton.getRight() + 12 : count * (tabWidth + 4) + 8;
+    const int left = rangeButton.getRight() + 12;
     g.drawText (info, juce::Rectangle<int> (left, 0, getWidth() - left - 4, getHeight()), juce::Justification::centredRight, true);
 }
 
@@ -260,6 +295,7 @@ void StageTabs::showMenu (int k)
     juce::PopupMenu menu;
     menu.addSectionHeader (stageName (k));
     menu.addItem (p->isStageOn (k) ? "Ausschalten (Bypass)" : "Einschalten", act ([p, k] { p->setStageOn (k, ! p->isStageOn (k)); return -1; }));
+    menu.addItem ("Range-Modus (Frequenzbereiche)", true, p->isRangeMode (k), act ([p, k] { p->setRangeMode (k, ! p->isRangeMode (k)); return k; }));
     menu.addItem ("Duplizieren", count < maxEqStages, false, act ([p, k] { return p->duplicateStage (k); }));
     menu.addSeparator();
     menu.addItem (juce::String::fromUTF8 ("\xe2\x86\x90 Nach vorne schieben"), k > 0, false, act ([p, k] { return p->moveStage (k, -1); }));

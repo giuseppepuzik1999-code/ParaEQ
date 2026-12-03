@@ -14,6 +14,15 @@ gebaut mit JUCE 8.
   vorne/hinten schieben, entfernen. Das Signal läuft von links nach rechts durch alle EQs, danach
   kommt der Output-Regler. Der Analyzer zeigt Pre/Post des gerade gewählten EQs. Latenz durch
   Spectral-Bänder in mehreren EQs wird zusammengezählt. Alte Projekte laden mit einem EQ
+- **Node- oder Range-Modus pro EQ** (Umschalter „Node | Range“ rechts neben den Reitern, oder
+  Rechtsklick auf den Reiter). Im Range-Modus ist das Spektrum lückenlos in Frequenzbereiche
+  aufgeteilt (wie bei einem Multiband-Effekt): Die senkrechten Linien im Analyzer sind die Grenzen
+  und lassen sich mit der Maus verschieben, die waagerechte Linie eines Bereichs zieht man hoch
+  oder runter (Gain). Doppelklick in einen Bereich teilt ihn an dieser Stelle (der neue Bereich
+  übernimmt den Gain, der Klang bleibt gleich). Jeder Bereich hat dieselben Regler wie ein Band
+  (Gain, Thresh/Range/Attack/Release, Spectral), „Ab“ ist seine untere Grenze. Der Knopf
+  **„Smooth“** macht den Übergang zu den Nachbarbereichen weich (6 statt ca. 24 dB/Oktave),
+  im Analyzer ist die Grenze dann gestrichelt. Gleicher Gain in allen Bereichen = exakt flach
 
 - Bänder hinzufügen und entfernen (bis zu 16): Knopf „+ Band“, Doppelklick auf eine freie
   Stelle im Analyzer oder Rechtsklick → „Band hier hinzufügen“. Entfernen mit dem „×“ oben in

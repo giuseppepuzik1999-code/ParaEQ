@@ -659,6 +659,107 @@ public:
             expect (loaded.isStageOn (0));
         }
 
+        beginTest ("Range-Modus: Bereiche mit eigenem Gain, gleicher Gain = exakt flach");
+        {
+            // Standard: Baender bei 100 Hz, 1 kHz, 8 kHz -> Bereiche bis 1 kHz, 1-8 kHz, ab 8 kHz
+            EQAudioProcessor proc;
+            setParam (proc, paramId (lowCutSlot, "on"), 0.0f);
+            setParam (proc, paramId (highCutSlot, "on"), 0.0f);
+            proc.setRangeMode (0, true);
+            expect (proc.isRangeMode (0));
+
+            for (int b = 0; b < 3; ++b)
+                setParam (proc, paramId (b, "gain"), 4.0f);
+
+            for (float f : { 40.0f, 1000.0f, 3000.0f, 12000.0f })
+                expectWithinAbsoluteError (measureGainDb (proc, f), 4.0f, 0.05f, juce::String (f) + " Hz");
+
+            setParam (proc, paramId (0, "gain"), -6.0f);
+            setParam (proc, paramId (1, "gain"), 3.0f);
+            setParam (proc, paramId (2, "gain"), 0.0f);
+
+            expectWithinAbsoluteError (measureGainDb (proc, 100.0f),   -6.0f, 0.3f);
+            expectWithinAbsoluteError (measureGainDb (proc, 2800.0f),   3.0f, 0.4f);
+            expectWithinAbsoluteError (measureGainDb (proc, 16000.0f),  0.0f, 0.3f);
+            expectWithinAbsoluteError (measureGainDb (proc, 1000.0f),  -1.5f, 0.5f);   // Grenze: halber Weg
+
+            // Bereich ausschalten = 0 dB in diesem Bereich
+            setParam (proc, paramId (0, "on"), 0.0f);
+            expectWithinAbsoluteError (measureGainDb (proc, 100.0f), 0.0f, 0.3f);
+            setParam (proc, paramId (0, "on"), 1.0f);
+
+            // Smooth: Uebergang breiter -> eine Oktave unter der Grenze deutlich naeher an der Mitte
+            const float steep = measureGainDb (proc, 500.0f);
+            setParam (proc, paramId (1, "smooth"), 1.0f);
+            const float soft = measureGainDb (proc, 500.0f);
+            std::cout << "  Range 500 Hz: normal " << steep << " dB, Smooth " << soft << " dB" << std::endl;
+            expectLessThan (steep, -5.7f);
+            expectGreaterThan (soft, steep + 1.5f);
+            expectWithinAbsoluteError (measureGainDb (proc, 1000.0f), -1.5f, 0.5f);   // Mitte bleibt
+
+            // Grenze verschieben: Bereich 2 beginnt jetzt bei 4 kHz
+            setParam (proc, paramId (1, "smooth"), 0.0f);
+            setParam (proc, paramId (1, "freq"), 4000.0f);
+            expectWithinAbsoluteError (measureGainDb (proc, 2000.0f), -6.0f, 0.5f);
+
+            // Zurueck in den Node-Modus: wieder Peak/Shelves
+            proc.setRangeMode (0, false);
+            expectWithinAbsoluteError (measureGainDb (proc, 1000.0f), 0.0f, 1.0f);   // Peak bei 4 kHz mit +3, Shelves
+        }
+
+        beginTest ("Range-Modus: Dynamik und Spectral pro Bereich");
+        {
+            EQAudioProcessor proc;
+            setParam (proc, paramId (lowCutSlot, "on"), 0.0f);
+            setParam (proc, paramId (highCutSlot, "on"), 0.0f);
+            proc.setRangeMode (0, true);
+            setParam (proc, paramId (1, "thresh"), -40.0f);
+            setParam (proc, paramId (1, "range"), -12.0f);
+
+            const float loud  = measureGainDb (proc, 2800.0f, 0.5f);     // -6 dBFS im Bereich 1-8 kHz
+            const float quiet = measureGainDb (proc, 2800.0f, 0.001f);
+            const float other = measureGainDb (proc, 200.0f, 0.5f);      // anderer Bereich: keine Regelung
+            expectLessThan (loud, -8.0f);
+            expectWithinAbsoluteError (quiet, 0.0f, 0.3f);
+            expectWithinAbsoluteError (other, 0.0f, 0.3f);
+
+            // Spectral: Latenz, und nur der laute Ton im Bereich wird geregelt
+            setParam (proc, paramId (1, "spectral"), 1.0f);
+            proc.setRateAndBufferSizeDetails (48000.0, 512);
+            proc.prepareToPlay (48000.0, 512);
+            expectEquals (proc.getLatencySamples(), 2048);
+            expect (proc.isSpectralProcessingActive());
+        }
+
+        beginTest ("Range-Modus: Bereiche teilen/entfernen und Oberflaeche");
+        {
+            EQAudioProcessor proc;
+            proc.addStage();
+            proc.setRangeMode (1, true);
+            expect (! proc.isRangeMode (0));
+            setParam (proc, paramId (1, 1, "gain"), 5.0f);
+
+            // Neuer Bereich bei 2 kHz uebernimmt den Gain (+5) -> Klang gleich
+            const float before = measureGainDb (proc, 3000.0f);
+            const int band = proc.addBand (1, 2000.0f, proc.getBandSettings (1, 1).gain);
+            expectGreaterOrEqual (band, 0);
+            expectWithinAbsoluteError (measureGainDb (proc, 3000.0f), before, 0.05f);
+
+            proc.removeBand (1, 0);   // unterster Bereich weg: der naechste reicht jetzt bis ganz unten
+            std::array<BandSettings, numSlots> settings;
+            proc.getStageSettings (1, settings);
+            expectWithinAbsoluteError (settings[1].rangeLo, 0.0f, 0.001f);
+
+            proc.editorStage.store (1);
+            std::unique_ptr<juce::AudioProcessorEditor> editor (proc.createEditorIfNeeded());
+            juce::Image img (juce::Image::ARGB, editor->getWidth(), editor->getHeight(), true);
+            {
+                juce::Graphics g (img);
+                editor->paintEntireComponent (g, false);
+            }
+            proc.editorBeingDeleted (editor.get());
+        }
+
         beginTest ("EQs in Reihe: Oberflaeche mit Reitern und Vergleich");
         {
             EQAudioProcessor proc;

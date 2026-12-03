@@ -36,7 +36,7 @@ public:
     void mouseExit (const juce::MouseEvent&) override;
     void mouseDown (const juce::MouseEvent&) override;
 
-    static constexpr int tabWidth = 104;
+    static constexpr int tabWidth = 128;
 
 private:
     void timerCallback() override;
@@ -58,6 +58,10 @@ private:
     int lastLatency = 0;
 
     juce::TextButton addButton { "+ EQ" };
+
+    // Modus des angezeigten EQs: Punkte (Node) oder Frequenzbereiche (Range)
+    juce::TextButton nodeButton { "Node" }, rangeButton { "Range" };
+    std::array<bool, maxEqStages> lastRange {};
 
     JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR (StageTabs)
 };

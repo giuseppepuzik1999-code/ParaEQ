@@ -123,20 +123,163 @@ void computeBandStages (const BandSettings& s, double sampleRate, BandStages& re
     }
 }
 
-StageCoeffs makeSidechainCoeffs (const BandSettings& s, double sampleRate)
+void makeSidechainCoeffs (const BandSettings& s, double sampleRate, StageCoeffs& first, StageCoeffs& second)
 {
     using Coeffs = juce::dsp::IIR::ArrayCoefficients<float>;
 
-    const float freq = juce::jlimit (20.0f, (float) (sampleRate * 0.49), s.freq);
+    auto limitFreq = [sampleRate] (float f) { return juce::jlimit (20.0f, (float) (sampleRate * 0.49), f); };
+    second = StageCoeffs();   // ohne Wirkung
+
+    if (s.rangeMode)
+    {
+        // Bereich: alles zwischen unterer und oberer Grenze
+        first = s.rangeLo > 0.0f ? StageCoeffs::fromArray (Coeffs::makeHighPass (sampleRate, limitFreq (s.rangeLo), flatCutQ))
+                                 : StageCoeffs();
+        second = s.rangeHi > 0.0f ? StageCoeffs::fromArray (Coeffs::makeLowPass (sampleRate, limitFreq (s.rangeHi), flatCutQ))
+                                  : StageCoeffs();
+        return;
+    }
+
+    const float freq = limitFreq (s.freq);
 
     if (s.type == typeLowShelf)
-        return StageCoeffs::fromArray (Coeffs::makeLowPass (sampleRate, freq, flatCutQ));
+        first = StageCoeffs::fromArray (Coeffs::makeLowPass (sampleRate, freq, flatCutQ));
+    else if (s.type == typeHighShelf)
+        first = StageCoeffs::fromArray (Coeffs::makeHighPass (sampleRate, freq, flatCutQ));
+    else
+        // Bandpass mit 0 dB in der Mitte: je hoeher Q, desto schmaler der erkannte Bereich
+        first = StageCoeffs::fromArray (Coeffs::makeBandPass (sampleRate, freq, juce::jmax (0.1f, s.q)));
+}
 
-    if (s.type == typeHighShelf)
-        return StageCoeffs::fromArray (Coeffs::makeHighPass (sampleRate, freq, flatCutQ));
+//==============================================================================
+namespace
+{
+    // Low Shelf an einer Bereichsgrenze. Damit der Uebergang wirklich steil ist, wird ein
+    // Shelf hoeherer Ordnung nach Butterworth-Art entworfen (Pole und Nullstellen auf Kreisen
+    // um die Grenzfrequenz, Holters/Zoelzer): Ordnung 4 = steil (ca. 1/2 Oktave Uebergang),
+    // Ordnung 1 = "Smooth" (mehrere Oktaven). Die Grenzfrequenz liegt immer genau beim halben
+    // Gain (in dB), egal wie gross der Gain ist.
+    void addRangeShelf (BandStages& result, float freq, float gainDb, bool smooth, double sampleRate)
+    {
+        const int order = smooth ? smoothShelfOrder : rangeShelfOrder;
+        const double f  = juce::jlimit (10.0, sampleRate * 0.45, (double) freq);
+        const double k  = 1.0 / std::tan (juce::MathConstants<double>::pi * f / sampleRate);   // bilinear, f -> 1
 
-    // Bandpass mit 0 dB in der Mitte: je hoeher Q, desto schmaler der erkannte Bereich
-    return StageCoeffs::fromArray (Coeffs::makeBandPass (sampleRate, freq, juce::jmax (0.1f, s.q)));
+        // Nullstellen-/Polradius (normiert auf die Grenzfrequenz): Gain liegt symmetrisch darum
+        const double g  = juce::Decibels::decibelsToGain ((double) gainDb);
+        const double rz = std::pow (g,  1.0 / (2.0 * order));
+        const double rp = std::pow (g, -1.0 / (2.0 * order));
+
+        auto add = [&result] (const StageCoeffs& c)
+        {
+            if (result.numStages < maxStages)
+                result.stages[(size_t) result.numStages++] = c;
+        };
+
+        // Ungerade Ordnung: eine Stufe 1. Ordnung (s + rz) / (s + rp)
+        if (order % 2 == 1)
+        {
+            const double a0 = k + rp;
+            add ({ (float) ((k + rz) / a0), (float) ((rz - k) / a0), 0.0f, (float) ((rp - k) / a0), 0.0f });
+        }
+
+        // Paare: (s^2 + 2 sin(a) rz s + rz^2) / (s^2 + 2 sin(a) rp s + rp^2)
+        for (int m = 1; m <= order / 2; ++m)
+        {
+            const double d  = 2.0 * std::sin ((2.0 * m - 1.0) * juce::MathConstants<double>::pi / (2.0 * order));
+            const double k2 = k * k;
+
+            const double b0 = k2 + d * rz * k + rz * rz;
+            const double b1 = 2.0 * (rz * rz - k2);
+            const double b2 = k2 - d * rz * k + rz * rz;
+            const double a0 = k2 + d * rp * k + rp * rp;
+            const double a1 = 2.0 * (rp * rp - k2);
+            const double a2 = k2 - d * rp * k + rp * rp;
+
+            add ({ (float) (b0 / a0), (float) (b1 / a0), (float) (b2 / a0), (float) (a1 / a0), (float) (a2 / a0) });
+        }
+    }
+
+    void addBroadbandGain (BandStages& result, float gainDb)
+    {
+        if (result.numStages < maxStages)
+        {
+            StageCoeffs c;
+            c.b0 = juce::Decibels::decibelsToGain (gainDb);
+            result.stages[(size_t) result.numStages++] = c;
+        }
+    }
+}
+
+int sortRanges (const std::array<BandSettings, numSlots>& settings, std::array<int, maxBands>& order)
+{
+    int n = 0;
+
+    for (int b = 0; b < maxBands; ++b)
+        if (settings[(size_t) b].on)
+            order[(size_t) n++] = b;
+
+    std::stable_sort (order.begin(), order.begin() + n, [&settings] (int x, int y)
+    {
+        return settings[(size_t) x].freq < settings[(size_t) y].freq;
+    });
+
+    return n;
+}
+
+void computeRangeShapeStages (const BandSettings& s, double sampleRate, BandStages& result, float gainDb)
+{
+    // gainDb unterhalb der oberen Grenze, darunter an der unteren Grenze wieder auf 0 dB
+    result.numStages = 0;
+
+    if (s.rangeHi > 0.0f)
+        addRangeShelf (result, s.rangeHi, gainDb, s.smoothHi, sampleRate);
+    else
+        addBroadbandGain (result, gainDb);
+
+    if (s.rangeLo > 0.0f)
+        addRangeShelf (result, s.rangeLo, -gainDb, s.smoothLo, sampleRate);
+}
+
+void computeStageFilters (const std::array<BandSettings, numSlots>& settings,
+                          const std::array<float, numSlots>& dynDb, double sampleRate,
+                          std::array<BandStages, numSlots>& result)
+{
+    const bool rangeMode = settings[0].rangeMode;
+
+    for (int b = 0; b < numSlots; ++b)
+    {
+        result[(size_t) b].numStages = 0;
+
+        if (settings[(size_t) b].on && (isCutSlot (b) || ! rangeMode))
+            computeBandStages (settings[(size_t) b], sampleRate, result[(size_t) b], dynDb[(size_t) b]);
+    }
+
+    if (! rangeMode)
+        return;
+
+    // Range-Modus: unterster Bereich bekommt den breitbandigen Gain (= Gain des obersten
+    // Bereichs), jeder weitere ein Low Shelf an seiner unteren Grenze mit dem Unterschied
+    // zum Bereich darunter. Zusammen ergibt das in jedem Bereich genau dessen Gain.
+    std::array<int, maxBands> order {};
+    const int n = sortRanges (settings, order);
+
+    if (n == 0)
+        return;
+
+    auto gainOf = [&] (int p)
+    {
+        const int b = order[(size_t) p];
+        return settings[(size_t) b].gain + dynDb[(size_t) b];
+    };
+
+    addBroadbandGain (result[(size_t) order[0]], gainOf (n - 1));
+
+    for (int p = 1; p < n; ++p)
+    {
+        const auto& s = settings[(size_t) order[(size_t) p]];
+        addRangeShelf (result[(size_t) order[(size_t) p]], s.freq, gainOf (p - 1) - gainOf (p), s.smoothLo, sampleRate);
+    }
 }
 
 //==============================================================================
@@ -151,6 +294,7 @@ EQAudioProcessor::EQAudioProcessor()
         auto& st = *(stages[(size_t) k] = std::make_unique<Stage>());
         st.spectral = std::make_unique<SpectralDynamics>();
         st.onParam = apvts.getRawParameterValue (stageOnId (k));
+        st.modeParam = apvts.getRawParameterValue (stageModeId (k));
 
         for (int b = 0; b < numSlots; ++b)
         {
@@ -171,6 +315,7 @@ EQAudioProcessor::EQAudioProcessor()
                 p.attack  = apvts.getRawParameterValue (paramId (k, b, "attack"));
                 p.release = apvts.getRawParameterValue (paramId (k, b, "release"));
                 p.spectral = apvts.getRawParameterValue (paramId (k, b, "spectral"));
+                p.smooth = apvts.getRawParameterValue (paramId (k, b, "smooth"));
             }
 
             st.levelDisplay[(size_t) b].store (-100.0f);   // noch kein Signal erkannt
@@ -188,7 +333,8 @@ EQAudioProcessor::EQAudioProcessor()
             continue;
 
         const auto id = rp->getParameterID();
-        const bool belongsToStage1 = id == stageOnId (0) || id.startsWith ("lc_") || id.startsWith ("hc_")
+        const bool stageParam = id.startsWith ("eq1_");   // eq1_on, eq1_mode
+        const bool belongsToStage1 = stageParam || id.startsWith ("lc_") || id.startsWith ("hc_")
                                   || (id.startsWith ("b") && id.containsChar ('_'));
 
         if (! belongsToStage1)
@@ -196,7 +342,8 @@ EQAudioProcessor::EQAudioProcessor()
 
         for (int k = 0; k < maxEqStages; ++k)
         {
-            const auto stageId = (id == stageOnId (0)) ? stageOnId (k) : stagePrefix (k) + id;
+            const auto stageId = stageParam ? "eq" + juce::String (k + 1) + id.fromFirstOccurrenceOf ("eq1", false, false)
+                                            : stagePrefix (k) + id;
 
             if (auto* sp = apvts.getParameter (stageId))
                 stages[(size_t) k]->allParams.push_back (sp);
@@ -236,6 +383,10 @@ juce::AudioProcessorValueTreeState::ParameterLayout EQAudioProcessor::createLayo
 
         layout.add (std::make_unique<AudioParameterBool> (
             ParameterID { stageOnId (k), 1 }, "EQ" + String (k + 1) + " On", true));
+
+        // Node-Modus (Punkte, Peak/Shelves) oder Range-Modus (Frequenzbereiche wie bei Multiband)
+        layout.add (std::make_unique<AudioParameterChoice> (
+            ParameterID { stageModeId (k), 1 }, "EQ" + String (k + 1) + " Mode", StringArray { "Node", "Range" }, 0));
 
         for (int b = 0; b < maxBands; ++b)
         {
@@ -332,6 +483,10 @@ juce::AudioProcessorValueTreeState::ParameterLayout EQAudioProcessor::createLayo
             // geregelt, die den Threshold ueberschreiten (FFT-basiert, bringt etwas Latenz)
             layout.add (std::make_unique<AudioParameterBool> (
                 ParameterID { paramId (k, b, "spectral"), 1 }, name + " Spectral", false));
+
+            // Range-Modus: weicher Uebergang zu den Nachbarbereichen
+            layout.add (std::make_unique<AudioParameterBool> (
+                ParameterID { paramId (k, b, "smooth"), 1 }, name + " Smooth", false));
         }
 
         // Feste Filter: Low Cut (Hochpass) und High Cut (Tiefpass). Die Startfrequenzen (20 Hz / 20 kHz)
@@ -402,6 +557,63 @@ bool EQAudioProcessor::isStageOn (int stage) const
 void EQAudioProcessor::setStageOn (int stage, bool on)
 {
     setParameterFromUi (stageOnId (stage), on ? 1.0f : 0.0f);
+}
+
+bool EQAudioProcessor::isRangeMode (int stage) const
+{
+    return stages[(size_t) juce::jlimit (0, maxEqStages - 1, stage)]->modeParam->load() > 0.5f;
+}
+
+void EQAudioProcessor::setRangeMode (int stage, bool range)
+{
+    setParameterFromUi (stageModeId (stage), range ? (float) modeRange : (float) modeNode);
+}
+
+void EQAudioProcessor::getStageSettings (int stage, std::array<BandSettings, numSlots>& result) const
+{
+    const auto& st = *stages[(size_t) stage];
+    const bool rangeMode = isRangeMode (stage);
+
+    for (int b = 0; b < numSlots; ++b)
+    {
+        auto& s = result[(size_t) b];
+        s = getBandSettings (stage, b);
+        s.rangeMode = rangeMode;
+
+        if (! rangeMode || isCutSlot (b))
+            continue;
+
+        // Bereich: vorhanden = "on" (er teilt das Spektrum mit), ausgeschaltet = 0 dB ohne Dynamik
+        const bool enabled = st.params[(size_t) b].on->load() > 0.5f;
+        s.on = isBandUsed (stage, b);
+        s.type = typePeak;
+        s.smooth = st.params[(size_t) b].smooth->load() > 0.5f;
+
+        if (! enabled)
+        {
+            s.gain = 0.0f;
+            s.range = 0.0f;
+            s.spectral = false;
+        }
+    }
+
+    if (! rangeMode)
+        return;
+
+    std::array<int, maxBands> order {};
+    const int n = sortRanges (result, order);
+
+    for (int p = 0; p < n; ++p)
+    {
+        auto& s = result[(size_t) order[(size_t) p]];
+        const auto* below = p > 0     ? &result[(size_t) order[(size_t) p - 1]] : nullptr;
+        const auto* above = p < n - 1 ? &result[(size_t) order[(size_t) p + 1]] : nullptr;
+
+        s.rangeLo  = below != nullptr ? s.freq : 0.0f;
+        s.rangeHi  = above != nullptr ? above->freq : 0.0f;
+        s.smoothLo = below != nullptr && (s.smooth || below->smooth);
+        s.smoothHi = above != nullptr && (s.smooth || above->smooth);
+    }
 }
 
 void EQAudioProcessor::resetStageParams (int stage)
@@ -707,6 +919,9 @@ void EQAudioProcessor::resetBandState (int stage, int band)
     for (auto& sc : st.sidechainFilters[(size_t) band])
         sc.reset();
 
+    for (auto& sc : st.sidechainFilters2[(size_t) band])
+        sc.reset();
+
     st.envelope[(size_t) band] = 0.0f;
     st.appliedDynDb[(size_t) band] = 0.0f;
     st.dynGainDisplay[(size_t) band].store (0.0f, std::memory_order_relaxed);
@@ -717,17 +932,26 @@ void EQAudioProcessor::updateFilters (int stage)
 {
     auto& st = *stages[(size_t) stage];
 
+    std::array<BandSettings, numSlots> current;
+    getStageSettings (stage, current);
+
+    // Moduswechsel: alles neu (die Filter bedeuten danach etwas anderes)
+    const bool modeChanged = current[0].rangeMode != st.rangeMode;
+    st.rangeMode = current[0].rangeMode;
+    bool anyChanged = false;
+
     for (int b = 0; b < numSlots; ++b)
     {
-        const BandSettings s = getBandSettings (stage, b);
+        const BandSettings& s = current[(size_t) b];
 
         auto& last = st.lastState[(size_t) b];
-        if (s == last)
+        if (s == last && ! modeChanged)
             continue;
 
+        anyChanged = true;
         const bool wasOn = last.on;
         const bool structureChanged = (s.type != last.type) || (s.slopeIndex != last.slopeIndex)
-                                   || (s.spectral != last.spectral);
+                                   || (s.spectral != last.spectral) || modeChanged;
         last = s;
 
         st.spectral->setBand (b, s, isSpectralBand (s) && hasDynamics (s));
@@ -756,13 +980,16 @@ void EQAudioProcessor::updateFilters (int stage)
         if (s.spectral)
             st.appliedDynDb[(size_t) b] = 0.0f;
 
-        computeBandStages (s, currentSampleRate, st.bandStages[(size_t) b], st.appliedDynDb[(size_t) b]);
-        st.sidechainCoeffs[(size_t) b] = makeSidechainCoeffs (s, currentSampleRate);
+        makeSidechainCoeffs (s, currentSampleRate, st.sidechainCoeffs[(size_t) b], st.sidechainCoeffs2[(size_t) b]);
 
         // Einpolige Glaettung der Huellkurve: coeff = exp (-1 / (Zeit * Samplerate))
         st.attackCoeff[(size_t) b]  = (float) std::exp (-1.0 / (juce::jmax (0.01f, s.attack)  * 0.001 * currentSampleRate));
         st.releaseCoeff[(size_t) b] = (float) std::exp (-1.0 / (juce::jmax (0.01f, s.release) * 0.001 * currentSampleRate));
     }
+
+    // Im Range-Modus haengen die Filter aller Bereiche voneinander ab -> immer alle neu
+    if (anyChanged)
+        computeStageFilters (st.lastState, st.appliedDynDb, currentSampleRate, st.bandStages);
 }
 
 void EQAudioProcessor::pushToAnalyzer (const juce::AudioBuffer<float>& buffer, SampleFifo& fifo)
@@ -813,6 +1040,7 @@ void EQAudioProcessor::processStage (Stage& st, float* const* channelData, int n
     for (int start = 0; start < numSamples; start += Dynamics::blockSize)
     {
         const int len = juce::jmin (Dynamics::blockSize, numSamples - start);
+        bool rangeDirty = false;
 
         for (size_t b = 0; b < (size_t) numSlots; ++b)
         {
@@ -824,7 +1052,8 @@ void EQAudioProcessor::processStage (Stage& st, float* const* channelData, int n
             if (hasDynamics (s) && ! s.spectral)
             {
                 // Pegelerkennung: Spitzenwert des gefilterten Signals, Stereo gekoppelt
-                const auto& sc = st.sidechainCoeffs[b];
+                const auto& sc  = st.sidechainCoeffs[b];
+                const auto& sc2 = st.sidechainCoeffs2[b];
                 const float att = st.attackCoeff[b], rel = st.releaseCoeff[b];
                 float env = st.envelope[b];
 
@@ -833,7 +1062,10 @@ void EQAudioProcessor::processStage (Stage& st, float* const* channelData, int n
                     float x = 0.0f;
 
                     for (int ch = 0; ch < numChannels; ++ch)
-                        x = juce::jmax (x, std::abs (st.sidechainFilters[b][(size_t) ch].process (channelData[ch][start + i], sc)));
+                    {
+                        const float y = st.sidechainFilters[b][(size_t) ch].process (channelData[ch][start + i], sc);
+                        x = juce::jmax (x, std::abs (st.sidechainFilters2[b][(size_t) ch].process (y, sc2)));
+                    }
 
                     const float coeff = x > env ? att : rel;
                     env = x + coeff * (env - x);
@@ -848,13 +1080,20 @@ void EQAudioProcessor::processStage (Stage& st, float* const* channelData, int n
                 if (std::abs (dynDb - st.appliedDynDb[b]) > 0.01f)
                 {
                     st.appliedDynDb[b] = dynDb;
-                    computeBandStages (s, currentSampleRate, st.bandStages[b], dynDb);
+
+                    if (st.rangeMode)
+                        rangeDirty = true;   // betrifft auch die Nachbarbereiche, unten alle zusammen
+                    else
+                        computeBandStages (s, currentSampleRate, st.bandStages[b], dynDb);
                 }
 
                 st.levelDisplay[b].store (levelDb, std::memory_order_relaxed);
                 st.dynGainDisplay[b].store (st.appliedDynDb[b], std::memory_order_relaxed);
             }
         }
+
+        if (rangeDirty)
+            computeStageFilters (st.lastState, st.appliedDynDb, currentSampleRate, st.bandStages);
 
         // Filtern
         for (int ch = 0; ch < numChannels; ++ch)
