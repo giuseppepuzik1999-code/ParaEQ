@@ -81,6 +81,16 @@ gebaut mit JUCE 8.
 
   ![Vergleich bearbeiten](docs/screenshot_vergleich_bearbeiten.png)
 
+- **Vergleich: Farben, Sidechain-Linien, Master-RTA**: Punkte und Bereiche im Vergleich haben die
+  Farbe ihres EQs (wie die Reiter „EQ 1“, „EQ 2“ …). Eine Sidechain-Linie erscheint nur, wenn
+  mindestens einer der beiden beteiligten EQs angezeigt wird (Instanz eingeblendet und der EQ über
+  „Alle“ bzw. seinen Knopf gewählt). Ist nur ein Ende zu sehen, ist die Linie blass und das andere
+  Ende ein gestrichelter Ring. Oben zeigt ein kleiner **Master-RTA** die Summe aller eingeblendeten
+  Instanzen (weiß) und jede Instanz dünn in ihrer Farbe – nur zum Ansehen, abschaltbar mit dem
+  Häkchen „Master-RTA“.
+
+  ![Vergleich mit Master-RTA](docs/screenshot_vergleich_master.png)
+
 - **LFO-Modulation**: 4 LFOs pro Instanz (rechts unter „Output“, Reiter „1 2 3 4“). Wellenformen
   Sinus, Dreieck, Säge auf/ab, Rechteck, Sample & Hold, Zufall weich. Geschwindigkeit wahlweise
   **frei in Hz** (0,02–30 Hz) oder mit **„Sync“ im Tempo der DAW** (8 Takte bis 1/64, auch
