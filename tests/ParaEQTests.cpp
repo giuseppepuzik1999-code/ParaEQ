@@ -5,12 +5,39 @@
 #include "PluginProcessor.h"
 #include "PluginEditor.h"
 #include "InstanceRegistry.h"
+#include "InstanceOverview.h"
 #include <juce_gui_basics/juce_gui_basics.h>
 #include <iostream>
 #include <complex>
 
 namespace
 {
+
+    // Maus-Ereignis an eine Komponente schicken (Position in deren Koordinaten)
+    enum class MouseStep { down, drag, up };
+
+    void sendMouse (juce::Component& c, MouseStep step, juce::Point<float> pos, juce::Point<float> downPos, bool right = false)
+    {
+        const auto mods = right ? juce::ModifierKeys::rightButtonModifier : juce::ModifierKeys::leftButtonModifier;
+        const auto now = juce::Time::getCurrentTime();
+        const juce::MouseEvent e (juce::Desktop::getInstance().getMainMouseSource(), pos, mods, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f,
+                                  &c, &c, now, downPos, now, 1, step != MouseStep::down && pos != downPos);
+
+        if (step == MouseStep::down)      c.mouseDown (e);
+        else if (step == MouseStep::drag) c.mouseDrag (e);
+        else                              c.mouseUp (e);
+    }
+
+    void findComponents (juce::Component& parent, const std::function<bool (juce::Component&)>& match, std::vector<juce::Component*>& result)
+    {
+        for (auto* child : parent.getChildren())
+        {
+            if (match (*child))
+                result.push_back (child);
+
+            findComponents (*child, match, result);
+        }
+    }
     void setParam (EQAudioProcessor& proc, const juce::String& id, float value)
     {
         auto* p = proc.apvts.getParameter (id);
@@ -1271,6 +1298,154 @@ public:
             expect (dst->getSidechainLink (0, 1).has_value());
             dst->removeStage (0);   // letzter EQ bleibt
             expect (dst->getSidechainLink (0, 1).has_value());
+        }
+
+        beginTest ("Vergleich: Baender ziehen, Regler, Sidechain per Rechtsklick-Ziehen, Frequenz der Quelle");
+        {
+            auto kick = std::make_unique<EQAudioProcessor>();
+            auto bass = std::make_unique<EQAudioProcessor>();
+
+            for (auto* p : { kick.get(), bass.get() })
+            {
+                p->setRateAndBufferSizeDetails (48000.0, 512);
+                p->prepareToPlay (48000.0, 512);
+            }
+
+            const int kickBand = kick->addBand (0, 60.0f);
+            const int bassBand = bass->addBand (0, 120.0f);
+            expect (kickBand >= 0 && bassBand >= 0);
+
+            InstanceOverview overview (*kick);
+            overview.setBounds (0, 0, 1200, 700);
+            overview.setVisible (true);
+
+            auto getRows = [&]
+            {
+                std::vector<juce::Component*> rows;
+                findComponents (overview, [] (juce::Component& c) { return c.getComponentID() == "overviewRow"; }, rows);
+                std::sort (rows.begin(), rows.end(), [] (auto* a, auto* b) { return a->getY() < b->getY(); });
+                return rows;
+            };
+
+            // Punkt eines Bands mit 0 dB in einer Zeile (gleiche Rechnung wie in der Uebersicht)
+            auto pointAt = [] (juce::Component& row, float freq)
+            {
+                const auto area = row.getLocalBounds().withTrimmedLeft (InstanceOverview::listWidth).withTrimmedRight (10).reduced (0, 6).toFloat();
+                return juce::Point<float> (area.getX() + InstanceOverview::freqToX (freq, area.getWidth()), area.getCentreY());
+            };
+
+            auto rows = getRows();
+            expectEquals ((int) rows.size(), 2);
+
+            if (rows.size() == 2)
+            {
+                // Zeile der Bass-Instanz suchen (Reihenfolge der Registry)
+                auto rowOf = [&] (EQAudioProcessor& p) -> juce::Component*
+                {
+                    const auto all = InstanceRegistry::get().getInstances();
+                    const auto it = std::find (all.begin(), all.end(), &p);
+                    auto r = getRows();
+                    return r[(size_t) std::distance (all.begin(), it)];
+                };
+
+                // 1) Bass-Band per Drag and Drop von 120 Hz auf 240 Hz ziehen
+                auto* bassRow = rowOf (*bass);
+                const auto start = pointAt (*bassRow, 120.0f);
+                const auto end   = pointAt (*bassRow, 240.0f);
+                sendMouse (*bassRow, MouseStep::down, start, start);
+                sendMouse (*bassRow, MouseStep::drag, end, start);
+                sendMouse (*bassRow, MouseStep::up, end, start);
+                expectWithinAbsoluteError (bass->getBandSettings (0, bassBand).freq, 240.0f, 8.0f);
+                expectWithinAbsoluteError (bass->getBandSettings (0, bassBand).gain, 0.0f, 0.5f);
+
+                // Band ist ausgewaehlt: zwei Regler (Frequenz, Q) sichtbar und mit der Instanz verbunden
+                bassRow = rowOf (*bass);
+                std::vector<juce::Component*> knobs;
+                findComponents (*bassRow, [] (juce::Component& c) { return dynamic_cast<juce::Slider*> (&c) != nullptr && c.isVisible(); }, knobs);
+                expectEquals ((int) knobs.size(), 2);
+
+                if (knobs.size() == 2)
+                {
+                    std::sort (knobs.begin(), knobs.end(), [] (auto* a, auto* b) { return a->getX() < b->getX(); });
+                    dynamic_cast<juce::Slider*> (knobs[0])->setValue (500.0, juce::sendNotificationSync);
+                    expectWithinAbsoluteError (bass->getBandSettings (0, bassBand).freq, 500.0f, 1.0f);
+                    dynamic_cast<juce::Slider*> (knobs[1])->setValue (3.0, juce::sendNotificationSync);
+                    expectWithinAbsoluteError (bass->getBandSettings (0, bassBand).q, 3.0f, 0.02f);
+                }
+
+                // 2) Rechtsklick auf das Kick-Band und auf das Bass-Band ziehen = Sidechain (Kick -> Bass)
+                auto* kickRow = rowOf (*kick);
+                bassRow = rowOf (*bass);
+                const auto from = pointAt (*kickRow, 60.0f);
+                const auto to = pointAt (*bassRow, 500.0f) + (bassRow->getPosition() - kickRow->getPosition()).toFloat();
+                sendMouse (*kickRow, MouseStep::down, from, from, true);
+                sendMouse (*kickRow, MouseStep::drag, to, from, true);
+
+                {
+                    juce::Image img (juce::Image::ARGB, overview.getWidth(), overview.getHeight(), true);
+                    juce::Graphics g (img);
+                    overview.paintEntireComponent (g, false);   // Linie waehrend des Ziehens
+                }
+
+                sendMouse (*kickRow, MouseStep::up, to, from, true);
+
+                const auto link = bass->getSidechainLink (0, bassBand);
+                expect (link.has_value());
+                if (link.has_value())
+                {
+                    expect (link->sourceUid == InstanceRegistry::get().getUid (*kick));
+                    expectEquals (link->sourceBand, kickBand);
+                }
+
+                // 3) Knopf "Frequenz der Quelle" uebernimmt 60 Hz vom Kick-Band
+                bassRow = rowOf (*bass);
+                std::vector<juce::Component*> buttons;
+                findComponents (*bassRow, [] (juce::Component& c)
+                {
+                    auto* b = dynamic_cast<juce::TextButton*> (&c);
+                    return b != nullptr && b->isVisible() && b->getButtonText().contains ("Quelle");
+                }, buttons);
+                expectEquals ((int) buttons.size(), 1);
+
+                if (buttons.size() == 1)
+                {
+                    dynamic_cast<juce::TextButton*> (buttons[0])->onClick();
+                    expectWithinAbsoluteError (bass->getBandSettings (0, bassBand).freq, 60.0f, 0.5f);
+                }
+
+                // 4) Range-Modus: Bereich des Bass-Bands (Griff in der Mitte) nur im Gain ziehen
+                bass->setRangeMode (0, true);
+                bassRow = rowOf (*bass);
+                const float before = bass->getBandSettings (0, bassBand).freq;
+                std::vector<float> freqs;
+                for (int b = 0; b < maxBands; ++b)
+                    if (bass->isBandUsed (0, b))
+                        freqs.push_back (bass->getBandSettings (0, b).freq);
+                std::sort (freqs.begin(), freqs.end());
+                const auto pos = (size_t) std::distance (freqs.begin(), std::find (freqs.begin(), freqs.end(), before));
+                const float lo = pos == 0 ? 20.0f : before;
+                const float hi = pos + 1 < freqs.size() ? freqs[pos + 1] : 20000.0f;
+                const auto area = bassRow->getLocalBounds().withTrimmedLeft (InstanceOverview::listWidth).withTrimmedRight (10).reduced (0, 6).toFloat();
+                const auto grab = juce::Point<float> (0.5f * (pointAt (*bassRow, lo).x + pointAt (*bassRow, hi).x), area.getCentreY());
+                const auto moved = grab.translated (15.0f, -area.getHeight() * 0.25f);   // +12 dB, seitlich ohne Wirkung
+                sendMouse (*bassRow, MouseStep::down, grab, grab);
+                sendMouse (*bassRow, MouseStep::drag, moved, grab);
+                sendMouse (*bassRow, MouseStep::up, moved, grab);
+                expectWithinAbsoluteError (bass->getBandSettings (0, bassBand).freq, before, 0.01f);
+                expect (bass->getBandSettings (0, bassBand).gain > 8.0f);
+                {
+                    juce::Image img (juce::Image::ARGB, overview.getWidth(), overview.getHeight(), true);
+                    juce::Graphics g (img);
+                    overview.paintEntireComponent (g, false);
+                }
+            }
+
+            // Instanz verschwindet, waehrend der Vergleich offen ist
+            bass.reset();
+            juce::Image img (juce::Image::ARGB, overview.getWidth(), overview.getHeight(), true);
+            juce::Graphics g (img);
+            overview.paintEntireComponent (g, false);
+            expectEquals ((int) getRows().size(), 1);
         }
 
         beginTest ("Instanzen-Menue: anderes Plugin im Fenster bearbeiten, Vergleich, Loeschen");
