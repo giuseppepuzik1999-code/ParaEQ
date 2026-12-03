@@ -216,8 +216,12 @@ void EditorContent::toggleModPanel (int slot)
 
     selectBand (slot);
     modPanel = std::make_unique<ModPanel> (audioProcessor, stage, slot, rangeView && ! isCutSlot (slot));
-    modPanel->onClose = [this] { juce::MessageManager::callAsync ([safe = juce::Component::SafePointer<EditorContent> (this)]
-                                                                  { if (safe != nullptr) safe->closeModPanel(); }); };
+    // SafePointer ausserhalb des Lambdas anlegen (MSVC kann "this" im inneren Init-Capture nicht umwandeln)
+    juce::Component::SafePointer<EditorContent> safe (this);
+    modPanel->onClose = [safe]
+    {
+        juce::MessageManager::callAsync ([safe] { if (safe != nullptr) safe->closeModPanel(); });
+    };
     addAndMakeVisible (*modPanel);
     positionModPanel();
     updateLfoButton (slot);
