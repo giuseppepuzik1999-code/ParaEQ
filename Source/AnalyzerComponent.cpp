@@ -485,6 +485,11 @@ void AnalyzerComponent::updateResponse()
     std::array<float, numSlots> noDyn {}, dyn {};
     anyDynamicActive = false;
 
+    // Eigene Variable fuer die Filter-Dynamik: anyDynamicActive wird unten auch durch Spectral
+    // gesetzt. Frueher wurde dann mitten in der Schleife auf die (nie berechneten) dynamischen
+    // Filter umgeschaltet -> Low/High Cut und Gains fehlten in der Kurve, sobald Spectral regelte.
+    bool filterDynamicActive = false;
+
     for (int b = 0; b < numSlots; ++b)
     {
         const auto& s = settings[(size_t) b];
@@ -494,15 +499,17 @@ void AnalyzerComponent::updateResponse()
         if (s.on && hasDynamics (s) && ! s.spectral)
         {
             dyn[(size_t) b] = audioProcessor.getDynamicGainDb (stage, b);
-            anyDynamicActive = anyDynamicActive || std::abs (dyn[(size_t) b]) > 0.01f;
+            filterDynamicActive = filterDynamicActive || std::abs (dyn[(size_t) b]) > 0.01f;
         }
     }
 
     std::array<BandStages, numSlots> dynamicStages, staticStages;
     computeStageFilters (settings, noDyn, sr, staticStages);
 
-    if (anyDynamicActive)
+    if (filterDynamicActive)
         computeStageFilters (settings, dyn, sr, dynamicStages);
+
+    anyDynamicActive = filterDynamicActive;
 
     for (int i = 0; i < numCurvePoints; ++i)
     {
@@ -519,7 +526,7 @@ void AnalyzerComponent::updateResponse()
 
             const double m = staticStages[b].getMagnitudeForFrequency (f, sr);
             staticMagnitude *= m;
-            magnitude *= anyDynamicActive ? dynamicStages[b].getMagnitudeForFrequency (f, sr) : m;
+            magnitude *= filterDynamicActive ? dynamicStages[b].getMagnitudeForFrequency (f, sr) : m;
         }
 
         // Spectral-Modus: Gain-Aenderung genau bei dieser Frequenz
@@ -788,6 +795,14 @@ void AnalyzerComponent::paint (juce::Graphics& g)
     if (showPost)
         drawTrack (g, postTrack, postColour, true);
 
+    // ---- Range-Modus: Flaechen der Bereiche und Low/High Cut UNTER der Filterkurve,
+    //      damit die Kurve (inkl. Cuts) immer sichtbar bleibt ----
+    if (isRangeView())
+    {
+        drawRanges (g, false);
+        drawCutShading (g);
+    }
+
     // ---- Filterkurve ----
     auto makeCurve = [this] (const std::array<float, (size_t) numCurvePoints>& db)
     {
@@ -812,11 +827,12 @@ void AnalyzerComponent::paint (juce::Graphics& g)
     // Arbeitet die Dynamik gerade, wird die eingestellte (statische) Kurve gestrichelt dahinter gezeigt
     if (anyDynamicActive)
     {
-        const float dashes[] { 4.0f, 3.0f };
+        // Etwas kraeftiger, damit Low/High Cut auch bei unruhiger (Spectral-)Dynamik gut zu sehen sind
+        const float dashes[] { 5.0f, 3.0f };
         juce::Path dashed;
-        juce::PathStrokeType (1.0f).createDashedStroke (dashed, makeCurve (staticResponseDb), dashes, 2);
+        juce::PathStrokeType (1.5f).createDashedStroke (dashed, makeCurve (staticResponseDb), dashes, 2);
 
-        g.setColour (curveColour.withAlpha (0.5f));
+        g.setColour (curveColour.brighter (0.4f).withAlpha (0.85f));
         g.fillPath (dashed);
     }
 
@@ -833,9 +849,9 @@ void AnalyzerComponent::paint (juce::Graphics& g)
     g.setColour (curveColour);
     g.strokePath (curve, juce::PathStrokeType (2.0f));
 
-    // ---- Range-Modus: Bereiche mit verschiebbaren Grenzen ----
+    // ---- Range-Modus: Gain-Linien, Griffe und Grenzen ueber der Kurve ----
     if (isRangeView())
-        drawRanges (g);
+        drawRanges (g, true);
 
     // ---- Band-Punkte (verschiebbar) ----
     g.setFont (10.0f);
@@ -1596,10 +1612,57 @@ bool AnalyzerComponent::rangeSmooth (int slot) const
     return false;
 }
 
-void AnalyzerComponent::drawRanges (juce::Graphics& g) const
+void AnalyzerComponent::cutLimits (float& lo, float& hi) const
+{
+    // Bereich, in dem Low Cut / High Cut (falls an) noch nicht wirken
+    lo = plot.getX();
+    hi = plot.getRight();
+
+    const auto lc = audioProcessor.getBandSettings (stage, lowCutSlot);
+    const auto hc = audioProcessor.getBandSettings (stage, highCutSlot);
+
+    if (lc.on)
+        lo = juce::jlimit (plot.getX(), plot.getRight(), freqToX (lc.freq));
+
+    if (hc.on)
+        hi = juce::jlimit (plot.getX(), plot.getRight(), freqToX (hc.freq));
+}
+
+void AnalyzerComponent::drawCutShading (juce::Graphics& g) const
+{
+    // Range-Modus: was Low Cut / High Cut wegschneiden, wird abgedunkelt (mit weichem Rand),
+    // so sieht man die Cuts auch hinter den farbigen Bereichen
+    float lo = 0.0f, hi = 0.0f;
+    cutLimits (lo, hi);
+
+    const auto shade = juce::Colours::black.withAlpha (0.45f);
+    const float fade = 24.0f;
+
+    if (lo > plot.getX())
+    {
+        g.setColour (shade);
+        g.fillRect (juce::Rectangle<float>::leftTopRightBottom (plot.getX(), plot.getY(), juce::jmax (plot.getX(), lo - fade), plot.getBottom()));
+        g.setGradientFill (juce::ColourGradient (shade, lo - fade, 0.0f, shade.withAlpha (0.0f), lo, 0.0f, false));
+        g.fillRect (juce::Rectangle<float>::leftTopRightBottom (juce::jmax (plot.getX(), lo - fade), plot.getY(), lo, plot.getBottom()));
+    }
+
+    if (hi < plot.getRight())
+    {
+        g.setColour (shade);
+        g.fillRect (juce::Rectangle<float>::leftTopRightBottom (juce::jmin (plot.getRight(), hi + fade), plot.getY(), plot.getRight(), plot.getBottom()));
+        g.setGradientFill (juce::ColourGradient (shade.withAlpha (0.0f), hi, 0.0f, shade, hi + fade, 0.0f, false));
+        g.fillRect (juce::Rectangle<float>::leftTopRightBottom (hi, plot.getY(), juce::jmin (plot.getRight(), hi + fade), plot.getBottom()));
+    }
+}
+
+void AnalyzerComponent::drawRanges (juce::Graphics& g, bool foreground) const
 {
     const float zeroY = eqDbToY (0.0f);
     const auto ranges = getRanges();
+
+    // Gain-Flaeche und -Linie enden dort, wo Low Cut / High Cut einsetzen
+    float cutLo = 0.0f, cutHi = 0.0f;
+    cutLimits (cutLo, cutHi);
 
     for (const auto& r : ranges)
     {
@@ -1615,17 +1678,29 @@ void AnalyzerComponent::drawRanges (juce::Graphics& g) const
             continue;
 
         const auto handle = nodePosition (r.slot);
+        const float g0 = juce::jmax (x0, cutLo), g1 = juce::jmin (x1, cutHi);
 
-        // Flaeche zwischen 0 dB und Gain des Bereichs, ausgewaehlter Bereich leicht hinterlegt
-        g.setColour (colour.withAlpha ((highlighted ? 0.07f : 0.03f) * alpha));
-        g.fillRect (juce::Rectangle<float> (x0, plot.getY(), x1 - x0, plot.getHeight()));
+        if (! foreground)
+        {
+            // Flaeche zwischen 0 dB und Gain des Bereichs, ausgewaehlter Bereich leicht hinterlegt
+            g.setColour (colour.withAlpha ((highlighted ? 0.07f : 0.03f) * alpha));
+            g.fillRect (juce::Rectangle<float> (x0, plot.getY(), x1 - x0, plot.getHeight()));
 
-        g.setColour (colour.withAlpha ((highlighted ? 0.28f : 0.16f) * alpha));
-        g.fillRect (juce::Rectangle<float>::leftTopRightBottom (x0, juce::jmin (zeroY, handle.y), x1, juce::jmax (zeroY, handle.y)));
+            if (g1 > g0)
+            {
+                g.setColour (colour.withAlpha ((highlighted ? 0.28f : 0.16f) * alpha));
+                g.fillRect (juce::Rectangle<float>::leftTopRightBottom (g0, juce::jmin (zeroY, handle.y), g1, juce::jmax (zeroY, handle.y)));
+            }
 
-        // Gain-Linie des Bereichs
-        g.setColour (colour.withAlpha ((highlighted ? 1.0f : 0.75f) * alpha));
-        g.fillRect (juce::Rectangle<float> (x0 + 2.0f, handle.y - 1.5f, x1 - x0 - 4.0f, 3.0f));
+            continue;
+        }
+
+        // Gain-Linie des Bereichs (nur, wo kein Cut wirkt; dort zeigt die Kurve den echten Verlauf)
+        if (g1 - g0 > 4.0f)
+        {
+            g.setColour (colour.withAlpha ((highlighted ? 1.0f : 0.75f) * alpha));
+            g.fillRect (juce::Rectangle<float> (g0 + 2.0f, handle.y - 1.5f, g1 - g0 - 4.0f, 3.0f));
+        }
 
         // Dynamik: Balken vom Gain bis Gain + Range, Strich = momentane Position (wie bei Punkten)
         if (r.enabled && hasDynamics (s))
@@ -1660,6 +1735,9 @@ void AnalyzerComponent::drawRanges (juce::Graphics& g) const
         g.drawText (slotLabel (r.slot), juce::Rectangle<float> (handle.x - radius, handle.y - radius, radius * 2.0f, radius * 2.0f),
                     juce::Justification::centred);
     }
+
+    if (! foreground)
+        return;
 
     // Grenzen: senkrechte Linien zum Verschieben. Weiche Uebergaenge ("Smooth") gestrichelt.
     for (const auto& r : ranges)

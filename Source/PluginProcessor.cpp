@@ -568,6 +568,14 @@ bool EQAudioProcessor::isRangeMode (int stage) const
 
 void EQAudioProcessor::setRangeMode (int stage, bool range)
 {
+    // Wechsel in den Range-Modus: Low Cut / High Cut standardmaessig aus (lassen sich wieder
+    // einschalten). Zurueck in den Node-Modus bleiben sie, wie sie sind.
+    if (range && ! isRangeMode (stage))
+    {
+        setParameterFromUi (paramId (stage, lowCutSlot, "on"), 0.0f);
+        setParameterFromUi (paramId (stage, highCutSlot, "on"), 0.0f);
+    }
+
     setParameterFromUi (stageModeId (stage), range ? (float) modeRange : (float) modeNode);
 }
 
