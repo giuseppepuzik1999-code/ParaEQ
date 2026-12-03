@@ -22,7 +22,9 @@ gebaut mit JUCE 8.
   übernimmt den Gain, der Klang bleibt gleich). Jeder Bereich hat dieselben Regler wie ein Band
   (Gain, Thresh/Range/Attack/Release, Spectral), „Ab“ ist seine untere Grenze. Der Knopf
   **„Smooth“** macht den Übergang zu den Nachbarbereichen weich (6 statt ca. 24 dB/Oktave),
-  im Analyzer ist die Grenze dann gestrichelt. Gleicher Gain in allen Bereichen = exakt flach
+  im Analyzer ist die Grenze dann gestrichelt. Gleicher Gain in allen Bereichen = exakt flach.
+  Beim Wechsel in den Range-Modus werden Low Cut und High Cut ausgeschaltet (lassen sich wieder
+  einschalten). Sind sie an, sieht man sie in der Kurve, der weggeschnittene Bereich ist abgedunkelt
 
 - Bänder hinzufügen und entfernen (bis zu 16): Knopf „+ Band“, Doppelklick auf eine freie
   Stelle im Analyzer oder Rechtsklick → „Band hier hinzufügen“. Entfernen mit dem „×“ oben in
