@@ -254,13 +254,15 @@ public:
     {
         beginTest ("Grundeinstellung laesst ein 1-kHz-Signal unveraendert durch");
         {
-            EQAudioProcessor proc;
+            auto procOwner = std::make_unique<EQAudioProcessor>();   // auf dem Heap (Stack unter Windows nur 1 MB)
+            auto& proc = *procOwner;
             expectWithinAbsoluteError (measureGainDb (proc, 1000.0f), 0.0f, 0.2f);
         }
 
         beginTest ("Peak-Band +6 dB bei 1 kHz hebt genau dort um 6 dB an");
         {
-            EQAudioProcessor proc;
+            auto procOwner = std::make_unique<EQAudioProcessor>();   // auf dem Heap (Stack unter Windows nur 1 MB)
+            auto& proc = *procOwner;
             setParam (proc, paramId (3, "used"), 1.0f);   // Band 4 hinzufuegen
             setParam (proc, paramId (3, "on"), 1.0f);
             setParam (proc, paramId (3, "type"), (float) typePeak);
@@ -274,7 +276,8 @@ public:
 
         beginTest ("Low Cut bei 1 kHz daempft 50 Hz stark");
         {
-            EQAudioProcessor proc;
+            auto procOwner = std::make_unique<EQAudioProcessor>();   // auf dem Heap (Stack unter Windows nur 1 MB)
+            auto& proc = *procOwner;
             setParam (proc, paramId (lowCutSlot, "on"), 1.0f);
             setParam (proc, paramId (lowCutSlot, "freq"), 1000.0f);
 
@@ -284,7 +287,8 @@ public:
 
         beginTest ("High Cut bei 2 kHz daempft 15 kHz stark");
         {
-            EQAudioProcessor proc;
+            auto procOwner = std::make_unique<EQAudioProcessor>();   // auf dem Heap (Stack unter Windows nur 1 MB)
+            auto& proc = *procOwner;
             setParam (proc, paramId (highCutSlot, "freq"), 2000.0f);
             setParam (proc, paramId (highCutSlot, "slope"), 3.0f);   // 24 dB/oct
 
@@ -294,7 +298,8 @@ public:
 
         beginTest ("Standard: 3 Baender, Low Cut und High Cut vorhanden");
         {
-            EQAudioProcessor proc;
+            auto procOwner = std::make_unique<EQAudioProcessor>();   // auf dem Heap (Stack unter Windows nur 1 MB)
+            auto& proc = *procOwner;
             expectEquals (proc.getNumUsedBands (0), defaultNumBands);
 
             for (int b = 0; b < maxBands; ++b)
@@ -307,7 +312,8 @@ public:
 
         beginTest ("Band hinzufuegen und entfernen");
         {
-            EQAudioProcessor proc;
+            auto procOwner = std::make_unique<EQAudioProcessor>();   // auf dem Heap (Stack unter Windows nur 1 MB)
+            auto& proc = *procOwner;
 
             // Unbenutztes Band hat keine Wirkung, auch wenn seine Werte etwas einstellen
             setParam (proc, paramId (defaultNumBands, "gain"), 12.0f);
@@ -361,7 +367,9 @@ public:
             juce::MemoryBlock oldState;
             juce::AudioProcessor::copyXmlToBinary (xml, oldState);
 
-            EQAudioProcessor proc;
+            auto procOwner = std::make_unique<EQAudioProcessor>();   // auf dem Heap (Stack unter Windows nur 1 MB)
+
+            auto& proc = *procOwner;
             proc.addBand (0, 200.0f, 12.0f);   // vorher etwas verstellen: darf nicht stehen bleiben
             proc.setStateInformation (oldState.getData(), (int) oldState.getSize());
 
@@ -398,7 +406,9 @@ public:
             juce::MemoryBlock oldState;
             juce::AudioProcessor::copyXmlToBinary (xml, oldState);
 
-            EQAudioProcessor proc;
+            auto procOwner = std::make_unique<EQAudioProcessor>();   // auf dem Heap (Stack unter Windows nur 1 MB)
+
+            auto& proc = *procOwner;
             proc.setStateInformation (oldState.getData(), (int) oldState.getSize());
 
             expectEquals (proc.getNumUsedBands (0), 0);
@@ -408,7 +418,8 @@ public:
 
         beginTest ("Zoom des Analyzers wird im Projekt gespeichert");
         {
-            EQAudioProcessor proc;
+            auto procOwner = std::make_unique<EQAudioProcessor>();   // auf dem Heap (Stack unter Windows nur 1 MB)
+            auto& proc = *procOwner;
             proc.zoomOn.store (true);
             proc.zoomMinFreq.store (200.0f);
             proc.zoomMaxFreq.store (2000.0f);
@@ -416,7 +427,9 @@ public:
             juce::MemoryBlock state;
             proc.getStateInformation (state);
 
-            EQAudioProcessor restored;
+            auto restoredOwner = std::make_unique<EQAudioProcessor>();   // auf dem Heap (Stack unter Windows nur 1 MB)
+
+            auto& restored = *restoredOwner;
             restored.setStateInformation (state.getData(), (int) state.getSize());
             expect (restored.zoomOn.load());
             expectWithinAbsoluteError (restored.zoomMinFreq.load(), 200.0f, 0.01f);
@@ -426,14 +439,16 @@ public:
 
         beginTest ("Output Gain -6 dB");
         {
-            EQAudioProcessor proc;
+            auto procOwner = std::make_unique<EQAudioProcessor>();   // auf dem Heap (Stack unter Windows nur 1 MB)
+            auto& proc = *procOwner;
             setParam (proc, ParamIDs::outGain, -6.0f);
             expectWithinAbsoluteError (measureGainDb (proc, 1000.0f), -6.0f, 0.2f);
         }
 
         beginTest ("Dynamik: lautes Signal ueber dem Threshold wird abgesenkt");
         {
-            EQAudioProcessor proc;
+            auto procOwner = std::make_unique<EQAudioProcessor>();   // auf dem Heap (Stack unter Windows nur 1 MB)
+            auto& proc = *procOwner;
             setParam (proc, paramId (3, "used"), 1.0f);   // Band 4 hinzufuegen
             setParam (proc, paramId (3, "on"), 1.0f);
             setParam (proc, paramId (3, "type"), (float) typePeak);
@@ -465,7 +480,8 @@ public:
 
         beginTest ("LFO auf Gain: Pegel schwankt, eingestellter Gain bleibt unveraendert");
         {
-            EQAudioProcessor proc;
+            auto procOwner = std::make_unique<EQAudioProcessor>();   // auf dem Heap (Stack unter Windows nur 1 MB)
+            auto& proc = *procOwner;
             setParam (proc, paramId (1, "freq"), 1000.0f);
             setParam (proc, paramId (1, "gain"), 0.0f);
             setParam (proc, modSourceId (0, 1), 1.0f);          // LFO 1
@@ -485,7 +501,8 @@ public:
 
         beginTest ("LFO auf Range (Dynamik) und Q: wirkt, auch wenn Range selbst auf Off steht");
         {
-            EQAudioProcessor proc;
+            auto procOwner = std::make_unique<EQAudioProcessor>();   // auf dem Heap (Stack unter Windows nur 1 MB)
+            auto& proc = *procOwner;
             setParam (proc, paramId (1, "freq"), 1000.0f);
             setParam (proc, paramId (1, "thresh"), -40.0f);
             setParam (proc, modSourceId (0, 1), 2.0f);           // LFO 2
@@ -502,7 +519,8 @@ public:
 
         beginTest ("LFO Tempo-Sync: Phase folgt der Position der DAW");
         {
-            EQAudioProcessor proc;
+            auto procOwner = std::make_unique<EQAudioProcessor>();   // auf dem Heap (Stack unter Windows nur 1 MB)
+            auto& proc = *procOwner;
             setParam (proc, lfoParamId (0, "sync"), 1.0f);
             setParam (proc, lfoParamId (0, "div"), (float) defaultLfoDivision);   // 1/4 = eine Periode pro Schlag
 
@@ -525,7 +543,8 @@ public:
 
         beginTest ("LFO auf Freq im Range-Modus und auf Low Cut: stabil, keine NaN");
         {
-            EQAudioProcessor proc;
+            auto procOwner = std::make_unique<EQAudioProcessor>();   // auf dem Heap (Stack unter Windows nur 1 MB)
+            auto& proc = *procOwner;
             proc.setRangeMode (0, true);
             setParam (proc, paramId (1, "gain"), 6.0f);
             setParam (proc, modSourceId (0, 1), 3.0f);
@@ -557,7 +576,8 @@ public:
 
         beginTest ("LFO-Zuordnung wird mit dem Projekt gespeichert und beim Kopieren eines EQs mitgenommen");
         {
-            EQAudioProcessor proc;
+            auto procOwner = std::make_unique<EQAudioProcessor>();   // auf dem Heap (Stack unter Windows nur 1 MB)
+            auto& proc = *procOwner;
             setParam (proc, modSourceId (0, 2), 2.0f);
             setParam (proc, modDepthId (0, 2, modQ), -40.0f);
             setParam (proc, lfoParamId (1, "sync"), 1.0f);
@@ -565,7 +585,9 @@ public:
             juce::MemoryBlock state;
             proc.getStateInformation (state);
 
-            EQAudioProcessor other;
+            auto otherOwner = std::make_unique<EQAudioProcessor>();   // auf dem Heap (Stack unter Windows nur 1 MB)
+
+            auto& other = *otherOwner;
             other.setStateInformation (state.getData(), (int) state.getSize());
             expectEquals (other.getBandMod (0, 2).lfo, 1);
             expectWithinAbsoluteError (other.getBandMod (0, 2).depth[(size_t) modQ], -0.4f, 0.001f);
@@ -576,7 +598,8 @@ public:
 
         beginTest ("Spectral-Modus: Latenz wird gemeldet (nur wenn ein Band Spectral ist)");
         {
-            EQAudioProcessor proc;
+            auto procOwner = std::make_unique<EQAudioProcessor>();   // auf dem Heap (Stack unter Windows nur 1 MB)
+            auto& proc = *procOwner;
             proc.setRateAndBufferSizeDetails (48000.0, 512);
             proc.prepareToPlay (48000.0, 512);
             expectEquals (proc.getLatencySamples(), 0);
@@ -599,7 +622,8 @@ public:
 
         beginTest ("Spectral-Modus ohne Gain-Aenderung: Signal kommt exakt (verzoegert) wieder heraus");
         {
-            EQAudioProcessor proc;
+            auto procOwner = std::make_unique<EQAudioProcessor>();   // auf dem Heap (Stack unter Windows nur 1 MB)
+            auto& proc = *procOwner;
             setupDynamicBand (proc, true);
             setParam (proc, paramId (3, "thresh"), 0.0f);   // nichts ueberschreitet den Threshold
             setParam (proc, paramId (lowCutSlot, "on"), 0.0f);  // Low/High Cut der Grundeinstellung aus,
@@ -630,11 +654,15 @@ public:
             const double in1000 = toneLevelDb (input, from, len, 1000.0, sr);
             const double in1300 = toneLevelDb (input, from, len, 1300.0, sr);
 
-            EQAudioProcessor spectralProc;
+            auto spectralProcOwner = std::make_unique<EQAudioProcessor>();   // auf dem Heap (Stack unter Windows nur 1 MB)
+
+            auto& spectralProc = *spectralProcOwner;
             setupDynamicBand (spectralProc, true);
             const auto outSpectral = runSignal (spectralProc, input, sr);
 
-            EQAudioProcessor bandProc;
+            auto bandProcOwner = std::make_unique<EQAudioProcessor>();   // auf dem Heap (Stack unter Windows nur 1 MB)
+
+            auto& bandProc = *bandProcOwner;
             setupDynamicBand (bandProc, false);
             const auto outBand = runSignal (bandProc, input, sr);
 
@@ -659,7 +687,8 @@ public:
             {
                 for (int blockSize : { 1, 64, 441, 2048 })
                 {
-                    EQAudioProcessor proc;
+                    auto procOwner = std::make_unique<EQAudioProcessor>();   // auf dem Heap (Stack unter Windows nur 1 MB)
+                    auto& proc = *procOwner;
                     rng.setSeed (1234);   // fester Startwert: immer gleiche "Zufalls"-Werte
 
                     for (auto* p : proc.getParameters())
@@ -727,7 +756,8 @@ public:
 
         beginTest ("Stille rein, Stille raus");
         {
-            EQAudioProcessor proc;
+            auto procOwner = std::make_unique<EQAudioProcessor>();   // auf dem Heap (Stack unter Windows nur 1 MB)
+            auto& proc = *procOwner;
             for (int b = 0; b < numSlots; ++b)
             {
                 setParam (proc, paramId (b, "on"), 1.0f);
@@ -752,7 +782,8 @@ public:
 
         beginTest ("Mono-Betrieb funktioniert");
         {
-            EQAudioProcessor proc;
+            auto procOwner = std::make_unique<EQAudioProcessor>();   // auf dem Heap (Stack unter Windows nur 1 MB)
+            auto& proc = *procOwner;
             juce::AudioProcessor::BusesLayout mono;
             mono.inputBuses.add (juce::AudioChannelSet::mono());
             mono.outputBuses.add (juce::AudioChannelSet::mono());
@@ -764,7 +795,8 @@ public:
 
         beginTest ("Speichern und Laden (Projekt in der DAW) stellt alle Parameter wieder her");
         {
-            EQAudioProcessor original;
+            auto originalOwner = std::make_unique<EQAudioProcessor>();   // auf dem Heap (Stack unter Windows nur 1 MB)
+            auto& original = *originalOwner;
             juce::Random rng (99);
 
             // Wert einmal "einrasten" lassen (Schalter kennen nur 0 und 1)
@@ -775,7 +807,9 @@ public:
             juce::MemoryBlock state;
             original.getStateInformation (state);
 
-            EQAudioProcessor restored;
+            auto restoredOwner = std::make_unique<EQAudioProcessor>();   // auf dem Heap (Stack unter Windows nur 1 MB)
+
+            auto& restored = *restoredOwner;
             restored.setStateInformation (state.getData(), (int) state.getSize());
 
             auto& a = original.getParameters();
@@ -789,7 +823,8 @@ public:
 
         beginTest ("EQs in Reihe: Standard ist ein EQ, neue EQs klingen neutral");
         {
-            EQAudioProcessor proc;
+            auto procOwner = std::make_unique<EQAudioProcessor>();   // auf dem Heap (Stack unter Windows nur 1 MB)
+            auto& proc = *procOwner;
             expectEquals (proc.getNumStages(), 1);
             expect (proc.isStageOn (0));
 
@@ -808,7 +843,8 @@ public:
 
         beginTest ("EQs in Reihe: Gains addieren sich, Bypass und Entfernen");
         {
-            EQAudioProcessor proc;
+            auto procOwner = std::make_unique<EQAudioProcessor>();   // auf dem Heap (Stack unter Windows nur 1 MB)
+            auto& proc = *procOwner;
             proc.addStage();
             setParam (proc, paramId (0, 1, "gain"), 6.0f);   // EQ 1, Band 2 (Peak 1 kHz)
             setParam (proc, paramId (1, 1, "gain"), 4.0f);   // EQ 2, Band 2 (Peak 1 kHz)
@@ -840,7 +876,8 @@ public:
 
         beginTest ("EQs in Reihe: Spectral-Latenz addiert sich");
         {
-            EQAudioProcessor proc;
+            auto procOwner = std::make_unique<EQAudioProcessor>();   // auf dem Heap (Stack unter Windows nur 1 MB)
+            auto& proc = *procOwner;
             setupDynamicBand (proc, true);
             proc.addStage();
             setParam (proc, paramId (1, 3, "used"), 1.0f);
@@ -861,7 +898,8 @@ public:
 
         beginTest ("EQs in Reihe: Speichern/Laden, alte Projekte haben einen EQ");
         {
-            EQAudioProcessor proc;
+            auto procOwner = std::make_unique<EQAudioProcessor>();   // auf dem Heap (Stack unter Windows nur 1 MB)
+            auto& proc = *procOwner;
             proc.addStage();
             setParam (proc, paramId (1, 1, "gain"), 5.0f);
             proc.editorStage.store (1);
@@ -869,7 +907,9 @@ public:
             juce::MemoryBlock data;
             proc.getStateInformation (data);
 
-            EQAudioProcessor loaded;
+            auto loadedOwner = std::make_unique<EQAudioProcessor>();   // auf dem Heap (Stack unter Windows nur 1 MB)
+
+            auto& loaded = *loadedOwner;
             loaded.setStateInformation (data.getData(), (int) data.getSize());
             expectEquals (loaded.getNumStages(), 2);
             expectEquals (loaded.editorStage.load(), 1);
@@ -893,7 +933,8 @@ public:
         beginTest ("Range-Modus: Bereiche mit eigenem Gain, gleicher Gain = exakt flach");
         {
             // Standard: Baender bei 100 Hz, 1 kHz, 8 kHz -> Bereiche bis 1 kHz, 1-8 kHz, ab 8 kHz
-            EQAudioProcessor proc;
+            auto procOwner = std::make_unique<EQAudioProcessor>();   // auf dem Heap (Stack unter Windows nur 1 MB)
+            auto& proc = *procOwner;
             setParam (proc, paramId (lowCutSlot, "on"), 0.0f);
             setParam (proc, paramId (highCutSlot, "on"), 0.0f);
             proc.setRangeMode (0, true);
@@ -940,7 +981,8 @@ public:
 
         beginTest ("Range-Modus: Low Cut / High Cut beim Umschalten standardmaessig aus");
         {
-            EQAudioProcessor proc;
+            auto procOwner = std::make_unique<EQAudioProcessor>();   // auf dem Heap (Stack unter Windows nur 1 MB)
+            auto& proc = *procOwner;
             setParam (proc, paramId (lowCutSlot, "on"), 1.0f);
             setParam (proc, paramId (highCutSlot, "on"), 1.0f);
             proc.setRangeMode (0, true);
@@ -957,7 +999,8 @@ public:
 
         beginTest ("Range-Modus: Dynamik und Spectral pro Bereich");
         {
-            EQAudioProcessor proc;
+            auto procOwner = std::make_unique<EQAudioProcessor>();   // auf dem Heap (Stack unter Windows nur 1 MB)
+            auto& proc = *procOwner;
             setParam (proc, paramId (lowCutSlot, "on"), 0.0f);
             setParam (proc, paramId (highCutSlot, "on"), 0.0f);
             proc.setRangeMode (0, true);
@@ -981,7 +1024,8 @@ public:
 
         beginTest ("Range-Modus: Bereiche teilen/entfernen und Oberflaeche");
         {
-            EQAudioProcessor proc;
+            auto procOwner = std::make_unique<EQAudioProcessor>();   // auf dem Heap (Stack unter Windows nur 1 MB)
+            auto& proc = *procOwner;
             proc.addStage();
             proc.setRangeMode (1, true);
             expect (! proc.isRangeMode (0));
@@ -1010,7 +1054,8 @@ public:
 
         beginTest ("EQs in Reihe: Oberflaeche mit Reitern und Vergleich");
         {
-            EQAudioProcessor proc;
+            auto procOwner = std::make_unique<EQAudioProcessor>();   // auf dem Heap (Stack unter Windows nur 1 MB)
+            auto& proc = *procOwner;
             proc.setRateAndBufferSizeDetails (48000.0, 512);
             proc.prepareToPlay (48000.0, 512);
             proc.addStage();
@@ -1036,7 +1081,8 @@ public:
 
         beginTest ("Oberflaeche laesst sich oeffnen und schliessen");
         {
-            EQAudioProcessor proc;
+            auto procOwner = std::make_unique<EQAudioProcessor>();   // auf dem Heap (Stack unter Windows nur 1 MB)
+            auto& proc = *procOwner;
             proc.setRateAndBufferSizeDetails (48000.0, 512);
             proc.prepareToPlay (48000.0, 512);
 
@@ -1059,7 +1105,8 @@ public:
 
         beginTest ("Fenstergroesse: skalierbar, begrenzt und im Projekt gespeichert");
         {
-            EQAudioProcessor proc;
+            auto procOwner = std::make_unique<EQAudioProcessor>();   // auf dem Heap (Stack unter Windows nur 1 MB)
+            auto& proc = *procOwner;
             proc.setRateAndBufferSizeDetails (48000.0, 512);
             proc.prepareToPlay (48000.0, 512);
 
@@ -1093,7 +1140,9 @@ public:
             juce::MemoryBlock state;
             proc.getStateInformation (state);
 
-            EQAudioProcessor restored;
+            auto restoredOwner = std::make_unique<EQAudioProcessor>();   // auf dem Heap (Stack unter Windows nur 1 MB)
+
+            auto& restored = *restoredOwner;
             restored.setStateInformation (state.getData(), (int) state.getSize());
             expectEquals (restored.editorWidth.load(), 1400);
 
@@ -1450,7 +1499,8 @@ public:
 
         beginTest ("Instanzen-Menue: anderes Plugin im Fenster bearbeiten, Vergleich, Loeschen");
         {
-            EQAudioProcessor own;
+            auto ownOwner = std::make_unique<EQAudioProcessor>();   // auf dem Heap (Stack unter Windows nur 1 MB)
+            auto& own = *ownOwner;
             auto other = std::make_unique<EQAudioProcessor>();
 
             for (auto* p : { &own, other.get() })
