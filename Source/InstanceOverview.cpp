@@ -1,8 +1,81 @@
 #include "InstanceOverview.h"
 #include "StageTabs.h"
+#include "AnalyzerComponent.h"   // bandColour
 
 namespace
 {
+    // Bearbeiten im Vergleich: Griffe im Spektrum und Regler-Feld links neben dem Spektrum
+    constexpr float nodeHitRadius = 10.0f;   // Punkt anfassen
+    constexpr float edgeGrab = 5.0f;         // Range-Modus: Grenze anfassen
+    constexpr float rangeGrab = 18.0f;       // Range-Modus: Bereich nahe an seiner Gain-Linie anfassen
+    constexpr int editorHeight = 108;        // Regler-Feld (Titel, Beschriftung, Regler)
+
+    juce::RangedAudioParameter* bandParam (EQAudioProcessor& p, int stage, int slot, const char* suffix)
+    {
+        return p.apvts.getParameter (paramId (stage, slot, suffix));
+    }
+
+    void setParam (juce::RangedAudioParameter* p, float value)
+    {
+        if (p != nullptr)
+            p->setValueNotifyingHost (p->convertTo0to1 (value));
+    }
+
+    // Sidechain-Linie mit Signalrichtung: duenne Linie, darauf kleine Pfeile (Chevrons), die
+    // langsam von der Quelle zum Ziel wandern, und eine Pfeilspitze am Ziel
+    void drawFlowPath (juce::Graphics& g, const juce::Path& path, juce::Colour colour, bool active)
+    {
+        g.setColour (colour.withAlpha (active ? 0.6f : 0.35f));
+        g.strokePath (path, juce::PathStrokeType (1.4f));
+
+        const float length = path.getLength();
+
+        if (length < 4.0f)
+            return;
+
+        constexpr float spacing = 24.0f;
+        const float speed = active ? 60.0f : 30.0f;   // Pixel pro Sekunde
+        const float phase = std::fmod ((float) (juce::Time::getMillisecondCounterHiRes() * 0.001) * speed, spacing);
+
+        auto chevron = [&] (float d, float size, float thickness)
+        {
+            const auto p  = path.getPointAlongPath (d);
+            const auto p2 = path.getPointAlongPath (juce::jmin (length, d + 2.0f));
+            const auto p1 = path.getPointAlongPath (juce::jmax (0.0f, d - 2.0f));
+            const float angle = std::atan2 (p2.y - p1.y, p2.x - p1.x);
+
+            juce::Path c;
+            c.startNewSubPath (-size, -size * 0.8f);
+            c.lineTo (0.0f, 0.0f);
+            c.lineTo (-size, size * 0.8f);
+            c.applyTransform (juce::AffineTransform::rotation (angle).translated (p));
+            g.strokePath (c, juce::PathStrokeType (thickness, juce::PathStrokeType::curved, juce::PathStrokeType::rounded));
+        };
+
+        g.setColour (colour.withAlpha (active ? 1.0f : 0.75f));
+
+        for (float d = phase + 10.0f; d < length - 16.0f; d += spacing)
+            chevron (d, 4.0f, 1.8f);
+
+        // Pfeilspitze kurz vor dem Ziel-Punkt
+        const float tipD = juce::jmax (0.0f, length - 7.0f);
+        const auto tip  = path.getPointAlongPath (tipD);
+        const auto back = path.getPointAlongPath (juce::jmax (0.0f, tipD - 3.0f));
+        const float angle = std::atan2 (tip.y - back.y, tip.x - back.x);
+
+        juce::Path head;
+        head.addTriangle (0.0f, 0.0f, -10.0f, -5.5f, -10.0f, 5.5f);
+        head.applyTransform (juce::AffineTransform::rotation (angle).translated (tip));
+        g.fillPath (head);
+    }
+
+    juce::String slotName (int slot)
+    {
+        if (slot == lowCutSlot)  return "Low Cut";
+        if (slot == highCutSlot) return "High Cut";
+        return "B" + juce::String (slot + 1);
+    }
+
     constexpr float minFreq = 20.0f, maxFreq = 20000.0f;
     constexpr float specMinDb = -90.0f, specMaxDb = 0.0f;   // Spektrum (dBFS)
     constexpr float eqRangeDb = 24.0f;                       // EQ-Kurve: +-24 dB
@@ -61,6 +134,7 @@ public:
     Row (InstanceOverview& o, EQAudioProcessor& p, bool isOwn)
         : overview (o), processor (p), own (isOwn)
     {
+        setComponentID ("overviewRow");   // fuer die automatischen Tests
         visibleToggle.setTooltip ("Im Vergleich anzeigen / ausblenden");
         visibleToggle.onClick = [this]
         {
@@ -84,6 +158,23 @@ public:
         openButton.onClick = [this] { open(); };
         addAndMakeVisible (openButton);
 
+        // Regler fuer das ausgewaehlte Band (erscheinen erst nach Klick auf ein Band im Spektrum)
+        for (auto* k : { &freqKnob, &qKnob })
+        {
+            k->setSliderStyle (juce::Slider::RotaryHorizontalVerticalDrag);
+            k->setTextBoxStyle (juce::Slider::TextBoxBelow, false, 64, 16);
+            k->setColour (juce::Slider::rotarySliderOutlineColourId, juce::Colours::white.withAlpha (0.18f));
+            addChildComponent (*k);
+        }
+
+        copyFreqButton.setColour (juce::TextButton::textColourOffId, sidechainColour);
+        copyFreqButton.onClick = [this] { copySourceFreq(); };
+        addChildComponent (copyFreqButton);
+
+        closeEditButton.setTooltip ("Auswahl aufheben");
+        closeEditButton.onClick = [this] { selectBand (-1, -1); };
+        addChildComponent (closeEditButton);
+
         currentTap().addReader();
         spectrumDb.fill (specMinDb);
         eqDb.fill (0.0f);
@@ -95,6 +186,12 @@ public:
 
     ~Row() override
     {
+        if (overview.linkDrag.source == &processor)
+            overview.linkDrag = {};
+
+        endDrag();
+        freqAtt.reset();
+        qAtt.reset();
         currentTap().removeReader();
     }
 
@@ -121,7 +218,17 @@ public:
         trackColour = registry.getTrackColour (processor);
         hidden = registry.isHidden (processor);
         visibleToggle.setToggleState (! hidden, juce::dontSendNotification);
+
+        if (hidden)
+            selectBand (-1, -1);
+
         repaint();
+    }
+
+    // Mindesthoehe der Zeile (mit Regler-Feld hoeher), 0 = keine Vorgabe
+    int getMinHeight() const
+    {
+        return (selStage >= 0 && ! hidden) ? editorTop() + editorHeight + 8 : 0;
     }
 
     // Neue Daten holen (30x pro Sekunde, nur fuer sichtbare Zeilen)
@@ -140,9 +247,18 @@ public:
             if (viewStage >= n || n < 2)
                 setViewStage (-1);
 
+            // Regler-Feld rutscht mit den EQ-Knoepfen nach unten bzw. oben
+            resized();
+            overview.layoutRows();
             repaint();
         }
 
+        // Ausgewaehltes Band entfernt, EQ ausgeblendet usw.: Auswahl aufheben
+        if (selStage >= 0 && ! dragging
+            && (selStage >= n || ! stageVisible (selStage) || ! handlePos (selStage, selSlot, false).has_value()))
+            selectBand (-1, -1);
+
+        updateEditorState();
         updateSpectrum (fft);
         updateEqCurve();
         repaint (spectrumArea());
@@ -158,13 +274,198 @@ public:
             overview.onOpenInstance (processor);
     }
 
-    void mouseDoubleClick (const juce::MouseEvent&) override { open(); }
+    void mouseDoubleClick (const juce::MouseEvent& e) override
+    {
+        // Doppelklick auf ein Band soll nicht das Fenster umschalten
+        if (findHit (e.position).slot < 0)
+            open();
+    }
 
     void mouseDown (const juce::MouseEvent& e) override
     {
         for (int i = 0; i <= numShownStages; ++i)
+        {
             if (chipBounds (i).contains (e.getPosition()))
+            {
                 setViewStage (i - 1);
+                return;
+            }
+        }
+
+        if (hidden || ! spectrumArea().toFloat().expanded (4.0f).contains (e.position))
+            return;
+
+        const auto hit = findHit (e.position);
+
+        // Rechtsklick auf ein Band und ziehen: Sidechain von diesem Band (Quelle) zu einem anderen (Ziel)
+        if (e.mods.isPopupMenu())
+        {
+            if (hit.slot >= 0 && ! isCutSlot (hit.slot))
+            {
+                linkDragging = true;
+                linkHit = hit;
+                overview.linkDrag = { true, &processor, hit.stage, hit.slot, toHolder (e) };
+                overview.repaintLinks();
+            }
+
+            return;
+        }
+
+        // Klick auf eine freie Stelle hebt die Auswahl auf
+        if (hit.slot < 0)
+        {
+            selectBand (-1, -1);
+            return;
+        }
+
+        selectBand (hit.stage, hit.slot);
+
+        // Ziehen wie im normalen Fenster: Punkte frei (Cuts nur Frequenz), Bereiche nur Gain,
+        // Grenzen zwischen Bereichen nur Frequenz (nicht ueber die Nachbargrenzen hinaus)
+        drag = hit;
+        dragging = true;
+
+        if (hit.edge)
+        {
+            const auto ranges = getRanges (hit.stage);
+
+            for (size_t i = 0; i < ranges.size(); ++i)
+            {
+                if (ranges[i].slot != hit.slot)
+                    continue;
+
+                edgeLimitLo = i > 0 ? ranges[i - 1].lo : minFreq;
+                edgeLimitHi = ranges[i].hi;
+            }
+
+            dragFreq = true;
+            dragGain = false;
+        }
+        else
+        {
+            dragOffset = handlePos (hit.stage, hit.slot, false).value_or (e.position) - e.position;
+            dragFreq = ! (processor.isRangeMode (hit.stage) && ! isCutSlot (hit.slot));
+            dragGain = ! isCutSlot (hit.slot);
+        }
+
+        if (dragFreq)
+            if (auto* p = bandParam (processor, drag.stage, drag.slot, "freq"))
+                p->beginChangeGesture();
+
+        if (dragGain)
+            if (auto* p = bandParam (processor, drag.stage, drag.slot, "gain"))
+                p->beginChangeGesture();
+    }
+
+    void mouseDrag (const juce::MouseEvent& e) override
+    {
+        if (linkDragging)
+        {
+            overview.linkDrag.to = toHolder (e);
+            overview.repaintLinks();
+
+            // Am Rand der Liste automatisch weiterscrollen
+            const auto vpPos = e.getEventRelativeTo (&overview.viewport).getPosition();
+            overview.viewport.autoScroll (vpPos.x, vpPos.y, 30, 12);
+            return;
+        }
+
+        if (! dragging)
+            return;
+
+        if (drag.edge)
+        {
+            const float f = juce::jlimit (edgeLimitLo * 1.03f, edgeLimitHi / 1.03f, freqAtX (e.position.x));
+            setParam (bandParam (processor, drag.stage, drag.slot, "freq"), f);
+        }
+        else
+        {
+            const auto pos = e.position + dragOffset;
+
+            if (dragFreq)
+                setParam (bandParam (processor, drag.stage, drag.slot, "freq"), freqAtX (pos.x));
+
+            if (dragGain)
+            {
+                const auto area = spectrumArea().toFloat();
+                float db = juce::jmap (pos.y, area.getBottom() - 2.0f, area.getY() + 2.0f, -eqRangeDb, eqRangeDb);
+                db = std::round (db * 10.0f) / 10.0f;
+                setParam (bandParam (processor, drag.stage, drag.slot, "gain"), db);
+            }
+        }
+
+        repaint (spectrumArea());
+    }
+
+    void mouseUp (const juce::MouseEvent& e) override
+    {
+        if (linkDragging)
+        {
+            linkDragging = false;
+            overview.linkDrag.active = false;
+            overview.repaintLinks();
+
+            if (e.getDistanceFromDragStart() < 6)
+                showBandMenu (linkHit);   // nur geklickt: Menue des Bands
+            else
+                finishLinkDrag (toHolder (e));
+
+            return;
+        }
+
+        endDrag();
+        mouseMove (e);
+    }
+
+    // Ziel unter einem Punkt (Koordinaten von rowHolder): normales Band in irgendeiner Zeile
+    static bool findLinkTarget (InstanceOverview& o, juce::Point<float> holderPos, Row*& row, int& stage, int& slot)
+    {
+        for (auto& r : o.rows)
+        {
+            if (! r->getBounds().toFloat().contains (holderPos))
+                continue;
+
+            const auto hit = r->findHit (holderPos - r->getPosition().toFloat());
+
+            if (hit.slot < 0 || isCutSlot (hit.slot))
+                return false;
+
+            row = r.get();
+            stage = hit.stage;
+            slot = hit.slot;
+            return true;
+        }
+
+        return false;
+    }
+
+    void mouseMove (const juce::MouseEvent& e) override
+    {
+        const auto hit = hidden ? Hit {} : findHit (e.position);
+
+        if (hit.stage != hover.stage || hit.slot != hover.slot || hit.edge != hover.edge)
+        {
+            hover = hit;
+            repaint (spectrumArea());
+        }
+
+        if (hit.slot < 0)
+            setMouseCursor (juce::MouseCursor::NormalCursor);
+        else if (hit.edge || (isCutSlot (hit.slot)))
+            setMouseCursor (juce::MouseCursor::LeftRightResizeCursor);
+        else if (processor.isRangeMode (hit.stage))
+            setMouseCursor (juce::MouseCursor::UpDownResizeCursor);
+        else
+            setMouseCursor (juce::MouseCursor::DraggingHandCursor);
+    }
+
+    void mouseExit (const juce::MouseEvent&) override
+    {
+        if (hover.slot >= 0)
+        {
+            hover = {};
+            repaint (spectrumArea());
+        }
     }
 
     void resized() override
@@ -197,6 +498,26 @@ public:
         }
 
         sidechainButton.setVisible (! hidden);
+
+        // Regler-Feld: Titel mit "x", darunter Frequenz, Q und ggf. "Frequenz der Quelle"
+        const bool showEditor = selStage >= 0 && ! hidden;
+        freqKnob.setVisible (showEditor);
+        qKnob.setVisible (showEditor);
+        closeEditButton.setVisible (showEditor);
+
+        if (showEditor)
+        {
+            auto panel = editorBounds().reduced (4, 2);
+            auto title = panel.removeFromTop (18);
+            closeEditButton.setBounds (title.removeFromRight (20));
+            panel.removeFromTop (14);   // Beschriftung der Regler
+            freqKnob.setBounds (panel.removeFromLeft (70));
+            qKnob.setBounds (panel.removeFromLeft (70));
+            panel.removeFromLeft (6);
+            copyFreqButton.setBounds (panel.removeFromTop (26).withTrimmedTop (2));
+        }
+
+        updateEditorState();
     }
 
     void paint (juce::Graphics& g) override
@@ -281,22 +602,60 @@ public:
             }
         }
 
+        paintEditor (g);
         paintSpectrum (g, accent);
+        paintHandles (g);
         paintSidechainInfo (g);
     }
 
-    // Punkt eines Bands im Spektrum (Zeilen-Koordinaten): Frequenz und momentaner Gain
+    // Punkt eines Bands im Spektrum (Zeilen-Koordinaten) mit momentanem Gain (fuer die Sidechain-Linien)
     std::optional<juce::Point<float>> bandPoint (int stage, int band) const
     {
-        if (hidden || stage >= processor.getNumStages() || ! processor.isBandUsed (stage, band))
-            return std::nullopt;
-
-        const auto area = spectrumArea().toFloat();
-        const auto s = processor.getBandSettings (stage, band);
-        const float db = juce::jlimit (-eqRangeDb, eqRangeDb, s.gain + processor.getDynamicGainDb (stage, band));
-        const float x = area.getX() + freqToX (juce::jlimit (minFreq, maxFreq, s.freq), area.getWidth());
-        return juce::Point<float> (x, juce::jmap (db, -eqRangeDb, eqRangeDb, area.getBottom() - 2.0f, area.getY() + 2.0f));
+        return handlePos (stage, band, true);
     }
+
+    //--------------------------------------------------------------------------
+    // Band zum Bearbeiten auswaehlen (-1 = keins): Regler mit den Parametern der Instanz verbinden.
+    // Die Regler setzen die Parameter wie das Plugin-Fenster der Instanz (mit Host-Benachrichtigung).
+    void selectBand (int stage, int slot)
+    {
+        if (stage == selStage && slot == selSlot)
+            return;
+
+        freqAtt.reset();
+        qAtt.reset();
+        selStage = stage;
+        selSlot = slot;
+
+        if (selStage >= 0)
+        {
+            auto attach = [this] (juce::Slider& knob, const char* suffix, std::unique_ptr<juce::SliderParameterAttachment>& att)
+            {
+                if (auto* p = bandParam (processor, selStage, selSlot, suffix))
+                {
+                    att = std::make_unique<juce::SliderParameterAttachment> (*p, knob, nullptr);
+                    knob.setDoubleClickReturnValue (true, p->convertFrom0to1 (p->getDefaultValue()));
+                }
+            };
+
+            attach (freqKnob, "freq", freqAtt);
+            attach (qKnob, "q", qAtt);
+
+            const auto c = bandColour (selSlot);
+            for (auto* k : { &freqKnob, &qKnob })
+            {
+                k->setColour (juce::Slider::rotarySliderFillColourId, c);
+                k->setColour (juce::Slider::thumbColourId, c.brighter (0.3f));
+            }
+        }
+
+        resized();
+        overview.layoutRows();
+        repaint();
+    }
+
+    int getSelectedStage() const { return selStage; }
+    int getSelectedSlot() const { return selSlot; }
 
     //--------------------------------------------------------------------------
     // Sidechain-Menue: zuerst das Band dieser Instanz, das reagieren soll (Ziel),
@@ -441,6 +800,470 @@ public:
     }
 
 private:
+    // Angefasstes Band: stage/slot (-1 = nichts), edge = Grenze zwischen zwei Bereichen (Range-Modus)
+    struct Hit
+    {
+        int stage = -1, slot = -1;
+        bool edge = false;
+    };
+
+    // Range-Modus: Bereiche eines EQs von tief nach hoch
+    struct RangeSpan
+    {
+        int slot;
+        float lo, hi;     // sichtbare Grenzen (unterster/oberster bis 20 Hz/20 kHz)
+        bool lowest;      // unterster Bereich: keine verschiebbare untere Grenze
+        bool enabled;
+    };
+
+    std::vector<RangeSpan> getRanges (int stage) const
+    {
+        std::array<BandSettings, numSlots> settings;
+        processor.getStageSettings (stage, settings);
+
+        std::array<int, maxBands> order {};
+        const int n = sortRanges (settings, order);
+        std::vector<RangeSpan> result;
+
+        for (int i = 0; i < n; ++i)
+        {
+            const int slot = order[(size_t) i];
+            const auto& s = settings[(size_t) slot];
+            result.push_back ({ slot, s.rangeLo > 0.0f ? s.rangeLo : minFreq, s.rangeHi > 0.0f ? s.rangeHi : maxFreq,
+                                i == 0, processor.getBandSettings (stage, slot).on });
+        }
+
+        return result;
+    }
+
+    // Werden die Baender dieses EQs in der Zeile gezeigt? ("Alle" = alle EQs)
+    bool stageVisible (int stage) const
+    {
+        return stage >= 0 && stage < processor.getNumStages() && (viewStage < 0 || viewStage == stage);
+    }
+
+    float xAtFreq (float f) const
+    {
+        const auto area = spectrumArea().toFloat();
+        return area.getX() + freqToX (juce::jlimit (minFreq, maxFreq, f), area.getWidth());
+    }
+
+    float freqAtX (float x) const
+    {
+        const auto area = spectrumArea().toFloat();
+        const float rel = juce::jlimit (0.0f, 1.0f, (x - area.getX()) / juce::jmax (1.0f, area.getWidth()));
+        return minFreq * std::pow (maxFreq / minFreq, rel);
+    }
+
+    float yAtGain (float db) const
+    {
+        const auto area = spectrumArea().toFloat();
+        return juce::jmap (juce::jlimit (-eqRangeDb, eqRangeDb, db), -eqRangeDb, eqRangeDb, area.getBottom() - 2.0f, area.getY() + 2.0f);
+    }
+
+    // Griff eines Bands im Spektrum: Punkt (Node-Modus, Cuts auf der 0-dB-Linie) bzw. Mitte des
+    // Bereichs (Range-Modus). withDynamics: momentane Gain-Aenderung der Dynamik dazu.
+    std::optional<juce::Point<float>> handlePos (int stage, int slot, bool withDynamics) const
+    {
+        if (hidden || stage < 0 || stage >= processor.getNumStages() || slot < 0 || slot >= numSlots
+            || ! processor.isBandUsed (stage, slot))
+            return std::nullopt;
+
+        const auto s = processor.getBandSettings (stage, slot);
+
+        if (isCutSlot (slot))
+        {
+            if (! s.on)
+                return std::nullopt;   // ausgeschaltete Cuts haben keinen Griff
+
+            return juce::Point<float> (xAtFreq (s.freq), yAtGain (0.0f));
+        }
+
+        if (processor.isRangeMode (stage))
+        {
+            for (const auto& r : getRanges (stage))
+            {
+                if (r.slot != slot)
+                    continue;
+
+                const float x = 0.5f * (xAtFreq (r.lo) + xAtFreq (r.hi));
+                float db = r.enabled ? s.gain : 0.0f;
+
+                if (withDynamics && r.enabled)
+                    db += processor.getDynamicGainDb (stage, slot);
+
+                return juce::Point<float> (x, yAtGain (db));
+            }
+
+            return std::nullopt;
+        }
+
+        const float db = s.gain + (withDynamics ? processor.getDynamicGainDb (stage, slot) : 0.0f);
+        return juce::Point<float> (xAtFreq (s.freq), yAtGain (db));
+    }
+
+    // Was liegt unter der Maus? Zuerst Punkte, dann Grenzen, dann Bereiche (wie im Haupt-Analyzer)
+    Hit findHit (juce::Point<float> pos) const
+    {
+        const auto area = spectrumArea().toFloat();
+
+        if (hidden || ! area.expanded (4.0f).contains (pos))
+            return {};
+
+        const int n = processor.getNumStages();
+        Hit best;
+        float bestDistance = nodeHitRadius;
+
+        for (int k = 0; k < n; ++k)
+        {
+            if (! stageVisible (k))
+                continue;
+
+            for (int slot = 0; slot < numSlots; ++slot)
+            {
+                if (processor.isRangeMode (k) && ! isCutSlot (slot))
+                    continue;
+
+                if (const auto p = handlePos (k, slot, false))
+                {
+                    const float d = p->getDistanceFrom (pos);
+
+                    if (d <= bestDistance)
+                    {
+                        bestDistance = d;
+                        best = { k, slot, false };
+                    }
+                }
+            }
+        }
+
+        if (best.slot >= 0)
+            return best;
+
+        for (int k = 0; k < n; ++k)
+        {
+            if (! stageVisible (k) || ! processor.isRangeMode (k))
+                continue;
+
+            const auto ranges = getRanges (k);
+
+            for (const auto& r : ranges)
+                if (! r.lowest && std::abs (pos.x - xAtFreq (r.lo)) <= edgeGrab)
+                    return { k, r.slot, true };
+
+            for (const auto& r : ranges)
+            {
+                if (pos.x < xAtFreq (r.lo) || pos.x >= xAtFreq (r.hi))
+                    continue;
+
+                if (const auto h = handlePos (k, r.slot, false); h.has_value() && std::abs (pos.y - h->y) <= rangeGrab)
+                    return { k, r.slot, false };
+            }
+        }
+
+        return {};
+    }
+
+    juce::Point<float> toHolder (const juce::MouseEvent& e) const
+    {
+        return e.getEventRelativeTo (&overview.rowHolder).position;
+    }
+
+    // Rechtsklick-Ziehen beendet: Ziel-Band reagiert ab jetzt auf den Pegel des Quell-Bands
+    void finishLinkDrag (juce::Point<float> holderPos)
+    {
+        Row* targetRow = nullptr;
+        int stage = 0, slot = 0;
+
+        if (! findLinkTarget (overview, holderPos, targetRow, stage, slot))
+            return;
+
+        auto& target = targetRow->getProcessor();
+
+        if (&target == &processor && stage == linkHit.stage && slot == linkHit.slot)
+            return;   // auf sich selbst
+
+        target.connectSidechain (stage, slot, { InstanceRegistry::get().getUid (processor), linkHit.stage, linkHit.slot });
+        targetRow->selectBand (stage, slot);
+        targetRow->updateEditorState();
+        targetRow->repaint();
+    }
+
+    // Rechtsklick (ohne Ziehen) auf ein Band
+    void showBandMenu (Hit hit)
+    {
+        const auto uid = InstanceRegistry::get().getUid (processor);
+        const int stage = hit.stage, slot = hit.slot;
+        const auto link = processor.getSidechainLink (stage, slot);
+
+        juce::PopupMenu menu;
+        menu.addSectionHeader (shortBandName (processor, stage, slot, true));
+        menu.addItem ("Bearbeiten", [this, stage, slot] { selectBand (stage, slot); });
+
+        if (link.has_value())
+            menu.addItem ("Sidechain trennen (Quelle: " + linkSourceText (*link) + ")", [uid, stage, slot]
+            {
+                if (auto* t = InstanceRegistry::get().findByUid (uid))
+                    t->setSidechainLink (stage, slot, std::nullopt);
+            });
+
+        menu.addSeparator();
+        menu.addItem (juce::String::fromUTF8 ("Tipp: Rechtsklick halten und auf ein anderes Band ziehen = Sidechain (dieses Band ist die Quelle)"),
+                      false, false, nullptr);
+        menu.showMenuAsync (juce::PopupMenu::Options().withMousePosition());
+    }
+
+    void endDrag()
+    {
+        if (! dragging)
+            return;
+
+        if (dragFreq)
+            if (auto* p = bandParam (processor, drag.stage, drag.slot, "freq"))
+                p->endChangeGesture();
+
+        if (dragGain)
+            if (auto* p = bandParam (processor, drag.stage, drag.slot, "gain"))
+                p->endChangeGesture();
+
+        dragging = false;
+        dragFreq = dragGain = false;
+        drag = {};
+    }
+
+    // Sidechain-Quelle des ausgewaehlten Bands (nur normale Baender koennen Ziel sein)
+    std::optional<EQAudioProcessor::SidechainLink> selectedLink() const
+    {
+        if (selStage < 0 || isCutSlot (selSlot))
+            return std::nullopt;
+
+        return processor.getSidechainLink (selStage, selSlot);
+    }
+
+    EQAudioProcessor* linkSource (const EQAudioProcessor::SidechainLink& link) const
+    {
+        auto* src = InstanceRegistry::get().findByUid (link.sourceUid);
+
+        if (src == nullptr || link.sourceStage >= src->getNumStages() || ! src->isBandUsed (link.sourceStage, link.sourceBand))
+            return nullptr;
+
+        return src;
+    }
+
+    // Knopf "Frequenz der Quelle": Frequenz des Quell-Bands auf das ausgewaehlte Band kopieren
+    void copySourceFreq()
+    {
+        const auto link = selectedLink();
+
+        if (! link.has_value())
+            return;
+
+        if (auto* src = linkSource (*link))
+        {
+            const float f = src->getBandSettings (link->sourceStage, link->sourceBand).freq;
+
+            if (auto* p = bandParam (processor, selStage, selSlot, "freq"))
+            {
+                p->beginChangeGesture();
+                setParam (p, f);
+                p->endChangeGesture();
+            }
+        }
+    }
+
+    // Sichtbarkeit/Beschriftung im Regler-Feld (Sidechain kann sich jederzeit aendern)
+    void updateEditorState()
+    {
+        const bool showEditor = selStage >= 0 && ! hidden;
+        const auto link = showEditor ? selectedLink() : std::nullopt;
+        auto* src = link.has_value() ? linkSource (*link) : nullptr;
+
+        copyFreqButton.setVisible (link.has_value());
+        copyFreqButton.setEnabled (src != nullptr);
+
+        if (src != nullptr)
+        {
+            const float f = src->getBandSettings (link->sourceStage, link->sourceBand).freq;
+            copyFreqButton.setTooltip (juce::String::fromUTF8 ("Frequenz des Sidechain-Quell-Bands (")
+                                       + shortBandName (*src, link->sourceStage, link->sourceBand, true) + ", " + formatFreq (f)
+                                       + juce::String::fromUTF8 (") auf dieses Band \xc3\xbc" "bernehmen"));
+        }
+
+        // Q: bei Bereichen (Range-Modus) ohne Wirkung
+        const bool rangeBand = showEditor && processor.isRangeMode (selStage) && ! isCutSlot (selSlot);
+        qKnob.setEnabled (! rangeBand);
+    }
+
+    int editorTop() const { return numShownStages > 1 ? 126 : 104; }
+
+    juce::Rectangle<int> editorBounds() const
+    {
+        return { 38, editorTop(), listWidth - 46, editorHeight };
+    }
+
+    void paintEditor (juce::Graphics& g) const
+    {
+        if (selStage < 0 || hidden)
+            return;
+
+        const auto panel = editorBounds();
+        const auto c = bandColour (selSlot);
+
+        g.setColour (juce::Colours::black.withAlpha (0.3f));
+        g.fillRoundedRectangle (panel.toFloat(), 5.0f);
+        g.setColour (c.withAlpha (0.6f));
+        g.drawRoundedRectangle (panel.toFloat().reduced (0.5f), 5.0f, 1.0f);
+
+        auto inner = panel.reduced (4, 2);
+        auto title = inner.removeFromTop (18);
+        title.removeFromRight (22);
+
+        static const juce::StringArray types { "Peak", "Low Shelf", "High Shelf", "Low Cut", "High Cut" };
+        const auto s = processor.getBandSettings (selStage, selSlot);
+        const bool rangeBand = processor.isRangeMode (selStage) && ! isCutSlot (selSlot);
+
+        juce::String t;
+        if (processor.getNumStages() > 1)
+            t << stageName (selStage) << juce::String::fromUTF8 (" \xc2\xb7 ");
+        t << slotName (selSlot);
+        if (! isCutSlot (selSlot))
+            t << juce::String::fromUTF8 (" \xc2\xb7 ") << (rangeBand ? juce::String ("Bereich") : types[s.type]);
+        if (! rangeBand && ! isCutSlot (selSlot))
+            t << juce::String::fromUTF8 (" \xc2\xb7 ") << juce::String (s.gain, 1) << " dB";
+
+        g.setColour (c);
+        g.setFont (juce::FontOptions (12.5f, juce::Font::bold));
+        g.drawFittedText (t, title.withTrimmedLeft (2), juce::Justification::centredLeft, 1);
+
+        // Beschriftung ueber den Reglern
+        auto labels = inner.removeFromTop (14);
+        g.setColour (juce::Colours::white.withAlpha (0.7f));
+        g.setFont (juce::FontOptions (11.0f));
+        g.drawText (rangeBand ? "Frequenz (ab)" : "Frequenz", labels.removeFromLeft (70), juce::Justification::centred);
+        g.drawText (isCutSlot (selSlot) ? "Reso" : "Q", labels.removeFromLeft (70), juce::Justification::centred);
+
+        // Quelle der Sidechain unter dem Knopf
+        if (const auto link = selectedLink())
+        {
+            auto area = inner.withTrimmedLeft (146).withTrimmedTop (28);
+            juce::String info;
+
+            if (auto* src = linkSource (*link))
+                info << "Quelle: " << shortBandName (*src, link->sourceStage, link->sourceBand, true)
+                     << "\n" << formatFreq (src->getBandSettings (link->sourceStage, link->sourceBand).freq)
+                     << juce::String::fromUTF8 (" \xe2\x86\x92 ") << formatFreq (s.freq);
+            else
+                info << "Quelle nicht gefunden";
+
+            g.setColour (sidechainColour.withAlpha (0.85f));
+            g.setFont (juce::FontOptions (11.0f));
+            g.drawFittedText (info, area, juce::Justification::topLeft, 3);
+        }
+    }
+
+    // Griffe der Baender im Spektrum: Punkte, Bereiche (Range-Modus) und deren Grenzen
+    void paintHandles (juce::Graphics& g) const
+    {
+        const auto area = spectrumArea().toFloat();
+        const int n = processor.getNumStages();
+        juce::Graphics::ScopedSaveState save (g);
+        g.reduceClipRegion (spectrumArea().expanded (6));
+
+        auto isActive = [this] (int k, int slot, bool edge)
+        {
+            return (dragging && drag.stage == k && drag.slot == slot && drag.edge == edge)
+                || (hover.stage == k && hover.slot == slot && hover.edge == edge);
+        };
+
+        for (int k = 0; k < n; ++k)
+        {
+            if (! stageVisible (k))
+                continue;
+
+            const float stageAlpha = processor.isStageOn (k) ? 1.0f : 0.45f;
+
+            if (processor.isRangeMode (k))
+            {
+                for (const auto& r : getRanges (k))
+                {
+                    const auto c = bandColour (r.slot);
+                    const bool sel = (k == selStage && r.slot == selSlot);
+                    const float x0 = xAtFreq (r.lo), x1 = xAtFreq (r.hi);
+
+                    // Grenze (verschiebbar, ausser beim untersten Bereich)
+                    if (! r.lowest)
+                    {
+                        const bool act = isActive (k, r.slot, true);
+                        g.setColour (stageColour (k).withAlpha ((act ? 0.9f : 0.3f) * stageAlpha));
+                        g.drawLine (x0, area.getY() + 2.0f, x0, area.getBottom() - 2.0f, act ? 2.0f : 1.0f);
+                    }
+
+                    // Gain-Linie des Bereichs mit Griff in der Mitte
+                    if (const auto h = handlePos (k, r.slot, false))
+                    {
+                        const bool act = sel || isActive (k, r.slot, false);
+                        g.setColour (c.withAlpha ((r.enabled ? (act ? 0.8f : 0.45f) : 0.2f) * stageAlpha));
+                        g.drawLine (x0 + 3.0f, h->y, x1 - 3.0f, h->y, act ? 2.0f : 1.2f);
+
+                        const auto pill = juce::Rectangle<float> (act ? 22.0f : 18.0f, act ? 9.0f : 7.0f).withCentre (*h);
+                        g.setColour (c.withAlpha ((r.enabled ? 0.95f : 0.35f) * stageAlpha));
+                        g.fillRoundedRectangle (pill, pill.getHeight() * 0.5f);
+
+                        if (sel)
+                        {
+                            g.setColour (juce::Colours::white);
+                            g.drawRoundedRectangle (pill.expanded (2.0f), pill.getHeight() * 0.5f + 2.0f, 1.5f);
+                        }
+                    }
+                }
+            }
+
+            for (int slot = 0; slot < numSlots; ++slot)
+            {
+                if (processor.isRangeMode (k) && ! isCutSlot (slot))
+                    continue;
+
+                const auto p = handlePos (k, slot, false);
+
+                if (! p.has_value())
+                    continue;
+
+                const auto s = processor.getBandSettings (k, slot);
+                const auto c = bandColour (slot);
+                const bool sel = (k == selStage && slot == selSlot);
+                const bool act = isActive (k, slot, false);
+                const float r = sel ? 6.5f : (act ? 5.5f : 4.5f);
+
+                g.setColour (c.withAlpha ((s.on ? 0.95f : 0.3f) * stageAlpha));
+                g.fillEllipse (juce::Rectangle<float> (2.0f * r, 2.0f * r).withCentre (*p));
+
+                if (sel || act)
+                {
+                    g.setColour (juce::Colours::white.withAlpha (sel ? 1.0f : 0.6f));
+                    g.drawEllipse (juce::Rectangle<float> (2.0f * r + 4.0f, 2.0f * r + 4.0f).withCentre (*p), 1.5f);
+                }
+            }
+        }
+
+        // Name des ausgewaehlten Bands ueber dem Griff
+        if (selStage >= 0)
+        {
+            if (const auto p = handlePos (selStage, selSlot, false))
+            {
+                const auto s = processor.getBandSettings (selStage, selSlot);
+                const auto text = slotName (selSlot) + "  " + formatFreq (s.freq);
+                auto box = juce::Rectangle<float> (92.0f, 16.0f).withCentre (p->translated (0.0f, p->y < area.getY() + 26.0f ? 18.0f : -18.0f));
+                box = box.constrainedWithin (area);
+
+                g.setColour (juce::Colours::black.withAlpha (0.6f));
+                g.fillRoundedRectangle (box, 3.0f);
+                g.setColour (bandColour (selSlot));
+                g.setFont (juce::FontOptions (11.0f, juce::Font::bold));
+                g.drawText (text, box, juce::Justification::centred);
+            }
+        }
+    }
+
     // Liste der Sidechains oben links im Spektrum: als Ziel (reagiert auf ...) und als Quelle
     void paintSidechainInfo (juce::Graphics& g) const
     {
@@ -590,8 +1413,9 @@ private:
 
         for (int k = 0; k < n; ++k)
         {
+            // Kurve mit der momentanen LFO-Modulation (wie im Haupt-Analyzer)
             std::array<BandSettings, numSlots> settings;
-            processor.getStageSettings (k, settings);
+            processor.getModulatedStageSettings (k, settings);
 
             std::array<float, numSlots> dyn {};
             std::array<bool, numSlots> active {};
@@ -738,6 +1562,19 @@ private:
     juce::uint32 lastWritten = 0;
     int viewStage = -1;        // -1 = alle EQs zusammen
     int numShownStages = 1;
+
+    // Bearbeiten im Vergleich
+    int selStage = -1, selSlot = -1;          // ausgewaehltes Band (Regler-Feld)
+    juce::Slider freqKnob, qKnob;
+    std::unique_ptr<juce::SliderParameterAttachment> freqAtt, qAtt;
+    juce::TextButton copyFreqButton { juce::String::fromUTF8 ("\xe2\x97\x80 Freq. der Quelle") };
+    juce::TextButton closeEditButton { juce::String::fromUTF8 ("\xc3\x97") };
+
+    Hit hover, drag, linkHit;
+    bool dragging = false, dragFreq = false, dragGain = false;
+    bool linkDragging = false;
+    juce::Point<float> dragOffset;
+    float edgeLimitLo = minFreq, edgeLimitHi = maxFreq;
 };
 
 //==============================================================================
@@ -797,16 +1634,60 @@ public:
                     const float bulge = juce::jlimit (30.0f, 120.0f, std::abs (t.y - a.y) * 0.3f);
                     path.cubicTo (a.translated (bulge, (t.y - a.y) * 0.25f), t.translated (bulge, (a.y - t.y) * 0.25f), t);
 
-                    g.setColour (sidechainColour.withAlpha (active ? 0.95f : 0.55f));
-                    juce::Path dashed;
-                    const float dashes[] = { 6.0f, 4.0f };
-                    juce::PathStrokeType (1.6f).createDashedStroke (dashed, path, dashes, 2);
-                    g.fillPath (dashed);
+                    drawFlowPath (g, path, sidechainColour, active);
 
-                    // Quelle: Ring, Ziel: gefuellter Punkt (heller, wenn die Dynamik gerade arbeitet)
-                    g.drawEllipse (juce::Rectangle<float> (10.0f, 10.0f).withCentre (a), 2.0f);
-                    g.setColour (sidechainColour.withAlpha (active ? 1.0f : 0.6f));
-                    g.fillEllipse (juce::Rectangle<float> (active ? 11.0f : 9.0f, active ? 11.0f : 9.0f).withCentre (t));
+                    // Quelle: Ring, Ziel: Ring (heller, wenn die Dynamik gerade arbeitet)
+                    g.setColour (sidechainColour.withAlpha (active ? 0.95f : 0.6f));
+                    g.drawEllipse (juce::Rectangle<float> (13.0f, 13.0f).withCentre (a), 2.0f);
+                    g.drawEllipse (juce::Rectangle<float> (active ? 15.0f : 13.0f, active ? 15.0f : 13.0f).withCentre (t), 2.0f);
+                }
+            }
+        }
+
+        // Rechtsklick-Ziehen: Linie von der Quelle zur Maus, moegliches Ziel markiert
+        const auto& ld = overview.linkDrag;
+
+        if (ld.active)
+        {
+            if (auto* sourceRow = findRow (ld.source))
+            {
+                if (const auto ps = sourceRow->bandPoint (ld.stage, ld.slot))
+                {
+                    const auto a = *ps + sourceRow->getPosition().toFloat();
+                    auto t = ld.to;
+
+                    Row* targetRow = nullptr;
+                    int stage = 0, slot = 0;
+                    const bool valid = Row::findLinkTarget (overview, ld.to, targetRow, stage, slot)
+                                       && ! (targetRow == sourceRow && stage == ld.stage && slot == ld.slot);
+
+                    if (valid)
+                        if (const auto pt = targetRow->bandPoint (stage, slot))
+                            t = *pt + targetRow->getPosition().toFloat();
+
+                    juce::Path path;
+                    path.startNewSubPath (a);
+                    path.lineTo (t);
+                    drawFlowPath (g, path, sidechainColour, true);
+
+                    g.setColour (sidechainColour);
+                    g.drawEllipse (juce::Rectangle<float> (13.0f, 13.0f).withCentre (a), 2.0f);
+
+                    if (valid)
+                    {
+                        g.fillEllipse (juce::Rectangle<float> (10.0f, 10.0f).withCentre (t));
+                        g.drawEllipse (juce::Rectangle<float> (20.0f, 20.0f).withCentre (t), 1.5f);
+
+                        const auto text = juce::String::fromUTF8 ("Sidechain: ") + shortBandName (*ld.source, ld.stage, ld.slot, true)
+                                        + juce::String::fromUTF8 (" \xe2\x96\xb6 ") + shortBandName (targetRow->getProcessor(), stage, slot, true);
+                        auto box = juce::Rectangle<float> (260.0f, 18.0f).withPosition (t.translated (14.0f, -26.0f));
+                        box = box.constrainedWithin (getLocalBounds().toFloat());
+                        g.setColour (juce::Colours::black.withAlpha (0.75f));
+                        g.fillRoundedRectangle (box, 3.0f);
+                        g.setColour (sidechainColour);
+                        g.setFont (juce::FontOptions (11.5f, juce::Font::bold));
+                        g.drawText (text, box.reduced (6.0f, 0.0f), juce::Justification::centredLeft, true);
+                    }
                 }
             }
         }
@@ -907,6 +1788,12 @@ void InstanceOverview::rebuildRows (const EQAudioProcessor* excluded)
     repaint();
 }
 
+void InstanceOverview::repaintLinks()
+{
+    if (linkLayer != nullptr)
+        linkLayer->repaint();
+}
+
 void InstanceOverview::timerCallback()
 {
     for (auto& r : rows)
@@ -945,7 +1832,8 @@ void InstanceOverview::layoutRows()
     int y = 0;
     for (auto& r : rows)
     {
-        const int h = r->isHiddenRow() ? hiddenRowHeight : visibleHeight;
+        // Zeilen mit Regler-Feld brauchen etwas mehr Platz
+        const int h = r->isHiddenRow() ? hiddenRowHeight : juce::jmax (visibleHeight, r->getMinHeight());
         r->setBounds (0, y, width, h);
         y += h;
     }
@@ -976,6 +1864,8 @@ void InstanceOverview::paint (juce::Graphics& g)
     }
 
     g.drawText ("Instanz", juce::Rectangle<int> (vp.getX() + 10, vp.getY() - 18, 200, 16), juce::Justification::centredLeft);
-    g.drawText (juce::String::fromUTF8 ("Spektrum nach dem EQ  \xc2\xb7  wei\xc3\x9f" "e Linie = EQ-Kurve (\xc2\xb1" "24 dB)  \xc2\xb7  farbig = einzelne EQs  \xc2\xb7  orange = Sidechain"),
-                juce::Rectangle<int> (vp.getRight() - 700, vp.getY() - 48, 690, 18), juce::Justification::centredRight);
+    g.drawText (juce::String::fromUTF8 ("Spektrum nach dem EQ  \xc2\xb7  wei\xc3\x9f" "e Linie = EQ-Kurve (\xc2\xb1" "24 dB)  \xc2\xb7  farbig = einzelne EQs  \xc2\xb7  orange = Sidechain (Pfeile: Quelle \xe2\x86\x92 Ziel)"),
+                juce::Rectangle<int> (vp.getX() + listWidth, vp.getY() - 48, vp.getWidth() - listWidth - 10, 18), juce::Justification::centredRight);
+    g.drawText (juce::String::fromUTF8 ("Band anklicken = Regler  \xc2\xb7  ziehen = bearbeiten  \xc2\xb7  Rechtsklick ziehen = Sidechain"),
+                juce::Rectangle<int> (vp.getX() + listWidth, vp.getY() - 34, vp.getWidth() - listWidth - 10, 14), juce::Justification::centredRight);
 }

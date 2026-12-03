@@ -5,6 +5,7 @@
 #include "InstanceBar.h"
 #include "InstanceOverview.h"
 #include "StageTabs.h"
+#include "LfoPanel.h"
 #include <array>
 #include <functional>
 #include <memory>
@@ -45,6 +46,8 @@ private:
         juce::TextButton removeButton;     // "x": Band entfernen (nicht bei Low/High Cut)
         juce::TextButton spectralButton;   // Spectral-Modus der Dynamik an/aus
         juce::TextButton smoothButton;     // Range-Modus: weicher Uebergang zu den Nachbarbereichen
+        juce::TextButton lfoButton;        // LFO-Modulation des Bands (oeffnet das ModPanel)
+        std::unique_ptr<ModRingOverlay> modRings;   // Ringe um modulierte Regler
         juce::ComboBox typeBox;
         juce::Slider freq, slope, gain, q, thresh, range, attack, release;   // gain = Fader, slope = Filterordnung
         juce::Label freqLabel, slopeLabel, gainLabel, qLabel, threshLabel, rangeLabel, attackLabel, releaseLabel;
@@ -76,6 +79,10 @@ private:
     std::array<int, maxBands> columnOrder {};
     void applyMode();          // Node-/Range-Modus: passende Bedienelemente zeigen
     void updateRangeEdges();   // Range-Modus: unterster Bereich hat keine einstellbare Grenze
+    void toggleModPanel (int slot);
+    void closeModPanel();
+    void positionModPanel();
+    void updateLfoButton (int slot);
 
     EQAudioProcessor& audioProcessor;
     const int stage;
@@ -94,6 +101,9 @@ private:
 
     juce::Slider outGain;
     juce::Label outGainLabel;
+
+    LfoPanel lfoPanel;                    // LFOs der Instanz (rechts unter Output)
+    std::unique_ptr<ModPanel> modPanel;   // Zuweisung LFO -> Band (bei Bedarf geoeffnet)
 
     // Attachments zuletzt deklarieren, damit sie vor den Bedienelementen zerstoert werden
     std::unique_ptr<SliderAttachment> outGainAtt;

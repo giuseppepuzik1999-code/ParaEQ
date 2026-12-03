@@ -16,3 +16,4 @@ target_link_libraries(ParaEQTests PRIVATE
     juce::juce_recommended_config_flags)
 
 add_test(NAME ParaEQTests COMMAND ParaEQTests)
+

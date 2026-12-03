@@ -5,7 +5,7 @@ gebaut mit JUCE 8.
 
 ![ParaEQ](docs/screenshot.png)
 
-**Was er kann (Version 0.11.0):**
+**Was er kann (Version 0.12.0):**
 
 - **Mehrere EQs in Reihe** (bis zu 4) in einer Plugin-Instanz: Reiter oben über dem Analyzer
   („EQ 1“, „EQ 2“ …). Klick auf einen Reiter zeigt diesen EQ, „+ EQ“ hängt einen neuen an (startet
@@ -68,6 +68,33 @@ gebaut mit JUCE 8.
   Grenzen: rechnet die DAW die Kick-Spur nach der Bass-Spur, kommt der Pegel einen Audio-Puffer
   später an (bei 512 Samples ca. 11 ms). Gebridgte Instanzen bzw. eigene Prozesse gehen nicht.
   Ein Band mit Sidechain läuft ohne Spectral-Modus.
+  Schneller geht es direkt im Spektrum: **Rechtsklick auf ein Band halten und auf ein Band einer
+  anderen Instanz (oder eines anderen EQs) ziehen**. Gezogen wird von der Quelle zum Ziel, also von
+  der Kick zum Bass. Die orange Linie zeigt mit wandernden Pfeilen, in welche Richtung das Signal
+  läuft (Quelle → Ziel). Rechtsklick ohne Ziehen: Menü mit „Sidechain trennen“.
+- **Bänder im Vergleich bearbeiten**: Bänder per Drag and Drop im Spektrum verschieben wie im
+  normalen Fenster (Punkte frei, Low/High Cut nur die Frequenz, im Range-Modus Bereiche im Gain und
+  die Grenzen dazwischen seitlich). Ein Klick auf ein Band zeigt links neben dem Spektrum die
+  Regler **Frequenz** und **Q** (Doppelklick = Standardwert, Wert auch eintippbar). Hat das Band eine
+  Sidechain-Quelle, übernimmt **„Freq. der Quelle“** die Frequenz des Quell-Bands (z. B. 60 Hz von
+  der Kick). Klick auf eine freie Stelle oder „×“ hebt die Auswahl auf.
+
+  ![Vergleich bearbeiten](docs/screenshot_vergleich_bearbeiten.png)
+
+- **LFO-Modulation**: 4 LFOs pro Instanz (rechts unter „Output“, Reiter „1 2 3 4“). Wellenformen
+  Sinus, Dreieck, Säge auf/ab, Rechteck, Sample & Hold, Zufall weich. Geschwindigkeit wahlweise
+  **frei in Hz** (0,02–30 Hz) oder mit **„Sync“ im Tempo der DAW** (8 Takte bis 1/64, auch
+  punktiert „.“ und Triolen „T“; läuft die DAW, sitzt der LFO fest im Taktraster). „Phase“
+  verschiebt den Startpunkt. Auf ein Band legen: Knopf **„LFO“** in der Band-Spalte (neben
+  „Spectral“, bei Low/High Cut unter „Reso“) → LFO wählen und pro Ziel die Tiefe einstellen:
+  Freq, Gain, Q, Thresh, Range (Low/High Cut: Freq, Reso). Die Tiefe ist in % des Reglerwegs,
+  negativ = gegenläufig. Die Regler selbst bleiben stehen (Automation bleibt unberührt), um
+  jeden modulierten Regler läuft ein farbiger Ring mit dem Bereich und der momentanen Position;
+  im Analyzer bewegt sich die Kurve mit (eingestellte Kurve gestrichelt) und ein Ring in der
+  LFO-Farbe zeigt, wo der Punkt gerade ist. Range per LFO wirkt auch, wenn Range auf „Off“ steht. Auch im Vergleich bewegen sich
+  die Kurven mit der Modulation.
+
+  ![LFO-Modulation](docs/screenshot_lfo.png)
 
 ---
 

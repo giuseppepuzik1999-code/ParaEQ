@@ -9,7 +9,7 @@ namespace
 }
 
 EditorContent::EditorContent (EQAudioProcessor& p, int stageIndex)
-    : audioProcessor (p), stage (stageIndex), analyzer (p, stageIndex)
+    : audioProcessor (p), stage (stageIndex), analyzer (p, stageIndex), lfoPanel (p)
 {
     addAndMakeVisible (analyzer);
     analyzer.onBandSelected = [this] (int band) { selectBand (band); };
@@ -39,18 +39,21 @@ EditorContent::EditorContent (EQAudioProcessor& p, int stageIndex)
     setupKnob (*this, outGain, outGainLabel, "Output");
     outGainAtt = std::make_unique<SliderAttachment> (audioProcessor.apvts, ParamIDs::outGain, outGain);
 
+    addAndMakeVisible (lfoPanel);
+
     rangeView = audioProcessor.isRangeMode (stage);
     selectedBand = audioProcessor.isBandUsed (stage, 0) ? 0 : lowCutSlot;
     analyzer.setSelectedBand (selectedBand);
 
     setSize (baseWidth, baseHeight);
     layoutBands();
-    startTimerHz (15);
+    startTimerHz (30);   // fluessige Anzeige der LFO-Modulation an den Reglern
 }
 
 EditorContent::~EditorContent()
 {
     stopTimer();
+    modPanel.reset();
 }
 
 void EditorContent::setupBand (int i)
@@ -168,11 +171,85 @@ void EditorContent::setupBand (int i)
     b.slope.onValueChange = [this, i] { updateBandEnablement (i); };
     updateBandEnablement (i);
 
+    // LFO-Modulation: Knopf oeffnet die Zuweisung, Ringe zeigen die Modulation an den Reglern
+    b.lfoButton.setButtonText ("LFO");
+    b.lfoButton.setTooltip ("LFO-Modulation: einen LFO auf dieses Band legen und Freq, Gain, Q, Threshold "
+                            "oder Range damit bewegen");
+    b.lfoButton.onClick = [this, i] { toggleModPanel (i); };
+    parent.addAndMakeVisible (b.lfoButton);
+
+    b.modRings = std::make_unique<ModRingOverlay> (audioProcessor, stage, i);
+    b.modRings->sliders = { &b.freq, cut ? nullptr : &b.gain, &b.q, cut ? nullptr : &b.thresh, cut ? nullptr : &b.range };
+    parent.addAndMakeVisible (*b.modRings);
+    updateLfoButton (i);
+
     for (juce::Component* c : std::initializer_list<juce::Component*> {
              &b.onButton, &b.spectralButton, &b.smoothButton, &b.typeBox, &b.freq, &b.slope, &b.gain, &b.q, &b.thresh, &b.range,
              &b.attack, &b.release, &b.freqLabel, &b.slopeLabel, &b.gainLabel, &b.qLabel, &b.threshLabel, &b.rangeLabel,
-             &b.attackLabel, &b.releaseLabel })
+             &b.attackLabel, &b.releaseLabel, &b.lfoButton })
         registerForSelection (*c, i);
+}
+
+void EditorContent::updateLfoButton (int slot)
+{
+    auto& button = bands[(size_t) slot].lfoButton;
+    const auto mod = audioProcessor.getBandMod (stage, slot);
+    const bool open = modPanel != nullptr && modPanel->getSlot() == slot;
+    const auto text = mod.isActive() ? lfoName (mod.lfo) : juce::String ("LFO");
+
+    if (button.getButtonText() != text)
+        button.setButtonText (text);
+
+    const auto colour = mod.isActive() ? lfoColour (mod.lfo) : juce::Colours::white.withAlpha (0.7f);
+    button.setColour (juce::TextButton::textColourOffId, colour);
+    button.setColour (juce::TextButton::buttonColourId, open ? colour.withAlpha (0.3f)
+                                                              : getLookAndFeel().findColour (juce::TextButton::buttonColourId));
+}
+
+void EditorContent::toggleModPanel (int slot)
+{
+    const bool same = modPanel != nullptr && modPanel->getSlot() == slot;
+    closeModPanel();
+
+    if (same)
+        return;
+
+    selectBand (slot);
+    modPanel = std::make_unique<ModPanel> (audioProcessor, stage, slot, rangeView && ! isCutSlot (slot));
+    // SafePointer ausserhalb des Lambdas anlegen (MSVC kann "this" im inneren Init-Capture nicht umwandeln)
+    juce::Component::SafePointer<EditorContent> safe (this);
+    modPanel->onClose = [safe]
+    {
+        juce::MessageManager::callAsync ([safe] { if (safe != nullptr) safe->closeModPanel(); });
+    };
+    addAndMakeVisible (*modPanel);
+    positionModPanel();
+    updateLfoButton (slot);
+}
+
+void EditorContent::closeModPanel()
+{
+    if (modPanel == nullptr)
+        return;
+
+    const int slot = modPanel->getSlot();
+    modPanel.reset();
+    updateLfoButton (slot);
+}
+
+void EditorContent::positionModPanel()
+{
+    if (modPanel == nullptr)
+        return;
+
+    // Ueber dem LFO-Knopf des Bands (liegt im Bandbereich, der Analyzer bleibt frei)
+    auto& button = bands[(size_t) modPanel->getSlot()].lfoButton;
+    const auto b = getLocalArea (&button, button.getLocalBounds());
+    const int w = ModPanel::panelWidth, h = modPanel->getPreferredHeight();
+    const int x = juce::jlimit (10, getWidth() - w - 10, b.getCentreX() - w / 2);
+    const int y = juce::jlimit (analyzer.getBottom() + 4, getHeight() - h - 4, b.getY() - h - 6);
+    modPanel->setBounds (x, y, w, h);
+    modPanel->toFront (false);
 }
 
 void EditorContent::syncTypeBox (int band)
@@ -288,6 +365,19 @@ void EditorContent::timerCallback()
 
     if (rangeView)
         updateRangeEdges();
+
+    for (int b = 0; b < numSlots; ++b)
+    {
+        if (! isCutSlot (b) && ! usedState[(size_t) b])
+            continue;
+
+        updateLfoButton (b);
+        bands[(size_t) b].modRings->refresh();
+    }
+
+    // Band mit offenem LFO-Fenster wurde entfernt
+    if (modPanel != nullptr && ! audioProcessor.isBandUsed (stage, modPanel->getSlot()))
+        closeModPanel();
 }
 
 std::array<int, maxBands> EditorContent::computeColumnOrder() const
@@ -510,6 +600,10 @@ void EditorContent::layoutColumn (int i, juce::Rectangle<int> colArea)
         layoutCell (col.removeFromTop (96), b.slopeLabel, b.slope);
         col.removeFromTop (8);
         layoutCell (col.removeFromTop (96), b.qLabel, b.q);
+        col.removeFromTop (10);
+        b.lfoButton.setBounds (col.removeFromTop (22).reduced (14, 0));
+        b.modRings->setBounds (colArea);
+        b.modRings->toFront (false);
         return;
     }
 
@@ -539,7 +633,13 @@ void EditorContent::layoutColumn (int i, juce::Rectangle<int> colArea)
 
     // Umschalter fuer den Spectral-Modus direkt ueber Thresh/Range
     col.removeFromBottom (4);
-    b.spectralButton.setBounds (col.removeFromBottom (20).reduced (8, 0));
+    {
+        // Spectral und LFO nebeneinander
+        auto buttonRow = col.removeFromBottom (20).reduced (6, 0);
+        b.lfoButton.setBounds (buttonRow.removeFromRight (46));
+        buttonRow.removeFromRight (4);
+        b.spectralButton.setBounds (buttonRow);
+    }
     col.removeFromBottom (4);
 
     // Gain-Fader nimmt die ganze restliche Hoehe ein, Q steht daneben
@@ -553,6 +653,9 @@ void EditorContent::layoutColumn (int i, juce::Rectangle<int> colArea)
     subRow.removeFromLeft (8);   // leicht eingerueckt
     layoutSmallCell (subRow.removeFromLeft (subRow.getWidth() / 2), b.attackLabel, b.attack);
     layoutSmallCell (subRow, b.releaseLabel, b.release);
+
+    b.modRings->setBounds (colArea);
+    b.modRings->toFront (false);
 }
 
 void EditorContent::layoutBands()
@@ -574,7 +677,7 @@ void EditorContent::layoutBands()
         for (juce::Component* c : std::initializer_list<juce::Component*> {
                  &ui.onButton, &ui.removeButton, &ui.spectralButton, &ui.smoothButton, &ui.typeBox, &ui.freq, &ui.slope, &ui.gain, &ui.q, &ui.thresh,
                  &ui.range, &ui.attack, &ui.release, &ui.freqLabel, &ui.slopeLabel, &ui.gainLabel, &ui.qLabel,
-                 &ui.threshLabel, &ui.rangeLabel, &ui.attackLabel, &ui.releaseLabel })
+                 &ui.threshLabel, &ui.rangeLabel, &ui.attackLabel, &ui.releaseLabel, &ui.lfoButton, ui.modRings.get() })
             c->setVisible (used);
 
         if (! used)
@@ -611,6 +714,7 @@ void EditorContent::layoutBands()
     }
 
     strip.repaint();
+    positionModPanel();
 }
 
 void EditorContent::resized()
@@ -626,7 +730,12 @@ void EditorContent::resized()
 
     rightPanel.removeFromTop (54);   // auf Hoehe der Freq-Regler
     outGainLabel.setBounds (rightPanel.removeFromTop (18));
-    outGain.setBounds (rightPanel.removeFromTop (130));
+    outGain.setBounds (rightPanel.removeFromTop (110));
+
+    // LFOs darunter
+    rightPanel.removeFromTop (10);
+    lfoPanel.setBounds (rightPanel.withWidth (rightPanel.getWidth() + 8).translated (-4, 0)
+                                  .withHeight (juce::jmin (rightPanel.getHeight(), 276)));
 
     // Feste Filter links und rechts, dazwischen die Baender
     layoutColumn (lowCutSlot,  area.removeFromLeft (cutColumnWidth).reduced (2, 0));

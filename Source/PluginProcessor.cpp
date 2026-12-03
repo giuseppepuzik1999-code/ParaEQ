@@ -283,6 +283,143 @@ void computeStageFilters (const std::array<BandSettings, numSlots>& settings,
 }
 
 //==============================================================================
+void assignRangeBounds (std::array<BandSettings, numSlots>& settings)
+{
+    std::array<int, maxBands> order {};
+    const int n = sortRanges (settings, order);
+
+    for (int p = 0; p < n; ++p)
+    {
+        auto& s = settings[(size_t) order[(size_t) p]];
+        const auto* below = p > 0     ? &settings[(size_t) order[(size_t) p - 1]] : nullptr;
+        const auto* above = p < n - 1 ? &settings[(size_t) order[(size_t) p + 1]] : nullptr;
+
+        s.rangeLo  = below != nullptr ? s.freq : 0.0f;
+        s.rangeHi  = above != nullptr ? above->freq : 0.0f;
+        s.smoothLo = below != nullptr && (s.smooth || below->smooth);
+        s.smoothHi = above != nullptr && (s.smooth || above->smooth);
+    }
+}
+
+//==============================================================================
+namespace
+{
+    // Reproduzierbarer Zufallswert (-1..+1) fuer eine Periode: gleiche Periode = gleicher Wert,
+    // dadurch laeuft Sample & Hold mit Tempo-Sync bei jedem Abspielen gleich
+    float hashRandom (juce::int64 cycle, int seed)
+    {
+        auto x = (juce::uint32) (cycle & 0xffffffff) ^ ((juce::uint32) seed * 0x9e3779b9u);
+        x ^= x >> 16; x *= 0x7feb352du;
+        x ^= x >> 15; x *= 0x846ca68bu;
+        x ^= x >> 16;
+        return (float) ((double) x / 4294967295.0 * 2.0 - 1.0);
+    }
+}
+
+float lfoShapeValue (int shape, double cycles, int seed)
+{
+    const double whole = std::floor (cycles);
+    const float p = (float) (cycles - whole);   // Phase 0..1
+
+    switch (shape)
+    {
+        case lfoTriangle:   return p < 0.25f ? 4.0f * p : (p < 0.75f ? 2.0f - 4.0f * p : 4.0f * p - 4.0f);
+        case lfoSawUp:      return 2.0f * p - 1.0f;
+        case lfoSawDown:    return 1.0f - 2.0f * p;
+        case lfoSquare:     return p < 0.5f ? 1.0f : -1.0f;
+        case lfoSampleHold: return hashRandom ((juce::int64) whole, seed);
+        case lfoRandom:
+        {
+            const float a = hashRandom ((juce::int64) whole, seed);
+            const float b = hashRandom ((juce::int64) whole + 1, seed);
+            const float t = 0.5f - 0.5f * std::cos (juce::MathConstants<float>::pi * p);
+            return a + (b - a) * t;
+        }
+        case lfoSine:
+        default:            return std::sin (juce::MathConstants<float>::twoPi * p);
+    }
+}
+
+const juce::NormalisableRange<float>& modTargetRange (int target)
+{
+    // Gleiche Bereiche wie die Parameter in createLayout (die benutzen diese Funktion)
+    static const juce::NormalisableRange<float> freq (20.0f, 20000.0f, 0.01f, 0.3f);
+    static const juce::NormalisableRange<float> gain (-18.0f, 18.0f, 0.1f);
+    static const juce::NormalisableRange<float> q (0.1f, 10.0f, 0.01f, 0.5f);
+    static const juce::NormalisableRange<float> thresh (Dynamics::minThreshDb, Dynamics::maxThreshDb, 0.1f);
+    static const juce::NormalisableRange<float> range (-Dynamics::maxRangeDb, Dynamics::maxRangeDb, 0.1f, Dynamics::rangeSkew, true);
+
+    switch (target)
+    {
+        case modGain:   return gain;
+        case modQ:      return q;
+        case modThresh: return thresh;
+        case modRange:  return range;
+        case modFreq:
+        default:        return freq;
+    }
+}
+
+void applyModulation (std::array<BandSettings, numSlots>& settings, const std::array<BandMod, numSlots>& mods,
+                      const std::array<float, numLfos>& lfoValues)
+{
+    bool freqModulated = false;
+
+    // Range-Modus: Reihenfolge der Bereiche vor der Modulation (die Grenzen duerfen sich durch
+    // den LFO nicht ueberholen, sonst wechseln die Filter mitten im Klang ihre Aufgabe)
+    const bool rangeMode = settings[0].rangeMode;
+    std::array<int, maxBands> order {};
+    std::array<float, maxBands> baseFreq {};
+    const int numRanges = rangeMode ? sortRanges (settings, order) : 0;
+
+    for (int p = 0; p < numRanges; ++p)
+        baseFreq[(size_t) p] = settings[(size_t) order[(size_t) p]].freq;
+
+    for (int b = 0; b < numSlots; ++b)
+    {
+        const auto& m = mods[(size_t) b];
+        auto& s = settings[(size_t) b];
+
+        if (! s.on || ! m.isActive())
+            continue;
+
+        const float lfo = lfoValues[(size_t) juce::jlimit (0, numLfos - 1, m.lfo)];
+
+        for (int t = 0; t < numModTargets; ++t)
+        {
+            if (! m.modulates (t) || ! slotHasModTarget (b, t))
+                continue;
+
+            float* value = t == modFreq   ? &s.freq
+                         : t == modGain   ? &s.gain
+                         : t == modQ      ? &s.q
+                         : t == modThresh ? &s.thresh
+                                          : &s.range;
+
+            const auto& range = modTargetRange (t);
+            const float norm = juce::jlimit (0.0f, 1.0f, range.convertTo0to1 (*value) + m.depth[(size_t) t] * lfo);
+            *value = range.convertFrom0to1 (norm);
+            freqModulated = freqModulated || t == modFreq;
+        }
+    }
+
+    // Range-Modus: Grenze bleibt zwischen den (eingestellten) Grenzen der Nachbarn, danach
+    // gelten die verschobenen Grenzen auch fuer die Nachbarbereiche
+    if (freqModulated && rangeMode)
+    {
+        for (int p = 1; p < numRanges; ++p)
+        {
+            auto& f = settings[(size_t) order[(size_t) p]].freq;
+            const float lo = baseFreq[(size_t) p - 1] * 1.02f;
+            const float hi = p + 1 < numRanges ? baseFreq[(size_t) p + 1] / 1.02f : 20000.0f;
+            f = lo < hi ? juce::jlimit (lo, hi, f) : baseFreq[(size_t) p];
+        }
+
+        assignRangeBounds (settings);
+    }
+}
+
+//==============================================================================
 EQAudioProcessor::EQAudioProcessor()
     : AudioProcessor (BusesProperties()
                           .withInput  ("Input",  juce::AudioChannelSet::stereo(), true)
@@ -318,6 +455,12 @@ EQAudioProcessor::EQAudioProcessor()
                 p.spectral = apvts.getRawParameterValue (paramId (k, b, "spectral"));
                 p.smooth = apvts.getRawParameterValue (paramId (k, b, "smooth"));
             }
+
+            p.lfo = apvts.getRawParameterValue (modSourceId (k, b));
+
+            for (int t = 0; t < numModTargets; ++t)
+                if (slotHasModTarget (b, t))
+                    p.depth[(size_t) t] = apvts.getRawParameterValue (modDepthId (k, b, t));
 
             st.levelDisplay[(size_t) b].store (-100.0f);   // noch kein Signal erkannt
         }
@@ -357,6 +500,16 @@ EQAudioProcessor::EQAudioProcessor()
     rtaPreParam    = apvts.getRawParameterValue (ParamIDs::rtaPre);
     rtaPostParam   = apvts.getRawParameterValue (ParamIDs::rtaPost);
     eqCountParam   = apvts.getRawParameterValue (ParamIDs::eqCount);
+
+    for (int l = 0; l < numLfos; ++l)
+    {
+        auto& lp = lfoParams[(size_t) l];
+        lp.shape = apvts.getRawParameterValue (lfoParamId (l, "shape"));
+        lp.rate  = apvts.getRawParameterValue (lfoParamId (l, "rate"));
+        lp.sync  = apvts.getRawParameterValue (lfoParamId (l, "sync"));
+        lp.div   = apvts.getRawParameterValue (lfoParamId (l, "div"));
+        lp.phase = apvts.getRawParameterValue (lfoParamId (l, "phase"));
+    }
 
     InstanceRegistry::get().add (*this);   // fuer das Instanzen-Menue
     sidechainBus = InstanceRegistry::get().getBus (*this);
@@ -411,14 +564,14 @@ juce::AudioProcessorValueTreeState::ParameterLayout EQAudioProcessor::createLayo
             layout.add (std::make_unique<AudioParameterFloat> (
                 ParameterID { paramId (k, b, "freq"), 1 },
                 name + " Freq",
-                NormalisableRange<float> (20.0f, 20000.0f, 0.01f, 0.3f),
+                modTargetRange (modFreq),
                 defaultFreqForBand (b),
                 freqAttributes));
 
             layout.add (std::make_unique<AudioParameterFloat> (
                 ParameterID { paramId (k, b, "gain"), 1 },
                 name + " Gain",
-                NormalisableRange<float> (-18.0f, 18.0f, 0.1f),
+                modTargetRange (modGain),
                 0.0f,
                 AudioParameterFloatAttributes()
                     .withLabel ("dB")
@@ -427,7 +580,7 @@ juce::AudioProcessorValueTreeState::ParameterLayout EQAudioProcessor::createLayo
             layout.add (std::make_unique<AudioParameterFloat> (
                 ParameterID { paramId (k, b, "q"), 1 },
                 name + " Q",
-                NormalisableRange<float> (0.1f, 10.0f, 0.01f, 0.5f),
+                modTargetRange (modQ),
                 defaultType == typePeak ? 1.0f : flatCutQ,
                 qAttributes));
 
@@ -436,7 +589,7 @@ juce::AudioProcessorValueTreeState::ParameterLayout EQAudioProcessor::createLayo
             layout.add (std::make_unique<AudioParameterFloat> (
                 ParameterID { paramId (k, b, "thresh"), 1 },
                 name + " Threshold",
-                NormalisableRange<float> (Dynamics::minThreshDb, Dynamics::maxThreshDb, 0.1f),
+                modTargetRange (modThresh),
                 0.0f,
                 AudioParameterFloatAttributes()
                     .withLabel ("dB")
@@ -445,7 +598,7 @@ juce::AudioProcessorValueTreeState::ParameterLayout EQAudioProcessor::createLayo
             layout.add (std::make_unique<AudioParameterFloat> (
                 ParameterID { paramId (k, b, "range"), 1 },
                 name + " Range",
-                NormalisableRange<float> (-Dynamics::maxRangeDb, Dynamics::maxRangeDb, 0.1f, Dynamics::rangeSkew, true),
+                modTargetRange (modRange),
                 0.0f,
                 AudioParameterFloatAttributes()
                     .withLabel ("dB")
@@ -489,6 +642,8 @@ juce::AudioProcessorValueTreeState::ParameterLayout EQAudioProcessor::createLayo
             // Range-Modus: weicher Uebergang zu den Nachbarbereichen
             layout.add (std::make_unique<AudioParameterBool> (
                 ParameterID { paramId (k, b, "smooth"), 1 }, name + " Smooth", false));
+
+            addModParameters (layout, k, b, name);
         }
 
         // Feste Filter: Low Cut (Hochpass) und High Cut (Tiefpass). Die Startfrequenzen (20 Hz / 20 kHz)
@@ -508,7 +663,7 @@ juce::AudioProcessorValueTreeState::ParameterLayout EQAudioProcessor::createLayo
             layout.add (std::make_unique<AudioParameterFloat> (
                 ParameterID { paramId (k, slot, "freq"), 1 },
                 name + " Freq",
-                NormalisableRange<float> (20.0f, 20000.0f, 0.01f, 0.3f),
+                modTargetRange (modFreq),
                 low ? 20.0f : 20000.0f,
                 freqAttributes));
 
@@ -516,9 +671,11 @@ juce::AudioProcessorValueTreeState::ParameterLayout EQAudioProcessor::createLayo
             layout.add (std::make_unique<AudioParameterFloat> (
                 ParameterID { paramId (k, slot, "q"), 1 },
                 name + " Reso",
-                NormalisableRange<float> (0.1f, 10.0f, 0.01f, 0.5f),
+                modTargetRange (modQ),
                 flatCutQ,
                 qAttributes));
+
+            addModParameters (layout, k, slot, name);
         }
     }
 
@@ -542,7 +699,76 @@ juce::AudioProcessorValueTreeState::ParameterLayout EQAudioProcessor::createLayo
     layout.add (std::make_unique<AudioParameterBool> (
         ParameterID { ParamIDs::viewLinear, 1 }, "Linear Frequency View", false));
 
+    // LFOs (gemeinsam fuer alle EQs der Instanz)
+    for (int l = 0; l < numLfos; ++l)
+    {
+        const String name = lfoName (l);
+
+        layout.add (std::make_unique<AudioParameterChoice> (
+            ParameterID { lfoParamId (l, "shape"), 1 }, name + " Shape", lfoShapeNames(), lfoSine));
+
+        NormalisableRange<float> rateRange (LfoLimits::minRateHz, LfoLimits::maxRateHz, 0.001f);
+        rateRange.setSkewForCentre (1.0f);
+
+        layout.add (std::make_unique<AudioParameterFloat> (
+            ParameterID { lfoParamId (l, "rate"), 1 }, name + " Rate", rateRange, 1.0f,
+            AudioParameterFloatAttributes()
+                .withLabel ("Hz")
+                .withStringFromValueFunction ([] (float v, int)
+                {
+                    return String (v, v < 1.0f ? 2 : (v < 10.0f ? 2 : 1)) + " Hz";
+                })));
+
+        // Tempo-Sync: Geschwindigkeit als Notenwert, laeuft im Takt der DAW mit
+        layout.add (std::make_unique<AudioParameterBool> (
+            ParameterID { lfoParamId (l, "sync"), 1 }, name + " Sync", false));
+
+        layout.add (std::make_unique<AudioParameterChoice> (
+            ParameterID { lfoParamId (l, "div"), 1 }, name + " Division", lfoDivisionNames(), defaultLfoDivision));
+
+        layout.add (std::make_unique<AudioParameterFloat> (
+            ParameterID { lfoParamId (l, "phase"), 1 }, name + " Phase",
+            NormalisableRange<float> (0.0f, 360.0f, 1.0f), 0.0f,
+            AudioParameterFloatAttributes()
+                .withLabel (juce::String::fromUTF8 ("\xc2\xb0"))
+                .withStringFromValueFunction ([] (float v, int) { return String (roundToInt (v)) + juce::String::fromUTF8 ("\xc2\xb0"); })));
+    }
+
     return layout;
+}
+
+void EQAudioProcessor::addModParameters (juce::AudioProcessorValueTreeState::ParameterLayout& layout,
+                                         int stage, int slot, const juce::String& name)
+{
+    using namespace juce;
+
+    // Quelle der Modulation: aus oder einer der LFOs
+    StringArray sources { "Aus" };
+    for (int l = 0; l < numLfos; ++l)
+        sources.add (lfoName (l));
+
+    layout.add (std::make_unique<AudioParameterChoice> (
+        ParameterID { modSourceId (stage, slot), 1 }, name + " LFO", sources, 0));
+
+    // Tiefe pro Ziel in Prozent des Reglerwegs (+-100 % = ueber den ganzen Bereich)
+    static const char* targetNames[] { "Freq", "Gain", "Q", "Thresh", "Range" };
+
+    for (int t = 0; t < numModTargets; ++t)
+    {
+        if (! slotHasModTarget (slot, t))
+            continue;
+
+        layout.add (std::make_unique<AudioParameterFloat> (
+            ParameterID { modDepthId (stage, slot, t), 1 },
+            name + " LFO > " + (isCutSlot (slot) && t == modQ ? "Reso" : targetNames[t]),
+            NormalisableRange<float> (-100.0f, 100.0f, 0.1f), 0.0f,
+            AudioParameterFloatAttributes()
+                .withLabel ("%")
+                .withStringFromValueFunction ([] (float v, int)
+                {
+                    return (v > 0.05f ? "+" : "") + String (v, std::abs (v) < 10.0f ? 1 : 0) + " %";
+                })));
+    }
 }
 
 //==============================================================================
@@ -607,23 +833,8 @@ void EQAudioProcessor::getStageSettings (int stage, std::array<BandSettings, num
         }
     }
 
-    if (! rangeMode)
-        return;
-
-    std::array<int, maxBands> order {};
-    const int n = sortRanges (result, order);
-
-    for (int p = 0; p < n; ++p)
-    {
-        auto& s = result[(size_t) order[(size_t) p]];
-        const auto* below = p > 0     ? &result[(size_t) order[(size_t) p - 1]] : nullptr;
-        const auto* above = p < n - 1 ? &result[(size_t) order[(size_t) p + 1]] : nullptr;
-
-        s.rangeLo  = below != nullptr ? s.freq : 0.0f;
-        s.rangeHi  = above != nullptr ? above->freq : 0.0f;
-        s.smoothLo = below != nullptr && (s.smooth || below->smooth);
-        s.smoothHi = above != nullptr && (s.smooth || above->smooth);
-    }
+    if (rangeMode)
+        assignRangeBounds (result);
 }
 
 void EQAudioProcessor::resetStageParams (int stage)
@@ -948,9 +1159,7 @@ void EQAudioProcessor::readSidechainKeys (Stage& st, int numSamples)
         st.publishKey[(size_t) b] = sidechainBus != nullptr && sidechainBus->key (st.index, b).isRequested (blockNowMs);
 
         // Als Ziel: Pegel der Quelle fuer diesen Block holen
-        const auto& s = st.lastState[(size_t) b];
-
-        if (! (s.on && s.externalKey && hasDynamics (s)))
+        if (! (st.modState[(size_t) b].externalKey && modulatesDynamics (st, b)))
             continue;
 
         auto& peaks = st.extPeaks[(size_t) b];
@@ -991,6 +1200,9 @@ void EQAudioProcessor::prepareToPlay (double sampleRate, int samplesPerBlock)
 {
     currentSampleRate = sampleRate;
     monoScratch.assign ((size_t) juce::jmax (1, samplesPerBlock), 0.0f);
+
+    for (auto& sub : lfoSub)
+        sub.assign ((size_t) (juce::jmax (1, samplesPerBlock) / Dynamics::blockSize + 2), 0.0f);
     lastOutGain = juce::Decibels::decibelsToGain (outGainParam->load());
 
     const int numStages = getNumStages();
@@ -1033,6 +1245,201 @@ bool EQAudioProcessor::isSpectralProcessingActive() const
             return true;
 
     return false;
+}
+
+//==============================================================================
+BandMod EQAudioProcessor::readBandMod (const Stage& st, int slot) const
+{
+    const auto& p = st.params[(size_t) slot];
+    BandMod m;
+
+    // Ausgeschaltete oder entfernte Baender werden nicht moduliert
+    if (p.on->load (std::memory_order_relaxed) < 0.5f || (p.used != nullptr && p.used->load (std::memory_order_relaxed) < 0.5f))
+        return m;
+
+    m.lfo = juce::roundToInt (p.lfo->load (std::memory_order_relaxed)) - 1;
+
+    if (m.lfo < 0 || m.lfo >= numLfos)
+    {
+        m.lfo = -1;
+        return m;
+    }
+
+    for (int t = 0; t < numModTargets; ++t)
+        if (auto* d = p.depth[(size_t) t])
+            m.depth[(size_t) t] = d->load (std::memory_order_relaxed) * 0.01f;
+
+    return m;
+}
+
+BandMod EQAudioProcessor::getBandMod (int stage, int slot) const
+{
+    return readBandMod (*stages[(size_t) juce::jlimit (0, maxEqStages - 1, stage)], slot);
+}
+
+float EQAudioProcessor::getLfoValue (int lfo) const
+{
+    return lfoValueDisplay[(size_t) juce::jlimit (0, numLfos - 1, lfo)].load (std::memory_order_relaxed);
+}
+
+float EQAudioProcessor::getLfoPhase (int lfo) const
+{
+    return lfoPhaseDisplay[(size_t) juce::jlimit (0, numLfos - 1, lfo)].load (std::memory_order_relaxed);
+}
+
+bool EQAudioProcessor::isLfoUsed (int lfo) const
+{
+    for (int k = 0; k < getNumStages(); ++k)
+        for (int b = 0; b < numSlots; ++b)
+            if (const auto m = getBandMod (k, b); m.lfo == lfo && m.isActive())
+                return true;
+
+    return false;
+}
+
+bool EQAudioProcessor::getModulatedStageSettings (int stage, std::array<BandSettings, numSlots>& result) const
+{
+    getStageSettings (stage, result);
+
+    std::array<BandMod, numSlots> mods;
+    bool any = false;
+
+    for (int b = 0; b < numSlots; ++b)
+    {
+        mods[(size_t) b] = getBandMod (stage, b);
+        any = any || mods[(size_t) b].isActive();
+    }
+
+    if (! any)
+        return false;
+
+    std::array<float, numLfos> values {};
+    for (int l = 0; l < numLfos; ++l)
+        values[(size_t) l] = getLfoValue (l);
+
+    applyModulation (result, mods, values);
+    return true;
+}
+
+bool EQAudioProcessor::modulatesDynamics (const Stage& st, int slot) const
+{
+    // Dynamik rechnen, wenn Range eingestellt ist oder Range per LFO moduliert wird
+    const auto& base = st.lastState[(size_t) slot];
+    const auto& s = st.modState[(size_t) slot];
+
+    return s.on && ! isCutType (s.type) && ! s.spectral
+        && (hasDynamics (base) || st.mods[(size_t) slot].modulates (modRange));
+}
+
+void EQAudioProcessor::updateLfos (int numSamples)
+{
+    // Tempo und Position der DAW (ohne DAW, z. B. Standalone: 120 BPM, laeuft frei)
+    double bpm = 120.0, ppq = 0.0, barQuarters = 4.0;
+    bool synced = false;
+
+    if (auto* playHead = getPlayHead())
+    {
+        if (const auto pos = playHead->getPosition())
+        {
+            if (const auto b = pos->getBpm())
+                bpm = juce::jlimit (10.0, 999.0, *b);
+
+            if (const auto sig = pos->getTimeSignature())
+                barQuarters = 4.0 * (double) juce::jmax (1, sig->numerator) / (double) juce::jmax (1, sig->denominator);
+
+            if (const auto p = pos->getPpqPosition(); p.hasValue() && pos->getIsPlaying())
+            {
+                ppq = *p;
+                synced = true;
+            }
+        }
+    }
+
+    const int bs = Dynamics::blockSize;
+    const int numSub = (numSamples + bs - 1) / bs;
+    const float smooth = 1.0f - (float) std::exp (-(double) bs / (LfoLimits::smoothingMs * 0.001 * currentSampleRate));
+    constexpr double wrap = 1048576.0;   // Phase klein halten (Genauigkeit), Zufallsfolge wiederholt sich danach
+
+    for (int l = 0; l < numLfos; ++l)
+    {
+        const auto& lp = lfoParams[(size_t) l];
+        const int shape = juce::jlimit (0, numLfoShapes - 1, juce::roundToInt (lp.shape->load (std::memory_order_relaxed)));
+        const double offset = (double) lp.phase->load (std::memory_order_relaxed) / 360.0;
+        double inc = 0.0;
+
+        if (lp.sync->load (std::memory_order_relaxed) > 0.5f)
+        {
+            const auto& d = lfoDivisions[(size_t) juce::jlimit (0, numLfoDivisions - 1,
+                                                                juce::roundToInt (lp.div->load (std::memory_order_relaxed)))];
+            const double quarters = d.bars ? d.amount * barQuarters : d.amount;
+            inc = bpm / 60.0 / currentSampleRate / quarters;
+
+            // Laeuft die DAW, sitzt der LFO fest im Taktraster (Periode beginnt auf dem Taktanfang)
+            if (synced)
+                lfoPhase[(size_t) l] = std::fmod (ppq / quarters, wrap);
+        }
+        else
+        {
+            inc = (double) juce::jlimit (LfoLimits::minRateHz, LfoLimits::maxRateHz, lp.rate->load (std::memory_order_relaxed))
+                / currentSampleRate;
+        }
+
+        const double start = lfoPhase[(size_t) l] + offset;
+        auto& sub = lfoSub[(size_t) l];
+        auto& value = lfoSmoothed[(size_t) l];
+
+        for (int j = 0; j < numSub; ++j)
+        {
+            const double pos = start + inc * ((double) (j * bs) + 0.5 * bs);
+            value += (lfoShapeValue (shape, pos, l + 1) - value) * smooth;
+
+            if (j < (int) sub.size())
+                sub[(size_t) j] = value;
+        }
+
+        lfoPhase[(size_t) l] = std::fmod (lfoPhase[(size_t) l] + inc * numSamples, wrap);
+
+        const double end = start + inc * numSamples;
+        lfoValueDisplay[(size_t) l].store (value, std::memory_order_relaxed);
+        lfoPhaseDisplay[(size_t) l].store ((float) (end - std::floor (end)), std::memory_order_relaxed);
+    }
+}
+
+void EQAudioProcessor::updateModulation (Stage& st, int subBlock, std::array<bool, numSlots>& changed)
+{
+    // Modulierte Einstellungen fuer diesen Abschnitt; Baender, deren Werte sich gegenueber den
+    // zuletzt gerechneten Filtern geaendert haben, werden markiert
+    st.modState = st.lastState;
+
+    if (st.anyMod)
+    {
+        std::array<float, numLfos> values {};
+
+        for (int l = 0; l < numLfos; ++l)
+        {
+            const auto& sub = lfoSub[(size_t) l];
+            values[(size_t) l] = sub.empty() ? 0.0f : sub[(size_t) juce::jmin (subBlock, (int) sub.size() - 1)];
+        }
+
+        applyModulation (st.modState, st.mods, values);
+    }
+
+    for (int b = 0; b < numSlots; ++b)
+    {
+        const auto& s = st.modState[(size_t) b];
+        auto& last = st.coeffState[(size_t) b];
+        changed[(size_t) b] = s.on && ! (s == last);
+
+        if (! changed[(size_t) b])
+            continue;
+
+        // Pegelerkennung folgt Freq/Q bzw. den Bereichsgrenzen
+        if (! juce::exactlyEqual (s.freq, last.freq) || ! juce::exactlyEqual (s.q, last.q)
+            || ! juce::exactlyEqual (s.rangeLo, last.rangeLo) || ! juce::exactlyEqual (s.rangeHi, last.rangeHi))
+            makeSidechainCoeffs (s, currentSampleRate, st.sidechainCoeffs[(size_t) b], st.sidechainCoeffs2[(size_t) b]);
+
+        last = s;
+    }
 }
 
 void EQAudioProcessor::updateLatency()
@@ -1158,9 +1565,14 @@ void EQAudioProcessor::updateFilters (int stage)
         st.releaseCoeff[(size_t) b] = (float) std::exp (-1.0 / (juce::jmax (0.01f, s.release) * 0.001 * currentSampleRate));
     }
 
-    // Im Range-Modus haengen die Filter aller Bereiche voneinander ab -> immer alle neu
+    // Im Range-Modus haengen die Filter aller Bereiche voneinander ab -> immer alle neu.
+    // (Modulierte Baender rechnet processStage gleich im ersten Abschnitt mit dem LFO neu.)
     if (anyChanged)
+    {
+        st.modState = st.lastState;
+        st.coeffState = st.lastState;
         computeStageFilters (st.lastState, st.appliedDynDb, currentSampleRate, st.bandStages);
+    }
 }
 
 void EQAudioProcessor::pushToAnalyzer (const juce::AudioBuffer<float>& buffer, SampleFifo& fifo)
@@ -1188,6 +1600,46 @@ void EQAudioProcessor::pushToAnalyzer (const juce::AudioBuffer<float>& buffer, S
 
 void EQAudioProcessor::processStage (Stage& st, float* const* channelData, int numChannels, int numSamples)
 {
+    // LFO-Modulation: Zuordnung fuer diesen Block lesen. Auch im ersten Block nach dem
+    // Abschalten noch rechnen, damit die Filter auf die eingestellten Werte zurueckgehen.
+    st.anyMod = false;
+
+    for (int b = 0; b < numSlots; ++b)
+    {
+        st.mods[(size_t) b] = readBandMod (st, b);
+        st.anyMod = st.anyMod || st.mods[(size_t) b].isActive();
+    }
+
+    if (st.anyMod)
+        st.wasModulated = true;
+
+    const bool runMod = st.wasModulated;
+    std::array<bool, numSlots> modChanged {};
+
+    // Neue Koeffizienten hoechstens alle Dynamics::blockSize Samples (auch bei sehr kleinen
+    // Audio-Bloecken), sonst koennen schnell veraenderte Filter instabil werden
+    auto modulationDue = [&st, runMod] { return runMod && st.modCountdown <= 0; };
+
+    auto runModulation = [this, &st, &modChanged] (int subBlock)
+    {
+        updateModulation (st, subBlock, modChanged);
+        st.modCountdown += Dynamics::blockSize;
+
+        if (! st.anyMod)
+            st.wasModulated = false;   // Filter sind wieder auf den eingestellten Werten
+    };
+
+    if (modulationDue())
+    {
+        runModulation (0);
+
+        // Spectral-Baender: Form und Threshold einmal pro Block nachfuehren
+        for (int b = 0; b < numSlots; ++b)
+            if (st.mods[(size_t) b].isActive() && isSpectralBand (st.lastState[(size_t) b]))
+                st.spectral->setBand (b, st.modState[(size_t) b],
+                                      hasDynamics (st.lastState[(size_t) b]) || st.mods[(size_t) b].modulates (modRange));
+    }
+
     // Spectral-Modus: zuerst die Dynamik pro Frequenz (Erkennung am Eingang dieses EQs),
     // danach wie gewohnt die Filter mit dem statischen Gain
     if (st.spectralActive.load (std::memory_order_relaxed))
@@ -1215,15 +1667,27 @@ void EQAudioProcessor::processStage (Stage& st, float* const* channelData, int n
         const int len = juce::jmin (Dynamics::blockSize, numSamples - start);
         bool rangeDirty = false;
 
+        if (start > 0 && modulationDue())
+            runModulation (start / Dynamics::blockSize);
+
         for (size_t b = 0; b < (size_t) numSlots; ++b)
         {
-            const auto& s = st.lastState[b];
+            const auto& s = st.modState[b];
 
             if (! s.on)
                 continue;
 
-            const bool dynamic = hasDynamics (s) && ! s.spectral;
+            const bool dynamic = modulatesDynamics (st, (int) b);
             const bool publish = b < (size_t) maxBands && st.publishKey[b] && ! isCutType (s.type);
+
+            // Nur vom LFO geaenderte Baender ohne Dynamik: Filter mit den neuen Werten
+            if (runMod && modChanged[b] && ! dynamic)
+            {
+                if (st.rangeMode)
+                    rangeDirty = true;
+                else
+                    computeBandStages (s, currentSampleRate, st.bandStages[b], st.appliedDynDb[b]);
+            }
 
             if (dynamic || publish)
             {
@@ -1275,7 +1739,8 @@ void EQAudioProcessor::processStage (Stage& st, float* const* channelData, int n
                 const float dynDb   = dynamicGainForLevel (s, levelDb);
 
                 // Koeffizienten nur neu berechnen, wenn sich die Gain-Aenderung merklich aendert
-                if (std::abs (dynDb - st.appliedDynDb[b]) > 0.01f)
+                // (oder der LFO das Band veraendert hat)
+                if (std::abs (dynDb - st.appliedDynDb[b]) > 0.01f || (runMod && modChanged[b]))
                 {
                     st.appliedDynDb[b] = dynDb;
 
@@ -1291,7 +1756,10 @@ void EQAudioProcessor::processStage (Stage& st, float* const* channelData, int n
         }
 
         if (rangeDirty)
-            computeStageFilters (st.lastState, st.appliedDynDb, currentSampleRate, st.bandStages);
+            computeStageFilters (st.modState, st.appliedDynDb, currentSampleRate, st.bandStages);
+
+        modChanged.fill (false);
+        st.modCountdown = juce::jmax (-Dynamics::blockSize, st.modCountdown - len);
 
         // Filtern
         for (int ch = 0; ch < numChannels; ++ch)
@@ -1300,7 +1768,7 @@ void EQAudioProcessor::processStage (Stage& st, float* const* channelData, int n
 
             for (size_t b = 0; b < (size_t) numSlots; ++b)
             {
-                if (! st.lastState[b].on)
+                if (! st.modState[b].on)
                     continue;
 
                 const auto& bs = st.bandStages[b];
@@ -1345,6 +1813,7 @@ void EQAudioProcessor::processBlock (juce::AudioBuffer<float>& buffer, juce::Mid
     }
 
     updateLatency();
+    updateLfos (buffer.getNumSamples());
 
     // Ausgeblendete Kurven werden gar nicht erst in den FIFO geschrieben
     const bool rtaPreOn  = rtaPreParam->load()  > 0.5f;

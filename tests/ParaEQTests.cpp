@@ -5,12 +5,39 @@
 #include "PluginProcessor.h"
 #include "PluginEditor.h"
 #include "InstanceRegistry.h"
+#include "InstanceOverview.h"
 #include <juce_gui_basics/juce_gui_basics.h>
 #include <iostream>
 #include <complex>
 
 namespace
 {
+
+    // Maus-Ereignis an eine Komponente schicken (Position in deren Koordinaten)
+    enum class MouseStep { down, drag, up };
+
+    void sendMouse (juce::Component& c, MouseStep step, juce::Point<float> pos, juce::Point<float> downPos, bool right = false)
+    {
+        const auto mods = right ? juce::ModifierKeys::rightButtonModifier : juce::ModifierKeys::leftButtonModifier;
+        const auto now = juce::Time::getCurrentTime();
+        const juce::MouseEvent e (juce::Desktop::getInstance().getMainMouseSource(), pos, mods, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f,
+                                  &c, &c, now, downPos, now, 1, step != MouseStep::down && pos != downPos);
+
+        if (step == MouseStep::down)      c.mouseDown (e);
+        else if (step == MouseStep::drag) c.mouseDrag (e);
+        else                              c.mouseUp (e);
+    }
+
+    void findComponents (juce::Component& parent, const std::function<bool (juce::Component&)>& match, std::vector<juce::Component*>& result)
+    {
+        for (auto* child : parent.getChildren())
+        {
+            if (match (*child))
+                result.push_back (child);
+
+            findComponents (*child, match, result);
+        }
+    }
     void setParam (EQAudioProcessor& proc, const juce::String& id, float value)
     {
         auto* p = proc.apvts.getParameter (id);
@@ -136,6 +163,85 @@ namespace
         setParam (proc, paramId (3, "range"), -12.0f);
         setParam (proc, paramId (3, "spectral"), spectralMode ? 1.0f : 0.0f);
     }
+
+    // Einfache DAW-Position fuer Tempo-Sync-Tests
+    struct TestPlayHead : public juce::AudioPlayHead
+    {
+        double bpm = 120.0, ppq = 0.0;
+        bool playing = true;
+
+        juce::Optional<PositionInfo> getPosition() const override
+        {
+            PositionInfo info;
+            info.setBpm (bpm);
+            info.setPpqPosition (ppq);
+            info.setIsPlaying (playing);
+            info.setTimeSignature (TimeSignature { 4, 4 });
+            return info;
+        }
+    };
+
+    // Sinus durch den Prozessor schicken, Ausgang (Kanal 0) zurueckgeben
+    std::vector<float> runSine (EQAudioProcessor& proc, float freqHz, double seconds, float amplitude = 0.25f,
+                                double sampleRate = 48000.0, int blockSize = 512, TestPlayHead* playHead = nullptr)
+    {
+        const int numChannels = proc.getTotalNumOutputChannels();
+        proc.setPlayHead (playHead);
+        proc.setRateAndBufferSizeDetails (sampleRate, blockSize);
+        proc.prepareToPlay (sampleRate, blockSize);
+
+        juce::AudioBuffer<float> buffer (numChannels, blockSize);
+        juce::MidiBuffer midi;
+        const int total = (int) (sampleRate * seconds);
+        const double inc = juce::MathConstants<double>::twoPi * freqHz / sampleRate;
+        double phase = 0.0;
+        std::vector<float> out;
+
+        for (int start = 0; start < total; start += blockSize)
+        {
+            const int n = juce::jmin (blockSize, total - start);
+            buffer.setSize (numChannels, n, false, false, true);
+
+            for (int i = 0; i < n; ++i)
+            {
+                const float x = amplitude * (float) std::sin (phase);
+                phase += inc;
+                for (int ch = 0; ch < numChannels; ++ch)
+                    buffer.setSample (ch, i, x);
+            }
+
+            proc.processBlock (buffer, midi);
+
+            if (playHead != nullptr)
+                playHead->ppq += (double) n / sampleRate * playHead->bpm / 60.0;
+
+            for (int i = 0; i < n; ++i)
+                out.push_back (buffer.getSample (0, i));
+        }
+
+        proc.setPlayHead (nullptr);
+        return out;
+    }
+
+    // Pegel (dB relativ zur Amplitude) in 10-ms-Fenstern ab "from" Samples: kleinster und groesster Wert
+    std::pair<float, float> levelSpreadDb (const std::vector<float>& y, size_t from, float amplitude, double sampleRate = 48000.0)
+    {
+        const size_t win = (size_t) (sampleRate * 0.01);
+        float lo = 1000.0f, hi = -1000.0f;
+
+        for (size_t s = from; s + win <= y.size(); s += win)
+        {
+            double sum = 0.0;
+            for (size_t i = s; i < s + win; ++i)
+                sum += (double) y[i] * y[i];
+
+            const float db = (float) (10.0 * std::log10 (sum / (double) win / (0.5 * amplitude * amplitude) + 1e-20));
+            lo = juce::jmin (lo, db);
+            hi = juce::jmax (hi, db);
+        }
+
+        return { lo, hi };
+    }
 }
 
 //==============================================================================
@@ -148,13 +254,15 @@ public:
     {
         beginTest ("Grundeinstellung laesst ein 1-kHz-Signal unveraendert durch");
         {
-            EQAudioProcessor proc;
+            auto procOwner = std::make_unique<EQAudioProcessor>();   // auf dem Heap (Stack unter Windows nur 1 MB)
+            auto& proc = *procOwner;
             expectWithinAbsoluteError (measureGainDb (proc, 1000.0f), 0.0f, 0.2f);
         }
 
         beginTest ("Peak-Band +6 dB bei 1 kHz hebt genau dort um 6 dB an");
         {
-            EQAudioProcessor proc;
+            auto procOwner = std::make_unique<EQAudioProcessor>();   // auf dem Heap (Stack unter Windows nur 1 MB)
+            auto& proc = *procOwner;
             setParam (proc, paramId (3, "used"), 1.0f);   // Band 4 hinzufuegen
             setParam (proc, paramId (3, "on"), 1.0f);
             setParam (proc, paramId (3, "type"), (float) typePeak);
@@ -168,7 +276,8 @@ public:
 
         beginTest ("Low Cut bei 1 kHz daempft 50 Hz stark");
         {
-            EQAudioProcessor proc;
+            auto procOwner = std::make_unique<EQAudioProcessor>();   // auf dem Heap (Stack unter Windows nur 1 MB)
+            auto& proc = *procOwner;
             setParam (proc, paramId (lowCutSlot, "on"), 1.0f);
             setParam (proc, paramId (lowCutSlot, "freq"), 1000.0f);
 
@@ -178,7 +287,8 @@ public:
 
         beginTest ("High Cut bei 2 kHz daempft 15 kHz stark");
         {
-            EQAudioProcessor proc;
+            auto procOwner = std::make_unique<EQAudioProcessor>();   // auf dem Heap (Stack unter Windows nur 1 MB)
+            auto& proc = *procOwner;
             setParam (proc, paramId (highCutSlot, "freq"), 2000.0f);
             setParam (proc, paramId (highCutSlot, "slope"), 3.0f);   // 24 dB/oct
 
@@ -188,7 +298,8 @@ public:
 
         beginTest ("Standard: 3 Baender, Low Cut und High Cut vorhanden");
         {
-            EQAudioProcessor proc;
+            auto procOwner = std::make_unique<EQAudioProcessor>();   // auf dem Heap (Stack unter Windows nur 1 MB)
+            auto& proc = *procOwner;
             expectEquals (proc.getNumUsedBands (0), defaultNumBands);
 
             for (int b = 0; b < maxBands; ++b)
@@ -201,7 +312,8 @@ public:
 
         beginTest ("Band hinzufuegen und entfernen");
         {
-            EQAudioProcessor proc;
+            auto procOwner = std::make_unique<EQAudioProcessor>();   // auf dem Heap (Stack unter Windows nur 1 MB)
+            auto& proc = *procOwner;
 
             // Unbenutztes Band hat keine Wirkung, auch wenn seine Werte etwas einstellen
             setParam (proc, paramId (defaultNumBands, "gain"), 12.0f);
@@ -255,7 +367,9 @@ public:
             juce::MemoryBlock oldState;
             juce::AudioProcessor::copyXmlToBinary (xml, oldState);
 
-            EQAudioProcessor proc;
+            auto procOwner = std::make_unique<EQAudioProcessor>();   // auf dem Heap (Stack unter Windows nur 1 MB)
+
+            auto& proc = *procOwner;
             proc.addBand (0, 200.0f, 12.0f);   // vorher etwas verstellen: darf nicht stehen bleiben
             proc.setStateInformation (oldState.getData(), (int) oldState.getSize());
 
@@ -292,7 +406,9 @@ public:
             juce::MemoryBlock oldState;
             juce::AudioProcessor::copyXmlToBinary (xml, oldState);
 
-            EQAudioProcessor proc;
+            auto procOwner = std::make_unique<EQAudioProcessor>();   // auf dem Heap (Stack unter Windows nur 1 MB)
+
+            auto& proc = *procOwner;
             proc.setStateInformation (oldState.getData(), (int) oldState.getSize());
 
             expectEquals (proc.getNumUsedBands (0), 0);
@@ -302,7 +418,8 @@ public:
 
         beginTest ("Zoom des Analyzers wird im Projekt gespeichert");
         {
-            EQAudioProcessor proc;
+            auto procOwner = std::make_unique<EQAudioProcessor>();   // auf dem Heap (Stack unter Windows nur 1 MB)
+            auto& proc = *procOwner;
             proc.zoomOn.store (true);
             proc.zoomMinFreq.store (200.0f);
             proc.zoomMaxFreq.store (2000.0f);
@@ -310,7 +427,9 @@ public:
             juce::MemoryBlock state;
             proc.getStateInformation (state);
 
-            EQAudioProcessor restored;
+            auto restoredOwner = std::make_unique<EQAudioProcessor>();   // auf dem Heap (Stack unter Windows nur 1 MB)
+
+            auto& restored = *restoredOwner;
             restored.setStateInformation (state.getData(), (int) state.getSize());
             expect (restored.zoomOn.load());
             expectWithinAbsoluteError (restored.zoomMinFreq.load(), 200.0f, 0.01f);
@@ -320,14 +439,16 @@ public:
 
         beginTest ("Output Gain -6 dB");
         {
-            EQAudioProcessor proc;
+            auto procOwner = std::make_unique<EQAudioProcessor>();   // auf dem Heap (Stack unter Windows nur 1 MB)
+            auto& proc = *procOwner;
             setParam (proc, ParamIDs::outGain, -6.0f);
             expectWithinAbsoluteError (measureGainDb (proc, 1000.0f), -6.0f, 0.2f);
         }
 
         beginTest ("Dynamik: lautes Signal ueber dem Threshold wird abgesenkt");
         {
-            EQAudioProcessor proc;
+            auto procOwner = std::make_unique<EQAudioProcessor>();   // auf dem Heap (Stack unter Windows nur 1 MB)
+            auto& proc = *procOwner;
             setParam (proc, paramId (3, "used"), 1.0f);   // Band 4 hinzufuegen
             setParam (proc, paramId (3, "on"), 1.0f);
             setParam (proc, paramId (3, "type"), (float) typePeak);
@@ -343,9 +464,142 @@ public:
             expectWithinAbsoluteError (quiet, 0.0f, 0.5f);
         }
 
+        beginTest ("LFO: Wellenformen bleiben zwischen -1 und +1");
+        {
+            for (int shape = 0; shape < numLfoShapes; ++shape)
+                for (int i = 0; i < 2000; ++i)
+                {
+                    const float v = lfoShapeValue (shape, i * 0.0137, 1);
+                    expect (v >= -1.0001f && v <= 1.0001f, "Form " + juce::String (shape));
+                }
+
+            expectWithinAbsoluteError (lfoShapeValue (lfoSine, 0.25, 1), 1.0f, 1.0e-5f);
+            expectWithinAbsoluteError (lfoShapeValue (lfoSawUp, 0.75, 1), 0.5f, 1.0e-5f);
+            expectEquals (lfoShapeValue (lfoSampleHold, 3.1, 1), lfoShapeValue (lfoSampleHold, 3.9, 1));
+        }
+
+        beginTest ("LFO auf Gain: Pegel schwankt, eingestellter Gain bleibt unveraendert");
+        {
+            auto procOwner = std::make_unique<EQAudioProcessor>();   // auf dem Heap (Stack unter Windows nur 1 MB)
+            auto& proc = *procOwner;
+            setParam (proc, paramId (1, "freq"), 1000.0f);
+            setParam (proc, paramId (1, "gain"), 0.0f);
+            setParam (proc, modSourceId (0, 1), 1.0f);          // LFO 1
+            setParam (proc, modDepthId (0, 1, modGain), 25.0f); // +-25 % von 36 dB = +-9 dB
+            setParam (proc, lfoParamId (0, "rate"), 2.0f);
+
+            const auto y = runSine (proc, 1000.0f, 1.5);
+            const auto [lo, hi] = levelSpreadDb (y, 24000, 0.25f);
+            expectWithinAbsoluteError (hi, 9.0f, 1.0f);
+            expectWithinAbsoluteError (lo, -9.0f, 1.0f);
+            expectEquals (proc.getBandSettings (0, 1).gain, 0.0f);
+
+            // Quelle aus: wieder flach
+            setParam (proc, modSourceId (0, 1), 0.0f);
+            expectWithinAbsoluteError (measureGainDb (proc, 1000.0f), 0.0f, 0.2f);
+        }
+
+        beginTest ("LFO auf Range (Dynamik) und Q: wirkt, auch wenn Range selbst auf Off steht");
+        {
+            auto procOwner = std::make_unique<EQAudioProcessor>();   // auf dem Heap (Stack unter Windows nur 1 MB)
+            auto& proc = *procOwner;
+            setParam (proc, paramId (1, "freq"), 1000.0f);
+            setParam (proc, paramId (1, "thresh"), -40.0f);
+            setParam (proc, modSourceId (0, 1), 2.0f);           // LFO 2
+            setParam (proc, modDepthId (0, 1, modRange), -60.0f);
+            setParam (proc, modDepthId (0, 1, modQ), 30.0f);
+            setParam (proc, lfoParamId (1, "rate"), 3.0f);
+            setParam (proc, lfoParamId (1, "shape"), (float) lfoTriangle);
+
+            const auto y = runSine (proc, 1000.0f, 1.5, 0.5f);
+            const auto [lo, hi] = levelSpreadDb (y, 24000, 0.5f);
+            expectLessThan (lo, -6.0f);              // zeitweise deutlich abgesenkt
+            expectGreaterThan (hi, lo + 5.0f);       // und wieder (fast) unveraendert
+        }
+
+        beginTest ("LFO Tempo-Sync: Phase folgt der Position der DAW");
+        {
+            auto procOwner = std::make_unique<EQAudioProcessor>();   // auf dem Heap (Stack unter Windows nur 1 MB)
+            auto& proc = *procOwner;
+            setParam (proc, lfoParamId (0, "sync"), 1.0f);
+            setParam (proc, lfoParamId (0, "div"), (float) defaultLfoDivision);   // 1/4 = eine Periode pro Schlag
+
+            TestPlayHead head;
+            head.bpm = 120.0;
+            head.ppq = 8.25;
+            runSine (proc, 1000.0f, 0.5, 0.25f, 48000.0, 480, &head);   // 0.5 s = 1 Schlag
+
+            // Nach genau einem Schlag wieder bei Phase 0.25
+            expectWithinAbsoluteError (proc.getLfoPhase (0), 0.25f, 0.01f);
+
+            // 1 Takt: Periode = 4 Schlaege
+            setParam (proc, lfoParamId (0, "div"), 3.0f);
+            head.ppq = 2.0;
+            runSine (proc, 1000.0f, 0.5, 0.25f, 48000.0, 480, &head);
+            expectWithinAbsoluteError (proc.getLfoPhase (0), 0.75f, 0.01f);
+
+            expectEquals (lfoDivisions[(size_t) defaultLfoDivision].amount, 1.0);
+        }
+
+        beginTest ("LFO auf Freq im Range-Modus und auf Low Cut: stabil, keine NaN");
+        {
+            auto procOwner = std::make_unique<EQAudioProcessor>();   // auf dem Heap (Stack unter Windows nur 1 MB)
+            auto& proc = *procOwner;
+            proc.setRangeMode (0, true);
+            setParam (proc, paramId (1, "gain"), 6.0f);
+            setParam (proc, modSourceId (0, 1), 3.0f);
+            setParam (proc, modDepthId (0, 1, modFreq), 100.0f);
+            setParam (proc, lfoParamId (2, "rate"), 20.0f);
+            setParam (proc, lfoParamId (2, "shape"), (float) lfoSampleHold);
+            setParam (proc, paramId (lowCutSlot, "on"), 1.0f);
+            setParam (proc, modSourceId (0, lowCutSlot), 4.0f);
+            setParam (proc, modDepthId (0, lowCutSlot, modFreq), 80.0f);
+            setParam (proc, modDepthId (0, lowCutSlot, modQ), 50.0f);
+            setParam (proc, lfoParamId (3, "rate"), 30.0f);
+
+            const auto y = runSine (proc, 300.0f, 1.0, 0.5f, 48000.0, 333);
+            bool finite = true;
+            float peak = 0.0f;
+
+            for (float v : y)
+            {
+                finite = finite && std::isfinite (v);
+                peak = juce::jmax (peak, std::abs (v));
+            }
+
+            expect (finite);
+            expectLessThan (peak, 8.0f);
+
+            std::array<BandSettings, numSlots> live;
+            expect (proc.getModulatedStageSettings (0, live));
+        }
+
+        beginTest ("LFO-Zuordnung wird mit dem Projekt gespeichert und beim Kopieren eines EQs mitgenommen");
+        {
+            auto procOwner = std::make_unique<EQAudioProcessor>();   // auf dem Heap (Stack unter Windows nur 1 MB)
+            auto& proc = *procOwner;
+            setParam (proc, modSourceId (0, 2), 2.0f);
+            setParam (proc, modDepthId (0, 2, modQ), -40.0f);
+            setParam (proc, lfoParamId (1, "sync"), 1.0f);
+
+            juce::MemoryBlock state;
+            proc.getStateInformation (state);
+
+            auto otherOwner = std::make_unique<EQAudioProcessor>();   // auf dem Heap (Stack unter Windows nur 1 MB)
+
+            auto& other = *otherOwner;
+            other.setStateInformation (state.getData(), (int) state.getSize());
+            expectEquals (other.getBandMod (0, 2).lfo, 1);
+            expectWithinAbsoluteError (other.getBandMod (0, 2).depth[(size_t) modQ], -0.4f, 0.001f);
+
+            const int copy = other.duplicateStage (0);
+            expectEquals (other.getBandMod (copy, 2).lfo, 1);
+        }
+
         beginTest ("Spectral-Modus: Latenz wird gemeldet (nur wenn ein Band Spectral ist)");
         {
-            EQAudioProcessor proc;
+            auto procOwner = std::make_unique<EQAudioProcessor>();   // auf dem Heap (Stack unter Windows nur 1 MB)
+            auto& proc = *procOwner;
             proc.setRateAndBufferSizeDetails (48000.0, 512);
             proc.prepareToPlay (48000.0, 512);
             expectEquals (proc.getLatencySamples(), 0);
@@ -368,7 +622,8 @@ public:
 
         beginTest ("Spectral-Modus ohne Gain-Aenderung: Signal kommt exakt (verzoegert) wieder heraus");
         {
-            EQAudioProcessor proc;
+            auto procOwner = std::make_unique<EQAudioProcessor>();   // auf dem Heap (Stack unter Windows nur 1 MB)
+            auto& proc = *procOwner;
             setupDynamicBand (proc, true);
             setParam (proc, paramId (3, "thresh"), 0.0f);   // nichts ueberschreitet den Threshold
             setParam (proc, paramId (lowCutSlot, "on"), 0.0f);  // Low/High Cut der Grundeinstellung aus,
@@ -399,11 +654,15 @@ public:
             const double in1000 = toneLevelDb (input, from, len, 1000.0, sr);
             const double in1300 = toneLevelDb (input, from, len, 1300.0, sr);
 
-            EQAudioProcessor spectralProc;
+            auto spectralProcOwner = std::make_unique<EQAudioProcessor>();   // auf dem Heap (Stack unter Windows nur 1 MB)
+
+            auto& spectralProc = *spectralProcOwner;
             setupDynamicBand (spectralProc, true);
             const auto outSpectral = runSignal (spectralProc, input, sr);
 
-            EQAudioProcessor bandProc;
+            auto bandProcOwner = std::make_unique<EQAudioProcessor>();   // auf dem Heap (Stack unter Windows nur 1 MB)
+
+            auto& bandProc = *bandProcOwner;
             setupDynamicBand (bandProc, false);
             const auto outBand = runSignal (bandProc, input, sr);
 
@@ -428,7 +687,8 @@ public:
             {
                 for (int blockSize : { 1, 64, 441, 2048 })
                 {
-                    EQAudioProcessor proc;
+                    auto procOwner = std::make_unique<EQAudioProcessor>();   // auf dem Heap (Stack unter Windows nur 1 MB)
+                    auto& proc = *procOwner;
                     rng.setSeed (1234);   // fester Startwert: immer gleiche "Zufalls"-Werte
 
                     for (auto* p : proc.getParameters())
@@ -496,7 +756,8 @@ public:
 
         beginTest ("Stille rein, Stille raus");
         {
-            EQAudioProcessor proc;
+            auto procOwner = std::make_unique<EQAudioProcessor>();   // auf dem Heap (Stack unter Windows nur 1 MB)
+            auto& proc = *procOwner;
             for (int b = 0; b < numSlots; ++b)
             {
                 setParam (proc, paramId (b, "on"), 1.0f);
@@ -521,7 +782,8 @@ public:
 
         beginTest ("Mono-Betrieb funktioniert");
         {
-            EQAudioProcessor proc;
+            auto procOwner = std::make_unique<EQAudioProcessor>();   // auf dem Heap (Stack unter Windows nur 1 MB)
+            auto& proc = *procOwner;
             juce::AudioProcessor::BusesLayout mono;
             mono.inputBuses.add (juce::AudioChannelSet::mono());
             mono.outputBuses.add (juce::AudioChannelSet::mono());
@@ -533,7 +795,8 @@ public:
 
         beginTest ("Speichern und Laden (Projekt in der DAW) stellt alle Parameter wieder her");
         {
-            EQAudioProcessor original;
+            auto originalOwner = std::make_unique<EQAudioProcessor>();   // auf dem Heap (Stack unter Windows nur 1 MB)
+            auto& original = *originalOwner;
             juce::Random rng (99);
 
             // Wert einmal "einrasten" lassen (Schalter kennen nur 0 und 1)
@@ -544,7 +807,9 @@ public:
             juce::MemoryBlock state;
             original.getStateInformation (state);
 
-            EQAudioProcessor restored;
+            auto restoredOwner = std::make_unique<EQAudioProcessor>();   // auf dem Heap (Stack unter Windows nur 1 MB)
+
+            auto& restored = *restoredOwner;
             restored.setStateInformation (state.getData(), (int) state.getSize());
 
             auto& a = original.getParameters();
@@ -558,7 +823,8 @@ public:
 
         beginTest ("EQs in Reihe: Standard ist ein EQ, neue EQs klingen neutral");
         {
-            EQAudioProcessor proc;
+            auto procOwner = std::make_unique<EQAudioProcessor>();   // auf dem Heap (Stack unter Windows nur 1 MB)
+            auto& proc = *procOwner;
             expectEquals (proc.getNumStages(), 1);
             expect (proc.isStageOn (0));
 
@@ -577,7 +843,8 @@ public:
 
         beginTest ("EQs in Reihe: Gains addieren sich, Bypass und Entfernen");
         {
-            EQAudioProcessor proc;
+            auto procOwner = std::make_unique<EQAudioProcessor>();   // auf dem Heap (Stack unter Windows nur 1 MB)
+            auto& proc = *procOwner;
             proc.addStage();
             setParam (proc, paramId (0, 1, "gain"), 6.0f);   // EQ 1, Band 2 (Peak 1 kHz)
             setParam (proc, paramId (1, 1, "gain"), 4.0f);   // EQ 2, Band 2 (Peak 1 kHz)
@@ -609,7 +876,8 @@ public:
 
         beginTest ("EQs in Reihe: Spectral-Latenz addiert sich");
         {
-            EQAudioProcessor proc;
+            auto procOwner = std::make_unique<EQAudioProcessor>();   // auf dem Heap (Stack unter Windows nur 1 MB)
+            auto& proc = *procOwner;
             setupDynamicBand (proc, true);
             proc.addStage();
             setParam (proc, paramId (1, 3, "used"), 1.0f);
@@ -630,7 +898,8 @@ public:
 
         beginTest ("EQs in Reihe: Speichern/Laden, alte Projekte haben einen EQ");
         {
-            EQAudioProcessor proc;
+            auto procOwner = std::make_unique<EQAudioProcessor>();   // auf dem Heap (Stack unter Windows nur 1 MB)
+            auto& proc = *procOwner;
             proc.addStage();
             setParam (proc, paramId (1, 1, "gain"), 5.0f);
             proc.editorStage.store (1);
@@ -638,7 +907,9 @@ public:
             juce::MemoryBlock data;
             proc.getStateInformation (data);
 
-            EQAudioProcessor loaded;
+            auto loadedOwner = std::make_unique<EQAudioProcessor>();   // auf dem Heap (Stack unter Windows nur 1 MB)
+
+            auto& loaded = *loadedOwner;
             loaded.setStateInformation (data.getData(), (int) data.getSize());
             expectEquals (loaded.getNumStages(), 2);
             expectEquals (loaded.editorStage.load(), 1);
@@ -662,7 +933,8 @@ public:
         beginTest ("Range-Modus: Bereiche mit eigenem Gain, gleicher Gain = exakt flach");
         {
             // Standard: Baender bei 100 Hz, 1 kHz, 8 kHz -> Bereiche bis 1 kHz, 1-8 kHz, ab 8 kHz
-            EQAudioProcessor proc;
+            auto procOwner = std::make_unique<EQAudioProcessor>();   // auf dem Heap (Stack unter Windows nur 1 MB)
+            auto& proc = *procOwner;
             setParam (proc, paramId (lowCutSlot, "on"), 0.0f);
             setParam (proc, paramId (highCutSlot, "on"), 0.0f);
             proc.setRangeMode (0, true);
@@ -709,7 +981,8 @@ public:
 
         beginTest ("Range-Modus: Low Cut / High Cut beim Umschalten standardmaessig aus");
         {
-            EQAudioProcessor proc;
+            auto procOwner = std::make_unique<EQAudioProcessor>();   // auf dem Heap (Stack unter Windows nur 1 MB)
+            auto& proc = *procOwner;
             setParam (proc, paramId (lowCutSlot, "on"), 1.0f);
             setParam (proc, paramId (highCutSlot, "on"), 1.0f);
             proc.setRangeMode (0, true);
@@ -726,7 +999,8 @@ public:
 
         beginTest ("Range-Modus: Dynamik und Spectral pro Bereich");
         {
-            EQAudioProcessor proc;
+            auto procOwner = std::make_unique<EQAudioProcessor>();   // auf dem Heap (Stack unter Windows nur 1 MB)
+            auto& proc = *procOwner;
             setParam (proc, paramId (lowCutSlot, "on"), 0.0f);
             setParam (proc, paramId (highCutSlot, "on"), 0.0f);
             proc.setRangeMode (0, true);
@@ -750,7 +1024,8 @@ public:
 
         beginTest ("Range-Modus: Bereiche teilen/entfernen und Oberflaeche");
         {
-            EQAudioProcessor proc;
+            auto procOwner = std::make_unique<EQAudioProcessor>();   // auf dem Heap (Stack unter Windows nur 1 MB)
+            auto& proc = *procOwner;
             proc.addStage();
             proc.setRangeMode (1, true);
             expect (! proc.isRangeMode (0));
@@ -779,7 +1054,8 @@ public:
 
         beginTest ("EQs in Reihe: Oberflaeche mit Reitern und Vergleich");
         {
-            EQAudioProcessor proc;
+            auto procOwner = std::make_unique<EQAudioProcessor>();   // auf dem Heap (Stack unter Windows nur 1 MB)
+            auto& proc = *procOwner;
             proc.setRateAndBufferSizeDetails (48000.0, 512);
             proc.prepareToPlay (48000.0, 512);
             proc.addStage();
@@ -805,7 +1081,8 @@ public:
 
         beginTest ("Oberflaeche laesst sich oeffnen und schliessen");
         {
-            EQAudioProcessor proc;
+            auto procOwner = std::make_unique<EQAudioProcessor>();   // auf dem Heap (Stack unter Windows nur 1 MB)
+            auto& proc = *procOwner;
             proc.setRateAndBufferSizeDetails (48000.0, 512);
             proc.prepareToPlay (48000.0, 512);
 
@@ -828,7 +1105,8 @@ public:
 
         beginTest ("Fenstergroesse: skalierbar, begrenzt und im Projekt gespeichert");
         {
-            EQAudioProcessor proc;
+            auto procOwner = std::make_unique<EQAudioProcessor>();   // auf dem Heap (Stack unter Windows nur 1 MB)
+            auto& proc = *procOwner;
             proc.setRateAndBufferSizeDetails (48000.0, 512);
             proc.prepareToPlay (48000.0, 512);
 
@@ -862,7 +1140,9 @@ public:
             juce::MemoryBlock state;
             proc.getStateInformation (state);
 
-            EQAudioProcessor restored;
+            auto restoredOwner = std::make_unique<EQAudioProcessor>();   // auf dem Heap (Stack unter Windows nur 1 MB)
+
+            auto& restored = *restoredOwner;
             restored.setStateInformation (state.getData(), (int) state.getSize());
             expectEquals (restored.editorWidth.load(), 1400);
 
@@ -1069,9 +1349,158 @@ public:
             expect (dst->getSidechainLink (0, 1).has_value());
         }
 
+        beginTest ("Vergleich: Baender ziehen, Regler, Sidechain per Rechtsklick-Ziehen, Frequenz der Quelle");
+        {
+            auto kick = std::make_unique<EQAudioProcessor>();
+            auto bass = std::make_unique<EQAudioProcessor>();
+
+            for (auto* p : { kick.get(), bass.get() })
+            {
+                p->setRateAndBufferSizeDetails (48000.0, 512);
+                p->prepareToPlay (48000.0, 512);
+            }
+
+            const int kickBand = kick->addBand (0, 60.0f);
+            const int bassBand = bass->addBand (0, 120.0f);
+            expect (kickBand >= 0 && bassBand >= 0);
+
+            InstanceOverview overview (*kick);
+            overview.setBounds (0, 0, 1200, 700);
+            overview.setVisible (true);
+
+            auto getRows = [&]
+            {
+                std::vector<juce::Component*> rows;
+                findComponents (overview, [] (juce::Component& c) { return c.getComponentID() == "overviewRow"; }, rows);
+                std::sort (rows.begin(), rows.end(), [] (auto* a, auto* b) { return a->getY() < b->getY(); });
+                return rows;
+            };
+
+            // Punkt eines Bands mit 0 dB in einer Zeile (gleiche Rechnung wie in der Uebersicht)
+            auto pointAt = [] (juce::Component& row, float freq)
+            {
+                const auto area = row.getLocalBounds().withTrimmedLeft (InstanceOverview::listWidth).withTrimmedRight (10).reduced (0, 6).toFloat();
+                return juce::Point<float> (area.getX() + InstanceOverview::freqToX (freq, area.getWidth()), area.getCentreY());
+            };
+
+            auto rows = getRows();
+            expectEquals ((int) rows.size(), 2);
+
+            if (rows.size() == 2)
+            {
+                // Zeile der Bass-Instanz suchen (Reihenfolge der Registry)
+                auto rowOf = [&] (EQAudioProcessor& p) -> juce::Component*
+                {
+                    const auto all = InstanceRegistry::get().getInstances();
+                    const auto it = std::find (all.begin(), all.end(), &p);
+                    auto r = getRows();
+                    return r[(size_t) std::distance (all.begin(), it)];
+                };
+
+                // 1) Bass-Band per Drag and Drop von 120 Hz auf 240 Hz ziehen
+                auto* bassRow = rowOf (*bass);
+                const auto start = pointAt (*bassRow, 120.0f);
+                const auto end   = pointAt (*bassRow, 240.0f);
+                sendMouse (*bassRow, MouseStep::down, start, start);
+                sendMouse (*bassRow, MouseStep::drag, end, start);
+                sendMouse (*bassRow, MouseStep::up, end, start);
+                expectWithinAbsoluteError (bass->getBandSettings (0, bassBand).freq, 240.0f, 8.0f);
+                expectWithinAbsoluteError (bass->getBandSettings (0, bassBand).gain, 0.0f, 0.5f);
+
+                // Band ist ausgewaehlt: zwei Regler (Frequenz, Q) sichtbar und mit der Instanz verbunden
+                bassRow = rowOf (*bass);
+                std::vector<juce::Component*> knobs;
+                findComponents (*bassRow, [] (juce::Component& c) { return dynamic_cast<juce::Slider*> (&c) != nullptr && c.isVisible(); }, knobs);
+                expectEquals ((int) knobs.size(), 2);
+
+                if (knobs.size() == 2)
+                {
+                    std::sort (knobs.begin(), knobs.end(), [] (auto* a, auto* b) { return a->getX() < b->getX(); });
+                    dynamic_cast<juce::Slider*> (knobs[0])->setValue (500.0, juce::sendNotificationSync);
+                    expectWithinAbsoluteError (bass->getBandSettings (0, bassBand).freq, 500.0f, 1.0f);
+                    dynamic_cast<juce::Slider*> (knobs[1])->setValue (3.0, juce::sendNotificationSync);
+                    expectWithinAbsoluteError (bass->getBandSettings (0, bassBand).q, 3.0f, 0.02f);
+                }
+
+                // 2) Rechtsklick auf das Kick-Band und auf das Bass-Band ziehen = Sidechain (Kick -> Bass)
+                auto* kickRow = rowOf (*kick);
+                bassRow = rowOf (*bass);
+                const auto from = pointAt (*kickRow, 60.0f);
+                const auto to = pointAt (*bassRow, 500.0f) + (bassRow->getPosition() - kickRow->getPosition()).toFloat();
+                sendMouse (*kickRow, MouseStep::down, from, from, true);
+                sendMouse (*kickRow, MouseStep::drag, to, from, true);
+
+                {
+                    juce::Image img (juce::Image::ARGB, overview.getWidth(), overview.getHeight(), true);
+                    juce::Graphics g (img);
+                    overview.paintEntireComponent (g, false);   // Linie waehrend des Ziehens
+                }
+
+                sendMouse (*kickRow, MouseStep::up, to, from, true);
+
+                const auto link = bass->getSidechainLink (0, bassBand);
+                expect (link.has_value());
+                if (link.has_value())
+                {
+                    expect (link->sourceUid == InstanceRegistry::get().getUid (*kick));
+                    expectEquals (link->sourceBand, kickBand);
+                }
+
+                // 3) Knopf "Frequenz der Quelle" uebernimmt 60 Hz vom Kick-Band
+                bassRow = rowOf (*bass);
+                std::vector<juce::Component*> buttons;
+                findComponents (*bassRow, [] (juce::Component& c)
+                {
+                    auto* b = dynamic_cast<juce::TextButton*> (&c);
+                    return b != nullptr && b->isVisible() && b->getButtonText().contains ("Quelle");
+                }, buttons);
+                expectEquals ((int) buttons.size(), 1);
+
+                if (buttons.size() == 1)
+                {
+                    dynamic_cast<juce::TextButton*> (buttons[0])->onClick();
+                    expectWithinAbsoluteError (bass->getBandSettings (0, bassBand).freq, 60.0f, 0.5f);
+                }
+
+                // 4) Range-Modus: Bereich des Bass-Bands (Griff in der Mitte) nur im Gain ziehen
+                bass->setRangeMode (0, true);
+                bassRow = rowOf (*bass);
+                const float before = bass->getBandSettings (0, bassBand).freq;
+                std::vector<float> freqs;
+                for (int b = 0; b < maxBands; ++b)
+                    if (bass->isBandUsed (0, b))
+                        freqs.push_back (bass->getBandSettings (0, b).freq);
+                std::sort (freqs.begin(), freqs.end());
+                const auto pos = (size_t) std::distance (freqs.begin(), std::find (freqs.begin(), freqs.end(), before));
+                const float lo = pos == 0 ? 20.0f : before;
+                const float hi = pos + 1 < freqs.size() ? freqs[pos + 1] : 20000.0f;
+                const auto area = bassRow->getLocalBounds().withTrimmedLeft (InstanceOverview::listWidth).withTrimmedRight (10).reduced (0, 6).toFloat();
+                const auto grab = juce::Point<float> (0.5f * (pointAt (*bassRow, lo).x + pointAt (*bassRow, hi).x), area.getCentreY());
+                const auto moved = grab.translated (15.0f, -area.getHeight() * 0.25f);   // +12 dB, seitlich ohne Wirkung
+                sendMouse (*bassRow, MouseStep::down, grab, grab);
+                sendMouse (*bassRow, MouseStep::drag, moved, grab);
+                sendMouse (*bassRow, MouseStep::up, moved, grab);
+                expectWithinAbsoluteError (bass->getBandSettings (0, bassBand).freq, before, 0.01f);
+                expect (bass->getBandSettings (0, bassBand).gain > 8.0f);
+                {
+                    juce::Image img (juce::Image::ARGB, overview.getWidth(), overview.getHeight(), true);
+                    juce::Graphics g (img);
+                    overview.paintEntireComponent (g, false);
+                }
+            }
+
+            // Instanz verschwindet, waehrend der Vergleich offen ist
+            bass.reset();
+            juce::Image img (juce::Image::ARGB, overview.getWidth(), overview.getHeight(), true);
+            juce::Graphics g (img);
+            overview.paintEntireComponent (g, false);
+            expectEquals ((int) getRows().size(), 1);
+        }
+
         beginTest ("Instanzen-Menue: anderes Plugin im Fenster bearbeiten, Vergleich, Loeschen");
         {
-            EQAudioProcessor own;
+            auto ownOwner = std::make_unique<EQAudioProcessor>();   // auf dem Heap (Stack unter Windows nur 1 MB)
+            auto& own = *ownOwner;
             auto other = std::make_unique<EQAudioProcessor>();
 
             for (auto* p : { &own, other.get() })
