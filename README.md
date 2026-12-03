@@ -68,6 +68,19 @@ gebaut mit JUCE 8.
   Grenzen: rechnet die DAW die Kick-Spur nach der Bass-Spur, kommt der Pegel einen Audio-Puffer
   später an (bei 512 Samples ca. 11 ms). Gebridgte Instanzen bzw. eigene Prozesse gehen nicht.
   Ein Band mit Sidechain läuft ohne Spectral-Modus.
+- **LFO-Modulation**: 4 LFOs pro Instanz (rechts unter „Output“, Reiter „1 2 3 4“). Wellenformen
+  Sinus, Dreieck, Säge auf/ab, Rechteck, Sample & Hold, Zufall weich. Geschwindigkeit wahlweise
+  **frei in Hz** (0,02–30 Hz) oder mit **„Sync“ im Tempo der DAW** (8 Takte bis 1/64, auch
+  punktiert „.“ und Triolen „T“; läuft die DAW, sitzt der LFO fest im Taktraster). „Phase“
+  verschiebt den Startpunkt. Auf ein Band legen: Knopf **„LFO“** in der Band-Spalte (neben
+  „Spectral“, bei Low/High Cut unter „Reso“) → LFO wählen und pro Ziel die Tiefe einstellen:
+  Freq, Gain, Q, Thresh, Range (Low/High Cut: Freq, Reso). Die Tiefe ist in % des Reglerwegs,
+  negativ = gegenläufig. Die Regler selbst bleiben stehen (Automation bleibt unberührt), um
+  jeden modulierten Regler läuft ein farbiger Ring mit dem Bereich und der momentanen Position;
+  im Analyzer bewegt sich die Kurve mit (eingestellte Kurve gestrichelt) und ein Ring in der
+  LFO-Farbe zeigt, wo der Punkt gerade ist. Range per LFO wirkt auch, wenn Range auf „Off“ steht.
+
+  ![LFO-Modulation](docs/screenshot_lfo.png)
 
 ---
 

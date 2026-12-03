@@ -164,6 +164,139 @@ namespace Dynamics
     constexpr float rangeSkew   = 0.6f;    // feinere Aufloesung um 0 dB am Regler
 }
 
+//==============================================================================
+// LFOs: periodische Modulation von Band-Parametern (Freq, Gain, Q, Threshold, Range).
+// Es gibt numLfos LFOs pro Plugin-Instanz (fuer alle EQs gemeinsam). Jedes Band waehlt einen
+// davon und stellt pro Ziel eine Tiefe ein. Die Modulation wird nur beim Rechnen addiert,
+// die eingestellten Parameterwerte (und die Automation) bleiben unveraendert.
+constexpr int numLfos = 4;
+
+namespace LfoLimits
+{
+    constexpr float minRateHz = 0.02f, maxRateHz = 30.0f;
+    constexpr float smoothingMs = 1.0f;   // gegen Knacken bei Spruengen (Rechteck, Sample & Hold)
+}
+
+enum LfoShape
+{
+    lfoSine = 0,
+    lfoTriangle,
+    lfoSawUp,
+    lfoSawDown,
+    lfoSquare,
+    lfoSampleHold,
+    lfoRandom,      // weicher Zufall (zwischen Zufallswerten interpoliert)
+    numLfoShapes
+};
+
+inline juce::StringArray lfoShapeNames()
+{
+    return { "Sinus", "Dreieck", juce::String::fromUTF8 ("S\xc3\xa4ge auf"), juce::String::fromUTF8 ("S\xc3\xa4ge ab"),
+             "Rechteck", "Sample & Hold", "Zufall weich" };
+}
+
+// Notenwerte fuer Tempo-Sync. amount = Viertelnoten bzw. Takte (bars = true).
+// "." = punktiert, "T" = Triole
+struct LfoDivision
+{
+    const char* name;
+    double amount;
+    bool bars;
+};
+
+constexpr int numLfoDivisions = 18;
+constexpr int defaultLfoDivision = 9;   // 1/4
+
+constexpr std::array<LfoDivision, numLfoDivisions> lfoDivisions { {
+    { "8 Takte", 8.0, true }, { "4 Takte", 4.0, true }, { "2 Takte", 2.0, true }, { "1 Takt", 1.0, true },
+    { "1/2.", 3.0, false }, { "1/2", 2.0, false }, { "1/2 T", 4.0 / 3.0, false },
+    { "1/4.", 1.5, false }, { "1/4 T", 2.0 / 3.0, false }, { "1/4", 1.0, false },
+    { "1/8.", 0.75, false }, { "1/8", 0.5, false }, { "1/8 T", 1.0 / 3.0, false },
+    { "1/16.", 0.375, false }, { "1/16", 0.25, false }, { "1/16 T", 1.0 / 6.0, false },
+    { "1/32", 0.125, false }, { "1/64", 0.0625, false } } };
+
+inline juce::StringArray lfoDivisionNames()
+{
+    juce::StringArray names;
+    for (const auto& d : lfoDivisions)
+        names.add (d.name);
+    return names;
+}
+
+// Parameter eines LFOs: lfo1_shape, lfo1_rate, lfo1_sync, lfo1_div, lfo1_phase, lfo2_...
+inline juce::String lfoParamId (int lfo, const juce::String& suffix)
+{
+    return "lfo" + juce::String (lfo + 1) + "_" + suffix;
+}
+
+inline juce::String lfoName (int lfo)
+{
+    return "LFO " + juce::String (lfo + 1);
+}
+
+inline juce::Colour lfoColour (int lfo)
+{
+    static const juce::Colour colours[] { juce::Colour (0xff4fd8ff), juce::Colour (0xffff6fd8),
+                                          juce::Colour (0xffb8ff5a), juce::Colour (0xffffb347) };
+    return colours[juce::jlimit (0, numLfos - 1, lfo)];
+}
+
+// Wert einer Wellenform (-1 .. +1). cycles = Position in Perioden (ganzzahliger Teil = Nummer
+// der Periode, wichtig fuer die Zufallsformen), seed unterscheidet die LFOs.
+float lfoShapeValue (int shape, double cycles, int seed);
+
+// Modulationsziele eines Bands (Low/High Cut: nur Freq und Q bzw. Reso)
+enum ModTarget
+{
+    modFreq = 0,
+    modGain,
+    modQ,
+    modThresh,
+    modRange,
+    numModTargets
+};
+
+inline const char* modTargetSuffix (int target)
+{
+    static const char* suffixes[] { "freq", "gain", "q", "thresh", "range" };
+    return suffixes[juce::jlimit (0, numModTargets - 1, target)];
+}
+
+inline bool slotHasModTarget (int slot, int target)
+{
+    return target == modFreq || target == modQ || slot < maxBands;
+}
+
+// Parameter-IDs der Modulation eines Bands: b1_lfo (Quelle: Aus, LFO 1..4),
+// b1_lfo_freq, b1_lfo_gain, ... (Tiefe in Prozent des Reglerwegs, -100 .. +100)
+inline juce::String modSourceId (int stage, int slot)              { return paramId (stage, slot, "lfo"); }
+inline juce::String modDepthId (int stage, int slot, int target)   { return paramId (stage, slot, juce::String ("lfo_") + modTargetSuffix (target)); }
+
+// Wertebereich der Ziel-Parameter (gleich fuer alle Baender und EQs). Die Modulation
+// arbeitet auf dem Reglerweg (0..1), dadurch wirkt sie z. B. bei Freq in Oktaven.
+const juce::NormalisableRange<float>& modTargetRange (int target);
+
+// Modulation eines Bands: LFO (-1 = keiner) und Tiefe pro Ziel (-1 .. +1 = +-100 % Reglerweg)
+struct BandMod
+{
+    int lfo = -1;
+    std::array<float, numModTargets> depth {};
+
+    bool isActive() const
+    {
+        if (lfo < 0)
+            return false;
+
+        for (float d : depth)
+            if (std::abs (d) > 0.0005f)
+                return true;
+
+        return false;
+    }
+
+    bool modulates (int target) const   { return lfo >= 0 && std::abs (depth[(size_t) target]) > 0.0005f; }
+};
+
 struct BandSettings
 {
     bool on = true;
@@ -308,6 +441,14 @@ void computeRangeShapeStages (const BandSettings& settings, double sampleRate, B
 
 // Reihenfolge der benutzten Bereiche von tief nach hoch (Slots), liefert die Anzahl
 int sortRanges (const std::array<BandSettings, numSlots>& settings, std::array<int, maxBands>& order);
+
+// Range-Modus: Grenzen (rangeLo/rangeHi, smoothLo/smoothHi) aus den Frequenzen der Bereiche ableiten
+void assignRangeBounds (std::array<BandSettings, numSlots>& settings);
+
+// Modulation anwenden: lfoValues = momentane Werte der LFOs (-1..+1). Aendert nur Baender
+// mit aktiver Modulation; im Range-Modus werden danach die Grenzen neu bestimmt.
+void applyModulation (std::array<BandSettings, numSlots>& settings, const std::array<BandMod, numSlots>& mods,
+                      const std::array<float, numLfos>& lfoValues);
 
 // Biquad in Transposed Direct Form II
 struct Biquad
@@ -462,6 +603,26 @@ public:
     bool isSpectralProcessingActive() const;
 
     //--------------------------------------------------------------------------
+    // LFO-Modulation
+
+    // Modulation eines Bands, wie sie gerechnet wird (LFO -1, wenn das Band aus ist)
+    BandMod getBandMod (int stage, int slot) const;
+
+    // Momentaner Wert (-1..+1, so wie er gerade wirkt) und Phase (0..1) eines LFOs, fuer die Anzeige
+    float getLfoValue (int lfo) const;
+    float getLfoPhase (int lfo) const;
+
+    // Wird der LFO von irgendeinem Band (in irgendeinem EQ) benutzt?
+    bool isLfoUsed (int lfo) const;
+
+    // Wie getStageSettings, aber mit der momentanen Modulation (fuer Kurve und Punkte im Analyzer).
+    // Liefert true, wenn mindestens ein Band moduliert wird.
+    bool getModulatedStageSettings (int stage, std::array<BandSettings, numSlots>& result) const;
+
+    // Im Fenster ausgewaehlter LFO-Reiter (nur Anzeige)
+    std::atomic<int> editorLfo { 0 };
+
+    //--------------------------------------------------------------------------
     // Sidechain zwischen Baendern: Ziel-Band (stage, band) dieser Instanz reagiert auf den
     // Pegel des Quell-Bands einer Instanz (sourceUid = InstanceRegistry::getUid, auch die eigene).
     // Gespeichert wird die Verbindung beim Ziel. Nur normale Baender (keine Low/High Cuts).
@@ -504,6 +665,7 @@ public:
 
 private:
     static juce::AudioProcessorValueTreeState::ParameterLayout createLayout();
+    static void addModParameters (juce::AudioProcessorValueTreeState::ParameterLayout&, int stage, int slot, const juce::String& name);
     void pushToAnalyzer (const juce::AudioBuffer<float>& buffer, SampleFifo& fifo);
 
     struct BandParams
@@ -521,6 +683,19 @@ private:
         std::atomic<float>* release = nullptr;
         std::atomic<float>* spectral = nullptr;
         std::atomic<float>* smooth = nullptr;
+
+        // LFO-Modulation: Quelle (0 = aus, 1.. = LFO) und Tiefe pro Ziel (nullptr = gibt es nicht)
+        std::atomic<float>* lfo = nullptr;
+        std::array<std::atomic<float>*, numModTargets> depth {};
+    };
+
+    struct LfoParams
+    {
+        std::atomic<float>* shape = nullptr;
+        std::atomic<float>* rate  = nullptr;
+        std::atomic<float>* sync  = nullptr;
+        std::atomic<float>* div   = nullptr;
+        std::atomic<float>* phase = nullptr;
     };
 
     // Alles, was ein einzelner EQ zum Rechnen braucht
@@ -567,6 +742,13 @@ private:
 
         // Sidechain als Quelle: dieses Band wird gerade von einem Ziel gelesen
         std::array<bool, maxBands> publishKey {};
+
+        // LFO-Modulation: Zuordnung pro Band (pro Block gelesen), modulierte Einstellungen
+        // (pro Abschnitt neu) und die Einstellungen, mit denen die Filter zuletzt gerechnet wurden
+        std::array<BandMod, numSlots> mods {};
+        std::array<BandSettings, numSlots> modState, coeffState;
+        bool anyMod = false, wasModulated = false;
+        int modCountdown = 0;   // Samples bis zum naechsten Neuberechnen der Modulation
     };
 
     std::array<std::unique_ptr<Stage>, maxEqStages> stages;
@@ -582,6 +764,17 @@ private:
     void addMissingParameters (juce::XmlElement& xml) const;
     void readSidechainKeys (Stage&, int numSamples);
     void moveSidechainLink (int fromStage, int toStage);   // to = Kopie von from (from bleibt)
+    BandMod readBandMod (const Stage&, int slot) const;
+    void updateLfos (int numSamples);
+    void updateModulation (Stage&, int subBlock, std::array<bool, numSlots>& changed);
+    bool modulatesDynamics (const Stage&, int slot) const;
+
+    // LFOs (Audio-Thread): Phase in Perioden, geglaetteter Wert, Werte pro 16-Sample-Abschnitt
+    std::array<LfoParams, numLfos> lfoParams;
+    std::array<double, numLfos> lfoPhase {};
+    std::array<float, numLfos> lfoSmoothed {};
+    std::array<std::vector<float>, numLfos> lfoSub;
+    std::array<std::atomic<float>, numLfos> lfoValueDisplay {}, lfoPhaseDisplay {};
 
     // Sidechain-Verbindungen dieser Instanz als Ziel (nur Message-Thread, geschuetzt durch linkLock)
     mutable juce::CriticalSection linkLock;

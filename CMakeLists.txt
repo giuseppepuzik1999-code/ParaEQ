@@ -55,7 +55,9 @@ target_sources(ParaEQ PRIVATE
     Source/SpectrumTap.h
     Source/SidechainBus.h
     Source/StageTabs.cpp
-    Source/StageTabs.h)
+    Source/StageTabs.h
+    Source/LfoPanel.cpp
+    Source/LfoPanel.h)
 
 target_compile_definitions(ParaEQ PUBLIC
     JUCE_WEB_BROWSER=0

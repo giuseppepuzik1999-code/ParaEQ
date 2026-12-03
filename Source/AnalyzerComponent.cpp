@@ -479,8 +479,11 @@ void AnalyzerComponent::updateResponse()
     const double sr = getSampleRate();
 
     // Gleiche Berechnung wie im Audio-Thread (Node- und Range-Modus)
-    std::array<BandSettings, numSlots> settings;
+    std::array<BandSettings, numSlots> settings, live;
     audioProcessor.getStageSettings (stage, settings);
+
+    // LFO-Modulation: Kurve mit den momentanen (modulierten) Werten, eingestellte Kurve gestrichelt
+    const bool modulated = audioProcessor.getModulatedStageSettings (stage, live);
 
     std::array<float, numSlots> noDyn {}, dyn {};
     anyDynamicActive = false;
@@ -492,7 +495,7 @@ void AnalyzerComponent::updateResponse()
 
     for (int b = 0; b < numSlots; ++b)
     {
-        const auto& s = settings[(size_t) b];
+        const auto& s = live[(size_t) b];
 
         // Bei aktiver Dynamik zusaetzlich die Kurve mit der momentanen Gain-Aenderung
         // (im Spectral-Modus kommt die Dynamik weiter unten pro Frequenz dazu)
@@ -506,8 +509,10 @@ void AnalyzerComponent::updateResponse()
     std::array<BandStages, numSlots> dynamicStages, staticStages;
     computeStageFilters (settings, noDyn, sr, staticStages);
 
+    filterDynamicActive = filterDynamicActive || modulated;
+
     if (filterDynamicActive)
-        computeStageFilters (settings, dyn, sr, dynamicStages);
+        computeStageFilters (live, dyn, sr, dynamicStages);
 
     anyDynamicActive = filterDynamicActive;
 
@@ -526,7 +531,7 @@ void AnalyzerComponent::updateResponse()
 
             const double m = staticStages[b].getMagnitudeForFrequency (f, sr);
             staticMagnitude *= m;
-            magnitude *= filterDynamicActive ? dynamicStages[b].getMagnitudeForFrequency (f, sr) : m;
+            magnitude *= filterDynamicActive ? (live[b].on ? dynamicStages[b].getMagnitudeForFrequency (f, sr) : 1.0) : m;
         }
 
         // Spectral-Modus: Gain-Aenderung genau bei dieser Frequenz
@@ -887,6 +892,23 @@ void AnalyzerComponent::paint (juce::Graphics& g)
             // Threshold-Anzeige nur fuer das ausgewaehlte Band, sonst wird es bei mehreren Baendern unuebersichtlich
             if (b == selectedBand)
                 drawThreshold (g, b, pos);
+        }
+
+        // LFO-Modulation: Ring in der LFO-Farbe an der momentanen Position, mit Linie zum Punkt
+        if (const auto mod = audioProcessor.getBandMod (stage, b); mod.isActive() && s.on)
+        {
+            std::array<BandSettings, numSlots> live;
+            audioProcessor.getModulatedStageSettings (stage, live);
+            const auto& m = live[(size_t) b];
+            const float gainNow = isCutType (s.type) ? 0.0f : m.gain + audioProcessor.getDynamicGainDb (stage, b);
+            const juce::Point<float> now { juce::jlimit (plot.getX(), plot.getRight(), freqToX (m.freq)),
+                                           isCutType (s.type) ? pos.y : juce::jlimit (plot.getY(), plot.getBottom(), eqDbToY (gainNow)) };
+            const auto lc = lfoColour (mod.lfo);
+
+            g.setColour (lc.withAlpha (0.5f));
+            g.drawLine (juce::Line<float> (pos, now), 1.2f);
+            g.setColour (lc);
+            g.drawEllipse (now.x - 6.0f, now.y - 6.0f, 12.0f, 12.0f, 2.0f);
         }
 
         g.setColour (bandColour (b).withAlpha (alpha));

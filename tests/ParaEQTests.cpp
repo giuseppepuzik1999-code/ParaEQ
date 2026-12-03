@@ -136,6 +136,85 @@ namespace
         setParam (proc, paramId (3, "range"), -12.0f);
         setParam (proc, paramId (3, "spectral"), spectralMode ? 1.0f : 0.0f);
     }
+
+    // Einfache DAW-Position fuer Tempo-Sync-Tests
+    struct TestPlayHead : public juce::AudioPlayHead
+    {
+        double bpm = 120.0, ppq = 0.0;
+        bool playing = true;
+
+        juce::Optional<PositionInfo> getPosition() const override
+        {
+            PositionInfo info;
+            info.setBpm (bpm);
+            info.setPpqPosition (ppq);
+            info.setIsPlaying (playing);
+            info.setTimeSignature (TimeSignature { 4, 4 });
+            return info;
+        }
+    };
+
+    // Sinus durch den Prozessor schicken, Ausgang (Kanal 0) zurueckgeben
+    std::vector<float> runSine (EQAudioProcessor& proc, float freqHz, double seconds, float amplitude = 0.25f,
+                                double sampleRate = 48000.0, int blockSize = 512, TestPlayHead* playHead = nullptr)
+    {
+        const int numChannels = proc.getTotalNumOutputChannels();
+        proc.setPlayHead (playHead);
+        proc.setRateAndBufferSizeDetails (sampleRate, blockSize);
+        proc.prepareToPlay (sampleRate, blockSize);
+
+        juce::AudioBuffer<float> buffer (numChannels, blockSize);
+        juce::MidiBuffer midi;
+        const int total = (int) (sampleRate * seconds);
+        const double inc = juce::MathConstants<double>::twoPi * freqHz / sampleRate;
+        double phase = 0.0;
+        std::vector<float> out;
+
+        for (int start = 0; start < total; start += blockSize)
+        {
+            const int n = juce::jmin (blockSize, total - start);
+            buffer.setSize (numChannels, n, false, false, true);
+
+            for (int i = 0; i < n; ++i)
+            {
+                const float x = amplitude * (float) std::sin (phase);
+                phase += inc;
+                for (int ch = 0; ch < numChannels; ++ch)
+                    buffer.setSample (ch, i, x);
+            }
+
+            proc.processBlock (buffer, midi);
+
+            if (playHead != nullptr)
+                playHead->ppq += (double) n / sampleRate * playHead->bpm / 60.0;
+
+            for (int i = 0; i < n; ++i)
+                out.push_back (buffer.getSample (0, i));
+        }
+
+        proc.setPlayHead (nullptr);
+        return out;
+    }
+
+    // Pegel (dB relativ zur Amplitude) in 10-ms-Fenstern ab "from" Samples: kleinster und groesster Wert
+    std::pair<float, float> levelSpreadDb (const std::vector<float>& y, size_t from, float amplitude, double sampleRate = 48000.0)
+    {
+        const size_t win = (size_t) (sampleRate * 0.01);
+        float lo = 1000.0f, hi = -1000.0f;
+
+        for (size_t s = from; s + win <= y.size(); s += win)
+        {
+            double sum = 0.0;
+            for (size_t i = s; i < s + win; ++i)
+                sum += (double) y[i] * y[i];
+
+            const float db = (float) (10.0 * std::log10 (sum / (double) win / (0.5 * amplitude * amplitude) + 1e-20));
+            lo = juce::jmin (lo, db);
+            hi = juce::jmax (hi, db);
+        }
+
+        return { lo, hi };
+    }
 }
 
 //==============================================================================
@@ -341,6 +420,131 @@ public:
 
             expectLessThan (loud, -3.0f);
             expectWithinAbsoluteError (quiet, 0.0f, 0.5f);
+        }
+
+        beginTest ("LFO: Wellenformen bleiben zwischen -1 und +1");
+        {
+            for (int shape = 0; shape < numLfoShapes; ++shape)
+                for (int i = 0; i < 2000; ++i)
+                {
+                    const float v = lfoShapeValue (shape, i * 0.0137, 1);
+                    expect (v >= -1.0001f && v <= 1.0001f, "Form " + juce::String (shape));
+                }
+
+            expectWithinAbsoluteError (lfoShapeValue (lfoSine, 0.25, 1), 1.0f, 1.0e-5f);
+            expectWithinAbsoluteError (lfoShapeValue (lfoSawUp, 0.75, 1), 0.5f, 1.0e-5f);
+            expectEquals (lfoShapeValue (lfoSampleHold, 3.1, 1), lfoShapeValue (lfoSampleHold, 3.9, 1));
+        }
+
+        beginTest ("LFO auf Gain: Pegel schwankt, eingestellter Gain bleibt unveraendert");
+        {
+            EQAudioProcessor proc;
+            setParam (proc, paramId (1, "freq"), 1000.0f);
+            setParam (proc, paramId (1, "gain"), 0.0f);
+            setParam (proc, modSourceId (0, 1), 1.0f);          // LFO 1
+            setParam (proc, modDepthId (0, 1, modGain), 25.0f); // +-25 % von 36 dB = +-9 dB
+            setParam (proc, lfoParamId (0, "rate"), 2.0f);
+
+            const auto y = runSine (proc, 1000.0f, 1.5);
+            const auto [lo, hi] = levelSpreadDb (y, 24000, 0.25f);
+            expectWithinAbsoluteError (hi, 9.0f, 1.0f);
+            expectWithinAbsoluteError (lo, -9.0f, 1.0f);
+            expectEquals (proc.getBandSettings (0, 1).gain, 0.0f);
+
+            // Quelle aus: wieder flach
+            setParam (proc, modSourceId (0, 1), 0.0f);
+            expectWithinAbsoluteError (measureGainDb (proc, 1000.0f), 0.0f, 0.2f);
+        }
+
+        beginTest ("LFO auf Range (Dynamik) und Q: wirkt, auch wenn Range selbst auf Off steht");
+        {
+            EQAudioProcessor proc;
+            setParam (proc, paramId (1, "freq"), 1000.0f);
+            setParam (proc, paramId (1, "thresh"), -40.0f);
+            setParam (proc, modSourceId (0, 1), 2.0f);           // LFO 2
+            setParam (proc, modDepthId (0, 1, modRange), -60.0f);
+            setParam (proc, modDepthId (0, 1, modQ), 30.0f);
+            setParam (proc, lfoParamId (1, "rate"), 3.0f);
+            setParam (proc, lfoParamId (1, "shape"), (float) lfoTriangle);
+
+            const auto y = runSine (proc, 1000.0f, 1.5, 0.5f);
+            const auto [lo, hi] = levelSpreadDb (y, 24000, 0.5f);
+            expectLessThan (lo, -6.0f);              // zeitweise deutlich abgesenkt
+            expectGreaterThan (hi, lo + 5.0f);       // und wieder (fast) unveraendert
+        }
+
+        beginTest ("LFO Tempo-Sync: Phase folgt der Position der DAW");
+        {
+            EQAudioProcessor proc;
+            setParam (proc, lfoParamId (0, "sync"), 1.0f);
+            setParam (proc, lfoParamId (0, "div"), (float) defaultLfoDivision);   // 1/4 = eine Periode pro Schlag
+
+            TestPlayHead head;
+            head.bpm = 120.0;
+            head.ppq = 8.25;
+            runSine (proc, 1000.0f, 0.5, 0.25f, 48000.0, 480, &head);   // 0.5 s = 1 Schlag
+
+            // Nach genau einem Schlag wieder bei Phase 0.25
+            expectWithinAbsoluteError (proc.getLfoPhase (0), 0.25f, 0.01f);
+
+            // 1 Takt: Periode = 4 Schlaege
+            setParam (proc, lfoParamId (0, "div"), 3.0f);
+            head.ppq = 2.0;
+            runSine (proc, 1000.0f, 0.5, 0.25f, 48000.0, 480, &head);
+            expectWithinAbsoluteError (proc.getLfoPhase (0), 0.75f, 0.01f);
+
+            expectEquals (lfoDivisions[(size_t) defaultLfoDivision].amount, 1.0);
+        }
+
+        beginTest ("LFO auf Freq im Range-Modus und auf Low Cut: stabil, keine NaN");
+        {
+            EQAudioProcessor proc;
+            proc.setRangeMode (0, true);
+            setParam (proc, paramId (1, "gain"), 6.0f);
+            setParam (proc, modSourceId (0, 1), 3.0f);
+            setParam (proc, modDepthId (0, 1, modFreq), 100.0f);
+            setParam (proc, lfoParamId (2, "rate"), 20.0f);
+            setParam (proc, lfoParamId (2, "shape"), (float) lfoSampleHold);
+            setParam (proc, paramId (lowCutSlot, "on"), 1.0f);
+            setParam (proc, modSourceId (0, lowCutSlot), 4.0f);
+            setParam (proc, modDepthId (0, lowCutSlot, modFreq), 80.0f);
+            setParam (proc, modDepthId (0, lowCutSlot, modQ), 50.0f);
+            setParam (proc, lfoParamId (3, "rate"), 30.0f);
+
+            const auto y = runSine (proc, 300.0f, 1.0, 0.5f, 48000.0, 333);
+            bool finite = true;
+            float peak = 0.0f;
+
+            for (float v : y)
+            {
+                finite = finite && std::isfinite (v);
+                peak = juce::jmax (peak, std::abs (v));
+            }
+
+            expect (finite);
+            expectLessThan (peak, 8.0f);
+
+            std::array<BandSettings, numSlots> live;
+            expect (proc.getModulatedStageSettings (0, live));
+        }
+
+        beginTest ("LFO-Zuordnung wird mit dem Projekt gespeichert und beim Kopieren eines EQs mitgenommen");
+        {
+            EQAudioProcessor proc;
+            setParam (proc, modSourceId (0, 2), 2.0f);
+            setParam (proc, modDepthId (0, 2, modQ), -40.0f);
+            setParam (proc, lfoParamId (1, "sync"), 1.0f);
+
+            juce::MemoryBlock state;
+            proc.getStateInformation (state);
+
+            EQAudioProcessor other;
+            other.setStateInformation (state.getData(), (int) state.getSize());
+            expectEquals (other.getBandMod (0, 2).lfo, 1);
+            expectWithinAbsoluteError (other.getBandMod (0, 2).depth[(size_t) modQ], -0.4f, 0.001f);
+
+            const int copy = other.duplicateStage (0);
+            expectEquals (other.getBandMod (copy, 2).lfo, 1);
         }
 
         beginTest ("Spectral-Modus: Latenz wird gemeldet (nur wenn ein Band Spectral ist)");
