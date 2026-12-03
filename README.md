@@ -32,7 +32,7 @@ gebaut mit JUCE 8.
 - **Low Cut und High Cut** sind feste, eigene Filter (ganz links/rechts, Punkte „LC“/„HC“),
   Voreinstellung 20 Hz / 20 kHz. Alte Projekte laden weiter und klingen gleich: ein Band, das dort
   Low Cut oder High Cut war, wird automatisch zum festen Filter
-- Dynamischer EQ pro Band: Threshold, Range, Attack und Release
+- Dynamischer EQ pro Band: Threshold (bis -80 dBFS), Range (-36 bis +36 dB), Attack und Release
 - **Spectral-Modus** pro Band (Knopf „Spectral“ über Thresh/Range): Statt das ganze Band zu
   regeln, werden nur die einzelnen Frequenzen im Band abgesenkt (oder angehoben), die den
   Threshold überschreiten. Der Rest des Bands bleibt unberührt. Gut für wandernde

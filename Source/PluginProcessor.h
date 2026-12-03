@@ -156,9 +156,12 @@ namespace Dynamics
     constexpr float dbPerDb    = 0.5f;     // pro dB ueber dem Threshold aendert sich der Gain um 0.5 dB (wie 2:1)
     constexpr int   blockSize  = 16;       // Gain-Update alle 16 Samples (0.33 ms bei 48 kHz)
 
-    constexpr float minThreshDb = -60.0f;
+    // Threshold reicht bis -80 dBFS, damit die grosse Range bei 2:1 auch erreichbar ist
+    // (volle 36 dB brauchen 72 dB ueber dem Threshold)
+    constexpr float minThreshDb = -80.0f;
     constexpr float maxThreshDb = 0.0f;
-    constexpr float maxRangeDb  = 18.0f;   // Range: -18 dB (absenken) ... +18 dB (anheben)
+    constexpr float maxRangeDb  = 36.0f;   // Range: -36 dB (absenken) ... +36 dB (anheben)
+    constexpr float rangeSkew   = 0.6f;    // feinere Aufloesung um 0 dB am Regler
 }
 
 struct BandSettings

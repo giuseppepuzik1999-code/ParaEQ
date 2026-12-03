@@ -445,7 +445,7 @@ juce::AudioProcessorValueTreeState::ParameterLayout EQAudioProcessor::createLayo
             layout.add (std::make_unique<AudioParameterFloat> (
                 ParameterID { paramId (k, b, "range"), 1 },
                 name + " Range",
-                NormalisableRange<float> (-Dynamics::maxRangeDb, Dynamics::maxRangeDb, 0.1f),
+                NormalisableRange<float> (-Dynamics::maxRangeDb, Dynamics::maxRangeDb, 0.1f, Dynamics::rangeSkew, true),
                 0.0f,
                 AudioParameterFloatAttributes()
                     .withLabel ("dB")
