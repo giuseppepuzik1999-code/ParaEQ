@@ -707,6 +707,23 @@ public:
             expectWithinAbsoluteError (measureGainDb (proc, 1000.0f), 0.0f, 1.0f);   // Peak bei 4 kHz mit +3, Shelves
         }
 
+        beginTest ("Range-Modus: Low Cut / High Cut beim Umschalten standardmaessig aus");
+        {
+            EQAudioProcessor proc;
+            setParam (proc, paramId (lowCutSlot, "on"), 1.0f);
+            setParam (proc, paramId (highCutSlot, "on"), 1.0f);
+            proc.setRangeMode (0, true);
+            expect (! proc.getBandSettings (0, lowCutSlot).on);
+            expect (! proc.getBandSettings (0, highCutSlot).on);
+
+            // Im Range-Modus wieder eingeschaltet: Cut wirkt, Umschalten zurueck aendert nichts
+            setParam (proc, paramId (lowCutSlot, "on"), 1.0f);
+            setParam (proc, paramId (lowCutSlot, "freq"), 1000.0f);
+            expectLessThan (measureGainDb (proc, 50.0f), -30.0f);
+            proc.setRangeMode (0, false);
+            expect (proc.getBandSettings (0, lowCutSlot).on);
+        }
+
         beginTest ("Range-Modus: Dynamik und Spectral pro Bereich");
         {
             EQAudioProcessor proc;
