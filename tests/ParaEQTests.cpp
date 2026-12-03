@@ -911,6 +911,147 @@ public:
             expect (! restored->apvts.state.hasProperty ("instanceName"));
         }
 
+        beginTest ("Sidechain zwischen Instanzen: Bass-Band reagiert auf Kick-Band");
+        {
+            auto& registry = InstanceRegistry::get();
+            auto kick = std::make_unique<EQAudioProcessor>();
+            auto bass = std::make_unique<EQAudioProcessor>();
+            constexpr double sr = 48000.0;
+            constexpr int bs = 512;
+
+            // Kick: Band 4 = Peak 60 Hz (ohne eigene Dynamik), Bass: Band 4 = Peak 1 kHz
+            for (auto* p : { kick.get(), bass.get() })
+            {
+                setParam (*p, paramId (3, "used"), 1.0f);
+                setParam (*p, paramId (3, "on"), 1.0f);
+                setParam (*p, paramId (3, "type"), (float) typePeak);
+                setParam (*p, paramId (3, "q"), 1.0f);
+                p->setRateAndBufferSizeDetails (sr, bs);
+                p->prepareToPlay (sr, bs);
+            }
+
+            setParam (*kick, paramId (3, "freq"), 60.0f);
+            setParam (*bass, paramId (3, "freq"), 1000.0f);
+
+            bass->connectSidechain (0, 3, { registry.getUid (*kick), 0, 3 });
+            expect (bass->isSidechainResolved (0, 3));
+            expectWithinAbsoluteError (bass->getBandSettings (0, 3).range, -6.0f, 0.01f);   // Startwerte
+            expectWithinAbsoluteError (bass->getBandSettings (0, 3).thresh, -30.0f, 0.01f);
+            expect (bass->getBandSettings (0, 3).externalKey);
+
+            // Kick laut (60 Hz, -6 dBFS) oder still; Bass immer leise (1 kHz, -40 dBFS, unter dem
+            // Threshold). Liefert die Pegelaenderung des Basses am Ende (dB).
+            auto run = [&] (bool kickPlays, bool bassFirst)
+            {
+                juce::AudioBuffer<float> kb (2, bs), bb (2, bs);
+                juce::MidiBuffer midi;
+                double phaseK = 0.0, phaseB = 0.0, sumIn = 0.0, sumOut = 0.0;
+                const int numBlocks = (int) (sr / bs);   // 1 Sekunde
+
+                for (int blk = 0; blk < numBlocks; ++blk)
+                {
+                    for (int i = 0; i < bs; ++i)
+                    {
+                        const float k = kickPlays ? 0.5f * (float) std::sin (phaseK) : 0.0f;
+                        const float b = 0.01f * (float) std::sin (phaseB);
+                        phaseK += juce::MathConstants<double>::twoPi * 60.0 / sr;
+                        phaseB += juce::MathConstants<double>::twoPi * 1000.0 / sr;
+
+                        for (int ch = 0; ch < 2; ++ch)
+                        {
+                            kb.setSample (ch, i, k);
+                            bb.setSample (ch, i, b);
+                        }
+
+                        if (blk >= numBlocks - 20)
+                            sumIn += (double) b * b;
+                    }
+
+                    if (bassFirst)
+                    {
+                        bass->processBlock (bb, midi);
+                        kick->processBlock (kb, midi);
+                    }
+                    else
+                    {
+                        kick->processBlock (kb, midi);
+                        bass->processBlock (bb, midi);
+                    }
+
+                    if (blk >= numBlocks - 20)
+                        for (int i = 0; i < bs; ++i)
+                            sumOut += (double) bb.getSample (0, i) * bb.getSample (0, i);
+                }
+
+                return (float) (10.0 * std::log10 (sumOut / sumIn));
+            };
+
+            // Kick ca. -9 dBFS im Band, 21 dB ueber -30 -> 10,5 dB, begrenzt auf Range -6 dB
+            expectWithinAbsoluteError (run (true, false), -6.0f, 0.5f);
+            expectWithinAbsoluteError (run (false, false), 0.0f, 0.3f);    // Kick still -> Bass frei
+            expectWithinAbsoluteError (run (true, true), -6.0f, 0.5f);     // andere Reihenfolge (1 Block spaeter)
+            expectLessThan (bass->getDetectedLevelDb (0, 3), -3.0f);       // Anzeige zeigt den Kick-Pegel
+            expectGreaterThan (bass->getDetectedLevelDb (0, 3), -15.0f);
+
+            // Speichern/Laden: Verbindung bleibt, auch wenn die Quelle neu geladen wird
+            juce::MemoryBlock kickState, bassState;
+            kick->getStateInformation (kickState);
+            bass->getStateInformation (bassState);
+            bass.reset();
+            kick.reset();
+
+            bass = std::make_unique<EQAudioProcessor>();
+            bass->setStateInformation (bassState.getData(), (int) bassState.getSize());
+            expect (bass->getSidechainLink (0, 3).has_value());
+            expect (! bass->isSidechainResolved (0, 3));   // Kick noch nicht geladen
+
+            kick = std::make_unique<EQAudioProcessor>();
+            kick->setStateInformation (kickState.getData(), (int) kickState.getSize());
+            expect (bass->isSidechainResolved (0, 3));
+            for (auto* p : { kick.get(), bass.get() })
+            {
+                p->setRateAndBufferSizeDetails (sr, bs);
+                p->prepareToPlay (sr, bs);
+            }
+            expectWithinAbsoluteError (run (true, false), -6.0f, 0.5f);
+
+            // Kopie der Kick-Spur bekommt eine eigene Kennung
+            auto kickCopy = std::make_unique<EQAudioProcessor>();
+            kickCopy->setStateInformation (kickState.getData(), (int) kickState.getSize());
+            expect (registry.getUid (*kickCopy) != registry.getUid (*kick));
+
+            // Quelle geloescht -> keine Wirkung mehr, kein Absturz
+            kick.reset();
+            expect (! bass->isSidechainResolved (0, 3));
+            {
+                juce::AudioBuffer<float> bb (2, bs);
+                juce::MidiBuffer midi;
+                bb.clear();
+                bass->processBlock (bb, midi);
+            }
+
+            // Band entfernen trennt die Verbindung
+            bass->removeBand (0, 3);
+            expect (! bass->getSidechainLink (0, 3).has_value());
+        }
+
+        beginTest ("Sidechain: EQs verschieben/entfernen nimmt die Verbindung mit");
+        {
+            auto src = std::make_unique<EQAudioProcessor>();
+            auto dst = std::make_unique<EQAudioProcessor>();
+            const auto uid = InstanceRegistry::get().getUid (*src);
+
+            dst->addStage();
+            dst->setSidechainLink (0, 1, EQAudioProcessor::SidechainLink { uid, 0, 1 });
+            expect (dst->moveStage (0, +1) == 1);
+            expect (! dst->getSidechainLink (0, 1).has_value());
+            expect (dst->getSidechainLink (1, 1).has_value());
+            dst->removeStage (0);
+            expect (dst->getSidechainLink (0, 1).has_value());
+            dst->removeStage (0);   // letzter EQ bleibt
+            expect (dst->getSidechainLink (0, 1).has_value());
+        }
+
         beginTest ("Instanzen-Menue: anderes Plugin im Fenster bearbeiten, Vergleich, Loeschen");
         {
             EQAudioProcessor own;

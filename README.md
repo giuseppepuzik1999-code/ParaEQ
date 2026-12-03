@@ -5,7 +5,7 @@ gebaut mit JUCE 8.
 
 ![ParaEQ](docs/screenshot.png)
 
-**Was er kann (Version 0.10.0):**
+**Was er kann (Version 0.11.0):**
 
 - **Mehrere EQs in Reihe** (bis zu 4) in einer Plugin-Instanz: Reiter oben über dem Analyzer
   („EQ 1“, „EQ 2“ …). Klick auf einen Reiter zeigt diesen EQ, „+ EQ“ hängt einen neuen an (startet
@@ -57,6 +57,15 @@ gebaut mit JUCE 8.
   EQ. Name, Reihenfolge und
   Ausblenden werden im Projekt gespeichert. Hinweis: Instanzen, die in FL Studio „gebridged“ bzw. in
   einem eigenen Prozess laufen, erscheinen nicht in der Liste.
+- **Sidechain zwischen Instanzen** (im Vergleich, Knopf „Sidechain“ in der Zeile der Instanz, die
+  reagieren soll): Band wählen → Instanz → (EQ) → Band, auf dessen Pegel es hören soll. Beispiel:
+  Band 4 im EQ auf dem Bass reagiert auf Band 4 (60 Hz) im EQ auf der Kick. Threshold, Range,
+  Attack und Release des Bass-Bands gelten wie immer, nur der Pegel kommt von der Kick. Hat das
+  Band noch keine Dynamik, werden Range −6 dB und Threshold −30 dBFS vorgeschlagen. Die
+  Verbindung erscheint als orange Linie, das Band zeigt „SC“ und wird im Projekt gespeichert.
+  Grenzen: rechnet die DAW die Kick-Spur nach der Bass-Spur, kommt der Pegel einen Audio-Puffer
+  später an (bei 512 Samples ca. 11 ms). Gebridgte Instanzen bzw. eigene Prozesse gehen nicht.
+  Ein Band mit Sidechain läuft ohne Spectral-Modus.
 
 ---
 

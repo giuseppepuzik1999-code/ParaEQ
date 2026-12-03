@@ -11,6 +11,41 @@ namespace
     constexpr int headerHeight = 58;                         // Knoepfe + Frequenzbeschriftung
 
     const juce::Colour ownColour { 0xff5ec8ff };
+    const juce::Colour sidechainColour { 0xffffa040 };
+
+    juce::String formatFreq (float f)
+    {
+        return f < 1000.0f ? juce::String (juce::roundToInt (f)) + " Hz"
+                           : juce::String (f / 1000.0f, f < 10000.0f ? 1 : 0) + " kHz";
+    }
+
+    // "Band 2 (Peak, 80 Hz)"
+    juce::String bandText (const EQAudioProcessor& p, int stage, int band)
+    {
+        static const juce::StringArray types { "Peak", "Low Shelf", "High Shelf", "Low Cut", "High Cut" };
+        const auto s = p.getBandSettings (stage, band);
+        const auto type = p.isRangeMode (stage) ? juce::String ("Bereich ab") : types[s.type];
+        return "Band " + juce::String (band + 1) + "  (" + type + " " + formatFreq (s.freq) + ")";
+    }
+
+    // Kurzform fuer die Anzeige: "Kick \xc2\xb7 B1" bzw. "Kick \xc2\xb7 EQ 2 \xc2\xb7 B1"
+    juce::String shortBandName (const EQAudioProcessor& p, int stage, int band, bool withInstance)
+    {
+        juce::String t;
+
+        if (withInstance)
+            t << InstanceRegistry::get().getDisplayName (p) << juce::String::fromUTF8 (" \xc2\xb7 ");
+
+        if (p.getNumStages() > 1)
+            t << stageName (stage) << juce::String::fromUTF8 (" \xc2\xb7 ");
+
+        return t + "B" + juce::String (band + 1);
+    }
+
+    bool sameLink (const std::optional<EQAudioProcessor::SidechainLink>& l, const juce::String& uid, int stage, int band)
+    {
+        return l.has_value() && l->sourceUid == uid && l->sourceStage == stage && l->sourceBand == band;
+    }
 }
 
 float InstanceOverview::freqToX (float freq, float width)
@@ -39,6 +74,11 @@ public:
         downButton.onClick = [this] { InstanceRegistry::get().move (processor, +1); };
         addAndMakeVisible (upButton);
         addAndMakeVisible (downButton);
+
+        sidechainButton.setTooltip (juce::String::fromUTF8 ("Ein Band dieser Instanz auf den Pegel eines Bands einer anderen Instanz reagieren lassen (Sidechain)"));
+        sidechainButton.setColour (juce::TextButton::textColourOffId, sidechainColour);
+        sidechainButton.onClick = [this] { showSidechainMenu(); };
+        addAndMakeVisible (sidechainButton);
 
         openButton.setTooltip ("In diesem Fenster bearbeiten");
         openButton.onClick = [this] { open(); };
@@ -151,8 +191,12 @@ public:
             buttons.removeFromLeft (4);
             downButton.setBounds (buttons.removeFromLeft (30));
             buttons.removeFromLeft (10);
-            openButton.setBounds (buttons.removeFromLeft (90));
+            openButton.setBounds (buttons.removeFromLeft (84));
+            buttons.removeFromLeft (6);
+            sidechainButton.setBounds (buttons.removeFromLeft (84));
         }
+
+        sidechainButton.setVisible (! hidden);
     }
 
     void paint (juce::Graphics& g) override
@@ -238,9 +282,237 @@ public:
         }
 
         paintSpectrum (g, accent);
+        paintSidechainInfo (g);
+    }
+
+    // Punkt eines Bands im Spektrum (Zeilen-Koordinaten): Frequenz und momentaner Gain
+    std::optional<juce::Point<float>> bandPoint (int stage, int band) const
+    {
+        if (hidden || stage >= processor.getNumStages() || ! processor.isBandUsed (stage, band))
+            return std::nullopt;
+
+        const auto area = spectrumArea().toFloat();
+        const auto s = processor.getBandSettings (stage, band);
+        const float db = juce::jlimit (-eqRangeDb, eqRangeDb, s.gain + processor.getDynamicGainDb (stage, band));
+        const float x = area.getX() + freqToX (juce::jlimit (minFreq, maxFreq, s.freq), area.getWidth());
+        return juce::Point<float> (x, juce::jmap (db, -eqRangeDb, eqRangeDb, area.getBottom() - 2.0f, area.getY() + 2.0f));
+    }
+
+    //--------------------------------------------------------------------------
+    // Sidechain-Menue: zuerst das Band dieser Instanz, das reagieren soll (Ziel),
+    // dann Instanz -> (EQ) -> Band, dessen Pegel es steuert (Quelle)
+    void showSidechainMenu()
+    {
+        auto& registry = InstanceRegistry::get();
+        const auto instances = registry.getInstances();
+        const auto targetUid = registry.getUid (processor);
+
+        juce::PopupMenu menu;
+        menu.addSectionHeader (juce::String::fromUTF8 ("Welches Band soll reagieren? (Threshold/Range dieses Bands)"));
+
+        const int n = processor.getNumStages();
+        bool anyBand = false, anyLink = false;
+
+        for (int k = 0; k < n; ++k)
+        {
+            juce::PopupMenu stageMenu;
+
+            for (int b = 0; b < maxBands; ++b)
+            {
+                if (! processor.isBandUsed (k, b))
+                    continue;
+
+                const auto link = processor.getSidechainLink (k, b);
+                auto text = bandText (processor, k, b);
+
+                if (link.has_value())
+                {
+                    text << juce::String::fromUTF8 ("   \xe2\x97\x80 ") << linkSourceText (*link);
+                    anyLink = true;
+                }
+
+                stageMenu.addSubMenu (text, buildSourceMenu (targetUid, k, b, link, instances), true, nullptr, link.has_value());
+                anyBand = true;
+            }
+
+            if (n > 1)
+                menu.addSubMenu (stageName (k), stageMenu, stageMenu.getNumItems() > 0);
+            else
+                for (juce::PopupMenu::MenuItemIterator it (stageMenu); it.next();)
+                    menu.addItem (it.getItem());
+        }
+
+        if (! anyBand)
+            menu.addItem (juce::String::fromUTF8 ("Keine B\xc3\xa4nder vorhanden"), false, false, nullptr);
+
+        if (anyLink)
+        {
+            menu.addSeparator();
+            menu.addItem ("Alle Sidechains dieser Instanz trennen", [targetUid]
+            {
+                if (auto* t = InstanceRegistry::get().findByUid (targetUid))
+                    for (int k = 0; k < maxEqStages; ++k)
+                        for (int b = 0; b < maxBands; ++b)
+                            t->setSidechainLink (k, b, std::nullopt);
+            });
+        }
+
+        menu.addSeparator();
+        menu.addItem (juce::String::fromUTF8 ("Hinweis: \"Bridged\" bzw. in eigenem Prozess laufende Instanzen sind nicht erreichbar"),
+                      false, false, nullptr);
+
+        menu.showMenuAsync (juce::PopupMenu::Options().withTargetComponent (&sidechainButton));
+    }
+
+    juce::PopupMenu buildSourceMenu (const juce::String& targetUid, int targetStage, int targetBand,
+                                     const std::optional<EQAudioProcessor::SidechainLink>& current,
+                                     const std::vector<EQAudioProcessor*>& instances) const
+    {
+        auto& registry = InstanceRegistry::get();
+        juce::PopupMenu menu;
+        menu.addSectionHeader ("Reagiert auf den Pegel von ...");
+
+        for (auto* p : instances)
+        {
+            const auto sourceUid = registry.getUid (*p);
+            const int ns = p->getNumStages();
+            juce::PopupMenu instMenu;
+            bool instTicked = false;
+
+            for (int k = 0; k < ns; ++k)
+            {
+                juce::PopupMenu stageMenu;
+                bool stageTicked = false;
+
+                for (int b = 0; b < maxBands; ++b)
+                {
+                    if (! p->isBandUsed (k, b) || (p == &processor && k == targetStage && b == targetBand))
+                        continue;
+
+                    const bool ticked = sameLink (current, sourceUid, k, b);
+                    stageTicked = stageTicked || ticked;
+
+                    stageMenu.addItem (bandText (*p, k, b), true, ticked, [targetUid, targetStage, targetBand, sourceUid, k, b]
+                    {
+                        // Ziel ueber die Kennung suchen: die Instanz koennte inzwischen geloescht sein
+                        if (auto* t = InstanceRegistry::get().findByUid (targetUid))
+                            t->connectSidechain (targetStage, targetBand, { sourceUid, k, b });
+                    });
+                }
+
+                instTicked = instTicked || stageTicked;
+
+                if (ns > 1)
+                    instMenu.addSubMenu (stageName (k), stageMenu, stageMenu.getNumItems() > 0, nullptr, stageTicked);
+                else
+                    for (juce::PopupMenu::MenuItemIterator it (stageMenu); it.next();)
+                        instMenu.addItem (it.getItem());
+            }
+
+            auto name = registry.getDisplayName (*p);
+            if (p == &processor)
+                name << " (diese Instanz)";
+
+            menu.addSubMenu (name, instMenu, instMenu.getNumItems() > 0, nullptr, instTicked);
+        }
+
+        if (instances.size() < 2)
+            menu.addItem (juce::String::fromUTF8 ("Keine weitere ParaEQ-Instanz gefunden"), false, false, nullptr);
+
+        if (current.has_value())
+        {
+            menu.addSeparator();
+            menu.addItem ("Sidechain trennen", [targetUid, targetStage, targetBand]
+            {
+                if (auto* t = InstanceRegistry::get().findByUid (targetUid))
+                    t->setSidechainLink (targetStage, targetBand, std::nullopt);
+            });
+        }
+
+        return menu;
+    }
+
+    static juce::String linkSourceText (const EQAudioProcessor::SidechainLink& link)
+    {
+        if (auto* src = InstanceRegistry::get().findByUid (link.sourceUid))
+            return shortBandName (*src, link.sourceStage, link.sourceBand, true);
+
+        return "Quelle nicht gefunden";
     }
 
 private:
+    // Liste der Sidechains oben links im Spektrum: als Ziel (reagiert auf ...) und als Quelle
+    void paintSidechainInfo (juce::Graphics& g) const
+    {
+        juce::StringArray lines;
+        std::vector<bool> problem;
+
+        for (int k = 0; k < processor.getNumStages(); ++k)
+        {
+            for (int b = 0; b < maxBands; ++b)
+            {
+                const auto link = processor.getSidechainLink (k, b);
+
+                if (! link.has_value() || ! processor.isBandUsed (k, b))
+                    continue;
+
+                const auto s = processor.getBandSettings (k, b);
+                juce::String line = shortBandName (processor, k, b, false)
+                                  + juce::String::fromUTF8 (" \xe2\x97\x80 ") + linkSourceText (*link);
+                const bool resolved = processor.isSidechainResolved (k, b);
+
+                if (! hasDynamics (s))
+                    line << "   (Range = 0, ohne Wirkung)";
+                else if (resolved)
+                    line << "   " << juce::String (processor.getDynamicGainDb (k, b), 1) << " dB";
+
+                lines.add (line);
+                problem.push_back (! resolved || ! hasDynamics (s));
+            }
+        }
+
+        // Als Quelle: welche Baender anderer Instanzen auf diese hoeren
+        auto& registry = InstanceRegistry::get();
+        const auto uid = registry.getUid (processor);
+
+        for (auto* p : registry.getInstances())
+        {
+            for (int k = 0; k < p->getNumStages(); ++k)
+            {
+                for (int b = 0; b < maxBands; ++b)
+                {
+                    const auto link = p->getSidechainLink (k, b);
+
+                    if (! link.has_value() || link->sourceUid != uid || ! p->isBandUsed (k, b))
+                        continue;
+
+                    lines.add (shortBandName (processor, link->sourceStage, link->sourceBand, false)
+                               + juce::String::fromUTF8 (" \xe2\x96\xb6 ") + shortBandName (*p, k, b, p != &processor));
+                    problem.push_back (! processor.isBandUsed (link->sourceStage, link->sourceBand));
+                }
+            }
+        }
+
+        if (lines.isEmpty())
+            return;
+
+        const auto area = spectrumArea().reduced (6, 4);
+        const int lineH = 15;
+        const int maxLines = juce::jmax (1, area.getHeight() / lineH - 1);
+        auto box = juce::Rectangle<int> (area.getX(), area.getY(), 300, lineH * juce::jmin (maxLines, lines.size()) + 6);
+
+        g.setColour (juce::Colours::black.withAlpha (0.55f));
+        g.fillRoundedRectangle (box.toFloat(), 4.0f);
+        g.setFont (juce::FontOptions (11.5f));
+
+        for (int i = 0; i < lines.size() && i < maxLines; ++i)
+        {
+            g.setColour (problem[(size_t) i] ? juce::Colours::white.withAlpha (0.45f) : sidechainColour);
+            g.drawText ("SC  " + lines[i], box.getX() + 6, box.getY() + 3 + i * lineH, box.getWidth() - 10, lineH,
+                        juce::Justification::centredLeft, true);
+        }
+    }
+
     SpectrumTap& currentTap() { return viewStage < 0 ? processor.getCompareTap() : processor.getStageTap (viewStage); }
 
     // Knopf i: 0 = "Alle", 1.. = EQ 1..
@@ -456,6 +728,7 @@ private:
     juce::TextButton upButton { juce::String::fromUTF8 ("\xe2\x96\xb2") };
     juce::TextButton downButton { juce::String::fromUTF8 ("\xe2\x96\xbc") };
     juce::TextButton openButton { juce::String::fromUTF8 ("\xc3\x96" "ffnen") };
+    juce::TextButton sidechainButton { "Sidechain" };
 
     std::array<float, (size_t) SpectrumTap::size> samples {};
     std::array<float, (size_t) SpectrumTap::size * 2> fftData {};
@@ -465,6 +738,82 @@ private:
     juce::uint32 lastWritten = 0;
     int viewStage = -1;        // -1 = alle EQs zusammen
     int numShownStages = 1;
+};
+
+//==============================================================================
+// Linien von der Quelle (Band einer Instanz) zum Ziel (Band einer anderen Instanz),
+// ueber den Zeilen gezeichnet
+class InstanceOverview::LinkLayer : public juce::Component
+{
+public:
+    explicit LinkLayer (InstanceOverview& o) : overview (o)
+    {
+        setInterceptsMouseClicks (false, false);
+    }
+
+    void paint (juce::Graphics& g) override
+    {
+        auto& registry = InstanceRegistry::get();
+
+        auto findRow = [this] (const EQAudioProcessor* p) -> Row*
+        {
+            for (auto& r : overview.rows)
+                if (&r->getProcessor() == p)
+                    return r.get();
+            return nullptr;
+        };
+
+        for (auto& targetRow : overview.rows)
+        {
+            auto& target = targetRow->getProcessor();
+
+            for (int k = 0; k < target.getNumStages(); ++k)
+            {
+                for (int b = 0; b < maxBands; ++b)
+                {
+                    const auto link = target.getSidechainLink (k, b);
+
+                    if (! link.has_value())
+                        continue;
+
+                    auto* sourceRow = findRow (registry.findByUid (link->sourceUid));
+                    const auto pt = targetRow->bandPoint (k, b);
+
+                    if (sourceRow == nullptr || ! pt.has_value())
+                        continue;
+
+                    const auto ps = sourceRow->bandPoint (link->sourceStage, link->sourceBand);
+
+                    if (! ps.has_value())
+                        continue;
+
+                    const auto a = *ps + sourceRow->getPosition().toFloat();
+                    const auto t = *pt + targetRow->getPosition().toFloat();
+                    const bool active = std::abs (target.getDynamicGainDb (k, b)) > 0.1f;
+
+                    // Bogen nach rechts, damit er sich von der Kurve abhebt
+                    juce::Path path;
+                    path.startNewSubPath (a);
+                    const float bulge = juce::jlimit (30.0f, 120.0f, std::abs (t.y - a.y) * 0.3f);
+                    path.cubicTo (a.translated (bulge, (t.y - a.y) * 0.25f), t.translated (bulge, (a.y - t.y) * 0.25f), t);
+
+                    g.setColour (sidechainColour.withAlpha (active ? 0.95f : 0.55f));
+                    juce::Path dashed;
+                    const float dashes[] = { 6.0f, 4.0f };
+                    juce::PathStrokeType (1.6f).createDashedStroke (dashed, path, dashes, 2);
+                    g.fillPath (dashed);
+
+                    // Quelle: Ring, Ziel: gefuellter Punkt (heller, wenn die Dynamik gerade arbeitet)
+                    g.drawEllipse (juce::Rectangle<float> (10.0f, 10.0f).withCentre (a), 2.0f);
+                    g.setColour (sidechainColour.withAlpha (active ? 1.0f : 0.6f));
+                    g.fillEllipse (juce::Rectangle<float> (active ? 11.0f : 9.0f, active ? 11.0f : 9.0f).withCentre (t));
+                }
+            }
+        }
+    }
+
+private:
+    InstanceOverview& overview;
 };
 
 //==============================================================================
@@ -483,6 +832,9 @@ InstanceOverview::InstanceOverview (EQAudioProcessor& ownProcessor)
     };
     addAndMakeVisible (showAllButton);
 
+    linkLayer = std::make_unique<LinkLayer> (*this);
+    rowHolder.addAndMakeVisible (*linkLayer);
+
     viewport.setViewedComponent (&rowHolder, false);
     viewport.setScrollBarsShown (true, false);
     addAndMakeVisible (viewport);
@@ -496,6 +848,7 @@ InstanceOverview::~InstanceOverview()
     InstanceRegistry::get().removeListener (this);
     InstanceRegistry::get().removeChangeListener (this);
     rows.clear();
+    linkLayer.reset();
 }
 
 void InstanceOverview::visibilityChanged()
@@ -558,6 +911,8 @@ void InstanceOverview::timerCallback()
 {
     for (auto& r : rows)
         r->update (fft);
+
+    linkLayer->repaint();
 }
 
 void InstanceOverview::resized()
@@ -596,6 +951,8 @@ void InstanceOverview::layoutRows()
     }
 
     rowHolder.setSize (width, juce::jmax (y, 1));
+    linkLayer->setBounds (rowHolder.getLocalBounds());
+    linkLayer->toFront (false);
 }
 
 void InstanceOverview::paint (juce::Graphics& g)
@@ -619,6 +976,6 @@ void InstanceOverview::paint (juce::Graphics& g)
     }
 
     g.drawText ("Instanz", juce::Rectangle<int> (vp.getX() + 10, vp.getY() - 18, 200, 16), juce::Justification::centredLeft);
-    g.drawText (juce::String::fromUTF8 ("Spektrum nach dem EQ  \xc2\xb7  wei\xc3\x9f" "e Linie = EQ-Kurve (\xc2\xb1" "24 dB)  \xc2\xb7  farbig = einzelne EQs"),
-                juce::Rectangle<int> (vp.getRight() - 600, vp.getY() - 48, 590, 18), juce::Justification::centredRight);
+    g.drawText (juce::String::fromUTF8 ("Spektrum nach dem EQ  \xc2\xb7  wei\xc3\x9f" "e Linie = EQ-Kurve (\xc2\xb1" "24 dB)  \xc2\xb7  farbig = einzelne EQs  \xc2\xb7  orange = Sidechain"),
+                juce::Rectangle<int> (vp.getRight() - 700, vp.getY() - 48, 690, 18), juce::Justification::centredRight);
 }

@@ -1,10 +1,10 @@
 #pragma once
 
 #include <juce_audio_processors/juce_audio_processors.h>
+#include "PluginProcessor.h"
+#include <memory>
 #include <optional>
 #include <vector>
-
-class EQAudioProcessor;
 
 // Liste aller ParaEQ-Instanzen, die gerade im selben Programm (DAW-Prozess) laufen.
 // Jede Instanz traegt sich im Konstruktor ein und im Destruktor wieder aus.
@@ -62,6 +62,21 @@ public:
     void saveToXml (const EQAudioProcessor&, juce::XmlElement&) const;
     void loadFromXml (const EQAudioProcessor&, juce::XmlElement&);
 
+    //--------------------------------------------------------------------------
+    // Sidechain zwischen Instanzen
+
+    // Feste Kennung der Instanz (wird im Projekt gespeichert, damit Verbindungen nach dem
+    // Laden wieder zur richtigen Instanz finden). Kopien einer Spur bekommen eine neue.
+    juce::String getUid (const EQAudioProcessor&) const;
+    EQAudioProcessor* findByUid (const juce::String& uid) const;
+
+    // Pegel-Austausch der Instanz (bleibt bis zum Programmende gueltig)
+    SidechainBus* getBus (const EQAudioProcessor&) const;
+    SidechainBus* findBusByUid (const juce::String& uid) const;
+
+    // Alle Instanzen suchen ihre Sidechain-Quellen neu
+    void resolveAllSidechains();
+
     // Namen haben sich geaendert -> alle offenen Fenster asynchron neu zeichnen
     void notifyChanged() { sendChangeMessage(); }
 
@@ -77,7 +92,13 @@ private:
         double sortKey = 0.0;
         bool hidden = false;
         int creationIndex = 0;
+        juce::String uid;
+        SidechainBus* bus = nullptr;
     };
+
+    // Busse werden nie geloescht, nur an neue Instanzen weitergegeben
+    std::vector<std::unique_ptr<SidechainBus>> busPool;
+    std::vector<SidechainBus*> freeBuses;
 
     std::vector<Entry*> sortedEntries();   // Aufrufer haelt den Lock
     void renumber();                       // sortKey = 0, 1, 2 ... in aktueller Reihenfolge
