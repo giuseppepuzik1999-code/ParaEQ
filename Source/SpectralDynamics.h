@@ -41,8 +41,11 @@ public:
     // Kommt ohne Speicherallokation aus (laeuft im Audio-Thread).
     void setBand (int band, const BandSettings& settings, bool active);
 
-    // Bearbeitet die Kanaele "in place" (Ausgang ist um getLatencySamples() verzoegert)
-    void process (float* const* channels, int numChannels, int numSamples);
+    // Bearbeitet die Kanaele "in place" (Ausgang ist um getLatencySamples() verzoegert).
+    // keys: pro Band das Signal des Sidechain-Quell-Bands (nur bei Baendern mit externalKey,
+    // sonst nullptr). Solche Baender erkennen den Pegel pro Frequenz an diesem Signal.
+    void process (float* const* channels, int numChannels, int numSamples,
+                  const float* const* keys = nullptr);
 
     // Anzeige (thread-sicher lesbar): momentane Gain-Aenderung aller Spectral-Baender bei einer
     // Frequenz, sowie pro Band die staerkste Gain-Aenderung und der hoechste erkannte Pegel.
@@ -62,6 +65,7 @@ private:
         float attackCoeff = 0.0f, releaseCoeff = 0.0f;
         std::vector<float> weight;          // 0..1 pro Bin (Form des Bands)
         std::vector<float> envelope;        // Huellkurve pro Bin (linear)
+        std::vector<float> keyIn;           // Sidechain: Eingangsfenster des Quell-Signals
     };
 
     double sampleRate = 44100.0;
@@ -79,7 +83,11 @@ private:
     int readPos = 0;            // Leseposition im Ausgangs-Akkumulator
 
     std::vector<float> binLevelDb;      // erkannter Pegel pro Bin (Stereo gekoppelt)
-    std::vector<float> gainDb, smoothedGainDb, gainLin;
+    std::vector<float> keyLevelDb;      // Sidechain: Pegel pro Bin des Quell-Signals (ein Band nach dem anderen)
+    std::vector<float> keyFft;          // FFT-Puffer dafuer
+    std::array<int, numSlots> keyBands {};   // Baender mit Sidechain (fuer process)
+    int numKeyBands = 0;
+    std::vector<float> gainDb, dilatedGainDb, smoothedGainDb, gainLin;
 
     std::array<Band, numSlots> bands;
 

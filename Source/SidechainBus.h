@@ -3,6 +3,7 @@
 #include <juce_core/juce_core.h>
 #include <array>
 #include <atomic>
+#include <memory>
 
 // Sidechain zwischen Instanzen (und zwischen EQs/Baendern derselben Instanz):
 // Jede Instanz hat einen SidechainBus. Darin legt sie fuer jedes Band jedes EQs den Pegel
@@ -38,6 +39,57 @@ struct SidechainKey
         const auto r = requestedMs.load (std::memory_order_relaxed);
         return r != 0 && nowMs - r < 2000;
     }
+
+    //==========================================================================
+    // Spectral-Modus beim Ziel: Es braucht nicht nur den Pegel, sondern das gefilterte Signal
+    // der Quelle selbst (Mono), um daraus per FFT den Pegel pro Frequenz zu bestimmen.
+    // Der Ringpuffer dafuer wird erst angelegt, wenn ein Ziel die Quelle verbindet
+    // (Message-Thread), und danach nie wieder freigegeben.
+    static constexpr int audioRingSize = 16384;   // Samples (Potenz von 2)
+
+    std::atomic<std::atomic<float>*> audio { nullptr };
+    std::atomic<juce::uint32> audioWritten { 0 };       // Anzahl geschriebener Samples
+    std::atomic<juce::uint32> audioRequestedMs { 0 };   // wann ein Spectral-Ziel zuletzt gelesen hat
+
+    void ensureAudioBuffer()
+    {
+        const juce::SpinLock::ScopedLockType sl (audioAllocLock);
+
+        if (audioStorage == nullptr)
+        {
+            audioStorage = std::make_unique<std::atomic<float>[]> ((size_t) audioRingSize);
+
+            for (int i = 0; i < audioRingSize; ++i)
+                audioStorage[(size_t) i].store (0.0f, std::memory_order_relaxed);
+
+            audio.store (audioStorage.get(), std::memory_order_release);
+        }
+    }
+
+    bool isAudioRequested (juce::uint32 nowMs) const noexcept
+    {
+        const auto r = audioRequestedMs.load (std::memory_order_relaxed);
+        return r != 0 && nowMs - r < 2000;
+    }
+
+    void writeAudio (const float* data, int num) noexcept
+    {
+        auto* a = audio.load (std::memory_order_acquire);
+
+        if (a == nullptr)
+            return;
+
+        const auto w = audioWritten.load (std::memory_order_relaxed);
+
+        for (int i = 0; i < num; ++i)
+            a[(w + (juce::uint32) i) & (juce::uint32) (audioRingSize - 1)].store (data[i], std::memory_order_relaxed);
+
+        audioWritten.store (w + (juce::uint32) num, std::memory_order_release);
+    }
+
+private:
+    std::unique_ptr<std::atomic<float>[]> audioStorage;
+    juce::SpinLock audioAllocLock;
 };
 
 // Alle Keys einer Instanz: [EQ][Band], nur normale Baender (keine Low/High-Cut-Filter)

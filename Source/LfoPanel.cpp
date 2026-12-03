@@ -76,7 +76,15 @@ void LfoPanel::showLfo (int lfo)
     using SA = juce::AudioProcessorValueTreeState::SliderAttachment;
     auto& apvts = processor.apvts;
 
-    shapeAtt = std::make_unique<juce::AudioProcessorValueTreeState::ComboBoxAttachment> (apvts, lfoParamId (current, "shape"), shapeBox);
+    // Zuerst die alten Verbindungen loesen: Die neue Verbindung setzt den Regler auf den Wert
+    // des neuen LFOs. Haengt die alte dann noch am Regler, schreibt sie diesen Wert in den
+    // vorher angezeigten LFO (Geschwindigkeit/Form/Phase wurden so beim Reiterwechsel kopiert).
+    shapeAtt.reset();
+    rateAtt.reset();
+    divAtt.reset();
+    phaseAtt.reset();
+
+    shapeAtt =std::make_unique<juce::AudioProcessorValueTreeState::ComboBoxAttachment> (apvts, lfoParamId (current, "shape"), shapeBox);
     rateAtt  = std::make_unique<SA> (apvts, lfoParamId (current, "rate"),  rate);
     divAtt   = std::make_unique<SA> (apvts, lfoParamId (current, "div"),   division);
     phaseAtt = std::make_unique<SA> (apvts, lfoParamId (current, "phase"), phase);

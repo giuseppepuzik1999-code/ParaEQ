@@ -38,7 +38,10 @@ gebaut mit JUCE 8.
 - **Spectral-Modus** pro Band (Knopf „Spectral“ über Thresh/Range): Statt das ganze Band zu
   regeln, werden nur die einzelnen Frequenzen im Band abgesenkt (oder angehoben), die den
   Threshold überschreiten. Der Rest des Bands bleibt unberührt. Gut für wandernde
-  Resonanzen. Bringt ca. 43 ms Latenz, die FL Studio automatisch ausgleicht
+  Resonanzen. Bringt ca. 43 ms Latenz, die FL Studio automatisch ausgleicht. Grenze im Bass:
+  Das Spektrum ist in ca. 23-Hz-Schritte aufgeteilt (bei 44,1/48 kHz), unter ca. 100 Hz ist
+  Spectral deshalb ungenauer (ein lauter Ton wird etwa 10 statt 12 dB abgesenkt, sehr nahe
+  Nachbartöne werden etwas mitgeregelt)
 - Analyzer mit Pre/Post-Anzeige (Klick auf die Legende), Log/Lin-Frequenzachse
 - **Zoom im Analyzer**: Knopf „Zoom“ unten links im Analyzer schaltet ihn ein/aus. Ist er an,
   zoomt das Mausrad (über einer freien Stelle) in die Frequenzachse, Ziehen verschiebt den
@@ -67,7 +70,9 @@ gebaut mit JUCE 8.
   Verbindung erscheint als orange Linie, das Band zeigt „SC“ und wird im Projekt gespeichert.
   Grenzen: rechnet die DAW die Kick-Spur nach der Bass-Spur, kommt der Pegel einen Audio-Puffer
   später an (bei 512 Samples ca. 11 ms). Gebridgte Instanzen bzw. eigene Prozesse gehen nicht.
-  Ein Band mit Sidechain läuft ohne Spectral-Modus.
+  Mit **Spectral** reagiert das Band pro Frequenz auf die Quelle: Nur die Frequenzen, die im
+  Quell-Band gerade laut sind, werden abgesenkt (z. B. nur der Grundton der Kick im Bass), das
+  Band zeigt dann „SC SPEC“.
   Schneller geht es direkt im Spektrum: **Rechtsklick auf ein Band halten und auf ein Band einer
   anderen Instanz (oder eines anderen EQs) ziehen**. Gezogen wird von der Quelle zum Ziel, also von
   der Kick zum Bass. Die orange Linie zeigt mit wandernden Pfeilen, in welche Richtung das Signal

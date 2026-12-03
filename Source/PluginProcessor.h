@@ -320,7 +320,7 @@ struct BandSettings
     bool smooth = false, smoothLo = false, smoothHi = false;
 
     // Sidechain: das Band reagiert auf den Pegel eines anderen Bands (auch aus einer anderen
-    // Instanz) statt auf den eigenen. Dann immer ohne Spectral-Modus.
+    // Instanz) statt auf den eigenen. Im Spectral-Modus pro Frequenz (Spektrum des Quell-Bands).
     bool externalKey = false;
 
     bool operator== (const BandSettings& o) const
@@ -363,21 +363,25 @@ inline float dynamicGainForLevel (const BandSettings& s, float levelDb)
 
 //==============================================================================
 // Normierte Koeffizienten einer Filterstufe (a0 = 1). Stufen 1. Ordnung haben b2 = a2 = 0.
+// In double: Bei tiefen Frequenzen (besonders bei 96/192 kHz) weichen float-Koeffizienten
+// merklich von der gewuenschten Kurve ab (z. B. Low Shelf 60 Hz bei 192 kHz um 0,4 dB).
 struct StageCoeffs
 {
-    float b0 = 1.0f, b1 = 0.0f, b2 = 0.0f, a1 = 0.0f, a2 = 0.0f;
+    double b0 = 1.0, b1 = 0.0, b2 = 0.0, a1 = 0.0, a2 = 0.0;
 
     // Formate wie bei juce::dsp::IIR::ArrayCoefficients: { b0, b1, b2, a0, a1, a2 } bzw. { b0, b1, a0, a1 }
-    static StageCoeffs fromArray (const std::array<float, 6>& c)
+    template <typename T>
+    static StageCoeffs fromArray (const std::array<T, 6>& c)
     {
-        const float n = 1.0f / c[3];
+        const double n = 1.0 / (double) c[3];
         return { c[0] * n, c[1] * n, c[2] * n, c[4] * n, c[5] * n };
     }
 
-    static StageCoeffs fromArray (const std::array<float, 4>& c)
+    template <typename T>
+    static StageCoeffs fromArray (const std::array<T, 4>& c)
     {
-        const float n = 1.0f / c[2];
-        return { c[0] * n, c[1] * n, 0.0f, c[3] * n, 0.0f };
+        const double n = 1.0 / (double) c[2];
+        return { c[0] * n, c[1] * n, 0.0, c[3] * n, 0.0 };
     }
 
     double getMagnitudeForFrequency (double frequency, double sampleRate) const
@@ -450,19 +454,24 @@ void assignRangeBounds (std::array<BandSettings, numSlots>& settings);
 void applyModulation (std::array<BandSettings, numSlots>& settings, const std::array<BandMod, numSlots>& mods,
                       const std::array<float, numLfos>& lfoValues);
 
-// Biquad in Transposed Direct Form II
+// Biquad in Transposed Direct Form II.
+// Der Zustand wird in double gerechnet: Bei tiefen Frequenzen liegen die Pole sehr nah an 1,
+// dann verstaerkt die Rueckkopplung die Rundungsfehler von float stark. Mit float-Zustand
+// sperrte z. B. ein Low Cut 30 Hz / 96 dB/Okt bei 15 Hz nur ca. 78 dB (48 kHz) bzw. 52 dB
+// (192 kHz) statt der angezeigten 96 dB.
 struct Biquad
 {
-    float z1 = 0.0f, z2 = 0.0f;
+    double z1 = 0.0, z2 = 0.0;
 
-    void reset() noexcept { z1 = z2 = 0.0f; }
+    void reset() noexcept { z1 = z2 = 0.0; }
 
-    inline float process (float x, const StageCoeffs& c) noexcept
+    inline float process (float input, const StageCoeffs& c) noexcept
     {
-        const float y = c.b0 * x + z1;
+        const double x = input;
+        const double y = c.b0 * x + z1;
         z1 = c.b1 * x - c.a1 * y + z2;
         z2 = c.b2 * x - c.a2 * y;
-        return y;
+        return (float) y;
     }
 };
 
@@ -698,6 +707,9 @@ private:
         std::atomic<float>* phase = nullptr;
     };
 
+    // Sidechain im Spectral-Modus: Quell-Signal wird in Abschnitten dieser Laenge uebergeben
+    static constexpr int extAudioChunk = 1024;
+
     // Alles, was ein einzelner EQ zum Rechnen braucht
     struct Stage
     {
@@ -740,8 +752,14 @@ private:
         std::array<int, maxBands> extStaleSamples {};
         std::array<std::array<float, (size_t) SidechainKey::ringSize>, maxBands> extPeaks {};
 
+        // Sidechain im Spectral-Modus (Ziel): Signal der Quelle fuer den aktuellen Abschnitt
+        std::array<std::array<float, (size_t) extAudioChunk>, maxBands> extAudio {};
+        std::array<bool, maxBands> extAudioValid {};
+        std::array<juce::uint32, maxBands> extAudioEnd {}, extAudioLastSeen {}, extAudioStale {};
+
         // Sidechain als Quelle: dieses Band wird gerade von einem Ziel gelesen
-        std::array<bool, maxBands> publishKey {};
+        // (publishAudio: auch das Signal selbst, fuer Spectral-Ziele)
+        std::array<bool, maxBands> publishKey {}, publishAudio {};
 
         // LFO-Modulation: Zuordnung pro Band (pro Block gelesen), modulierte Einstellungen
         // (pro Abschnitt neu) und die Einstellungen, mit denen die Filter zuletzt gerechnet wurden
@@ -763,6 +781,9 @@ private:
     static void migrateStateV1 (juce::XmlElement& xml);
     void addMissingParameters (juce::XmlElement& xml) const;
     void readSidechainKeys (Stage&, int numSamples);
+    bool usesSpectralKey (const Stage&, int band) const;
+    void readSpectralKeys (Stage&, int numSamples);
+    void fillSpectralKeys (Stage&, int numSamples, int offset, int num, std::array<const float*, numSlots>& keys);
     void moveSidechainLink (int fromStage, int toStage);   // to = Kopie von from (from bleibt)
     BandMod readBandMod (const Stage&, int slot) const;
     void updateLfos (int numSamples);

@@ -614,7 +614,7 @@ void AnalyzerComponent::drawBandChips (juce::Graphics& g) const
         const juce::String name = isCutSlot (b) ? (b == lowCutSlot ? "Low Cut" : "High Cut")
                                                 : (narrow ? shortNames[s.type] : typeNames[s.type]);
         juce::String line1 = (isCutSlot (b) ? juce::String() : slotLabel (b) + "  ") + name
-                                 + (hasDynamics (s) ? (s.externalKey ? (narrow ? " SC" : "  SC")
+                                 + (hasDynamics (s) ? (s.externalKey ? (s.spectral ? (narrow ? " SCS" : "  SC SPEC") : (narrow ? " SC" : "  SC"))
                                                     : s.spectral ? (narrow ? " S" : "  SPEC")
                                                                   : (narrow ? " D" : "  DYN")) : "");
         // Bei Cut-Filtern wirkt Q als Resonanz: Anzeige der Ueberhoehung statt des Q-Werts
@@ -642,7 +642,7 @@ void AnalyzerComponent::drawBandChips (juce::Graphics& g) const
         {
             // Range-Modus: Bereich von ... bis ...
             line1 = slotLabel (b) + (narrow ? "  " : "  Range")
-                  + (hasDynamics (s) ? (s.externalKey ? (narrow ? " SC" : "  SC")
+                  + (hasDynamics (s) ? (s.externalKey ? (s.spectral ? (narrow ? " SCS" : "  SC SPEC") : (narrow ? " SC" : "  SC"))
                                     : s.spectral ? (narrow ? " S" : "  SPEC") : (narrow ? " D" : "  DYN")) : "")
                   + (rangeSmooth (b) ? (narrow ? " ~" : "  ~") : "");
 

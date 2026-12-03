@@ -33,10 +33,7 @@ namespace
         const double k  = std::tan (juce::MathConstants<double>::pi * (double) freq / sampleRate);
         const double rg = std::sqrt ((double) gainFactor);
 
-        return StageCoeffs::fromArray (std::array<float, 4> { (float) (1.0 + k * rg),
-                                                              (float) (k * rg - 1.0),
-                                                              (float) (1.0 + k / rg),
-                                                              (float) (k / rg - 1.0) });
+        return StageCoeffs::fromArray (std::array<double, 4> { 1.0 + k * rg, k * rg - 1.0, 1.0 + k / rg, k / rg - 1.0 });
     }
 
     StageCoeffs makeFirstOrderHighShelf (double sampleRate, float freq, float gainFactor)
@@ -45,10 +42,7 @@ namespace
         const double g  = (double) gainFactor;
         const double rg = std::sqrt (g);
 
-        return StageCoeffs::fromArray (std::array<float, 4> { (float) (g + k * rg),
-                                                              (float) (k * rg - g),
-                                                              (float) (1.0 + k * rg),
-                                                              (float) (k * rg - 1.0) });
+        return StageCoeffs::fromArray (std::array<double, 4> { g + k * rg, k * rg - g, 1.0 + k * rg, k * rg - 1.0 });
     }
 }
 
@@ -56,7 +50,7 @@ namespace
 void computeBandStages (const BandSettings& s, double sampleRate, BandStages& result, float gainOffsetDb)
 {
     // ArrayCoefficients liefern die Werte direkt als std::array, ohne Speicherallokation
-    using Coeffs = juce::dsp::IIR::ArrayCoefficients<float>;
+    using Coeffs = juce::dsp::IIR::ArrayCoefficients<double>;
 
     result.numStages = 0;
     const float gainDb = s.gain + gainOffsetDb;
@@ -125,7 +119,7 @@ void computeBandStages (const BandSettings& s, double sampleRate, BandStages& re
 
 void makeSidechainCoeffs (const BandSettings& s, double sampleRate, StageCoeffs& first, StageCoeffs& second)
 {
-    using Coeffs = juce::dsp::IIR::ArrayCoefficients<float>;
+    using Coeffs = juce::dsp::IIR::ArrayCoefficients<double>;
 
     auto limitFreq = [sampleRate] (float f) { return juce::jlimit (20.0f, (float) (sampleRate * 0.49), f); };
     second = StageCoeffs();   // ohne Wirkung
@@ -180,7 +174,7 @@ namespace
         if (order % 2 == 1)
         {
             const double a0 = k + rp;
-            add ({ (float) ((k + rz) / a0), (float) ((rz - k) / a0), 0.0f, (float) ((rp - k) / a0), 0.0f });
+            add ({ (k + rz) / a0, (rz - k) / a0, 0.0, (rp - k) / a0, 0.0 });
         }
 
         // Paare: (s^2 + 2 sin(a) rz s + rz^2) / (s^2 + 2 sin(a) rp s + rp^2)
@@ -196,7 +190,7 @@ namespace
             const double a1 = 2.0 * (rp * rp - k2);
             const double a2 = k2 - d * rp * k + rp * rp;
 
-            add ({ (float) (b0 / a0), (float) (b1 / a0), (float) (b2 / a0), (float) (a1 / a0), (float) (a2 / a0) });
+            add ({ b0 / a0, b1 / a0, b2 / a0, a1 / a0, a2 / a0 });
         }
     }
 
@@ -976,10 +970,9 @@ BandSettings EQAudioProcessor::getBandSettings (int stage, int band) const
     s.release    = p.release->load();
     s.spectral   = p.spectral->load() > 0.5f;
 
-    // Sidechain von einem anderen Band: Erkennung wie ein normales dynamisches Band
+    // Sidechain von einem anderen Band: Pegelerkennung am Signal des Quell-Bands
+    // (im Spectral-Modus pro Frequenz aus dessen Spektrum)
     s.externalKey = stages[(size_t) stage]->extLinked[(size_t) band].load (std::memory_order_relaxed);
-    if (s.externalKey)
-        s.spectral = false;
 
     return s;
 }
@@ -1135,6 +1128,11 @@ void EQAudioProcessor::resolveSidechains()
                     key = &bus->key (juce::jlimit (0, maxEqStages - 1, link->sourceStage),
                                      juce::jlimit (0, maxBands - 1, link->sourceBand));
 
+            // Fuer den Spectral-Modus braucht das Ziel das Signal der Quelle (Speicher nur hier,
+            // nicht im Audio-Thread anlegen)
+            if (key != nullptr)
+                key->ensureAudioBuffer();
+
             st.extKey[(size_t) b].store (key, std::memory_order_release);
             st.extLinked[(size_t) b].store (link.has_value(), std::memory_order_relaxed);
         }
@@ -1155,8 +1153,9 @@ void EQAudioProcessor::readSidechainKeys (Stage& st, int numSamples)
 
     for (int b = 0; b < maxBands; ++b)
     {
-        // Als Quelle: liest gerade jemand dieses Band?
+        // Als Quelle: liest gerade jemand dieses Band? (Pegel bzw. Signal fuer Spectral-Ziele)
         st.publishKey[(size_t) b] = sidechainBus != nullptr && sidechainBus->key (st.index, b).isRequested (blockNowMs);
+        st.publishAudio[(size_t) b] = st.publishKey[(size_t) b] && sidechainBus->key (st.index, b).isAudioRequested (blockNowMs);
 
         // Als Ziel: Pegel der Quelle fuer diesen Block holen
         if (! (st.modState[(size_t) b].externalKey && modulatesDynamics (st, b)))
@@ -1193,6 +1192,82 @@ void EQAudioProcessor::readSidechainKeys (Stage& st, int numSamples)
 
         for (int i = n; i < numSub; ++i)
             peaks[(size_t) i] = peaks[(size_t) (n - 1)];
+    }
+}
+
+bool EQAudioProcessor::usesSpectralKey (const Stage& st, int band) const
+{
+    if (band < 0 || band >= maxBands)
+        return false;
+
+    const auto& s = st.lastState[(size_t) band];
+    return s.externalKey && isSpectralBand (s) && (hasDynamics (s) || st.mods[(size_t) band].modulates (modRange));
+}
+
+void EQAudioProcessor::readSpectralKeys (Stage& st, int numSamples)
+{
+    const juce::uint32 maxStaleSamples = (juce::uint32) (0.1 * currentSampleRate);
+
+    for (int b = 0; b < maxBands; ++b)
+    {
+        st.extAudioValid[(size_t) b] = false;
+
+        if (! usesSpectralKey (st, b))
+            continue;
+
+        auto* key = st.extKey[(size_t) b].load (std::memory_order_acquire);
+
+        if (key == nullptr)
+            continue;   // Quelle fehlt -> Stille
+
+        const auto now = juce::jmax ((juce::uint32) 1, blockNowMs);
+        key->requestedMs.store (now, std::memory_order_relaxed);
+        key->audioRequestedMs.store (now, std::memory_order_relaxed);
+
+        const auto w = key->audioWritten.load (std::memory_order_acquire);
+        auto& stale = st.extAudioStale[(size_t) b];
+        stale = (w == st.extAudioLastSeen[(size_t) b]) ? stale + (juce::uint32) numSamples : 0;
+        st.extAudioLastSeen[(size_t) b] = w;
+
+        if (stale > maxStaleSamples || key->audio.load (std::memory_order_acquire) == nullptr)
+            continue;
+
+        // Die neuesten numSamples Samples der Quelle gehoeren zu diesem Block
+        st.extAudioValid[(size_t) b] = true;
+        st.extAudioEnd[(size_t) b] = w;
+    }
+}
+
+void EQAudioProcessor::fillSpectralKeys (Stage& st, int numSamples, int offset, int num,
+                                         std::array<const float*, numSlots>& keys)
+{
+    constexpr auto mask = (juce::uint32) (SidechainKey::audioRingSize - 1);
+    constexpr int maxBack = SidechainKey::audioRingSize - 2048;   // Abstand zum gerade beschriebenen Teil
+
+    for (int b = 0; b < numSlots; ++b)
+    {
+        keys[(size_t) b] = nullptr;
+
+        if (b >= maxBands || ! usesSpectralKey (st, b))
+            continue;
+
+        auto& dest = st.extAudio[(size_t) b];
+        keys[(size_t) b] = dest.data();
+        auto* key = st.extKey[(size_t) b].load (std::memory_order_acquire);
+        auto* ring = key != nullptr ? key->audio.load (std::memory_order_acquire) : nullptr;
+
+        if (! st.extAudioValid[(size_t) b] || ring == nullptr)
+        {
+            std::fill (dest.begin(), dest.begin() + num, 0.0f);
+            continue;
+        }
+
+        for (int i = 0; i < num; ++i)
+        {
+            const int back = numSamples - (offset + i);   // so viele Samples vor dem neuesten
+            dest[(size_t) i] = back > maxBack ? 0.0f
+                             : ring[(st.extAudioEnd[(size_t) b] - (juce::uint32) back) & mask].load (std::memory_order_relaxed);
+        }
     }
 }
 
@@ -1644,7 +1719,22 @@ void EQAudioProcessor::processStage (Stage& st, float* const* channelData, int n
     // danach wie gewohnt die Filter mit dem statischen Gain
     if (st.spectralActive.load (std::memory_order_relaxed))
     {
-        st.spectral->process (channelData, numChannels, numSamples);
+        // Baender mit Sidechain: Erkennung pro Frequenz am Signal des Quell-Bands.
+        // In Abschnitten, weil der Zwischenspeicher fuer das Quell-Signal begrenzt ist.
+        readSpectralKeys (st, numSamples);
+        std::array<const float*, numSlots> keys {};
+        std::array<float*, 2> ptrs {};
+
+        for (int offset = 0; offset < numSamples; offset += extAudioChunk)
+        {
+            const int num = juce::jmin (extAudioChunk, numSamples - offset);
+            fillSpectralKeys (st, numSamples, offset, num, keys);
+
+            for (int ch = 0; ch < juce::jmin (2, numChannels); ++ch)
+                ptrs[(size_t) ch] = channelData[ch] + offset;
+
+            st.spectral->process (ptrs.data(), juce::jmin (2, numChannels), num, keys.data());
+        }
 
         for (int b = 0; b < numSlots; ++b)
         {
@@ -1701,8 +1791,11 @@ void EQAudioProcessor::processStage (Stage& st, float* const* channelData, int n
                 const auto& sc  = st.sidechainCoeffs[b];
                 const auto& sc2 = st.sidechainCoeffs2[b];
                 const float att = st.attackCoeff[b], rel = st.releaseCoeff[b];
+                const bool publishAudio = publish && st.publishAudio[b];
+                const float monoScale = 1.0f / (float) juce::jmax (1, numChannels);
                 float env = st.envelope[b];
                 float peak = 0.0f;
+                std::array<float, Dynamics::blockSize> keyAudio {};
 
                 for (int i = 0; i < len; ++i)
                 {
@@ -1710,13 +1803,18 @@ void EQAudioProcessor::processStage (Stage& st, float* const* channelData, int n
 
                     if (ownDetection)
                     {
+                        float mono = 0.0f;
+
                         for (int ch = 0; ch < numChannels; ++ch)
                         {
-                            const float y = st.sidechainFilters[b][(size_t) ch].process (channelData[ch][start + i], sc);
-                            x = juce::jmax (x, std::abs (st.sidechainFilters2[b][(size_t) ch].process (y, sc2)));
+                            const float y  = st.sidechainFilters[b][(size_t) ch].process (channelData[ch][start + i], sc);
+                            const float y2 = st.sidechainFilters2[b][(size_t) ch].process (y, sc2);
+                            x = juce::jmax (x, std::abs (y2));
+                            mono += y2;
                         }
 
                         peak = juce::jmax (peak, x);
+                        keyAudio[(size_t) i] = mono * monoScale;
                     }
 
                     if (external)
@@ -1728,7 +1826,14 @@ void EQAudioProcessor::processStage (Stage& st, float* const* channelData, int n
 
                 // Als Quelle: Pegel dieses Abschnitts fuer die Ziel-Baender ablegen
                 if (publish)
-                    sidechainBus->key (st.index, (int) b).write (peak);
+                {
+                    auto& key = sidechainBus->key (st.index, (int) b);
+                    key.write (peak);
+
+                    // Spectral-Ziele bekommen das gefilterte Signal selbst (Mono)
+                    if (publishAudio)
+                        key.writeAudio (keyAudio.data(), len);
+                }
 
                 if (! dynamic)
                     continue;

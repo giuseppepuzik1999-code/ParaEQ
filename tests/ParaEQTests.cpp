@@ -6,9 +6,11 @@
 #include "PluginEditor.h"
 #include "InstanceRegistry.h"
 #include "InstanceOverview.h"
+#include "LfoPanel.h"
 #include <juce_gui_basics/juce_gui_basics.h>
 #include <iostream>
 #include <complex>
+#include <map>
 
 namespace
 {
@@ -1570,6 +1572,234 @@ public:
             }
 
             own.editorBeingDeleted (editor.get());
+        }
+
+        beginTest ("LFO-Fenster: Reiterwechsel laesst Geschwindigkeit, Form und Phase der LFOs unveraendert");
+        {
+            auto procOwner = std::make_unique<EQAudioProcessor>();
+            auto& proc = *procOwner;
+            setParam (proc, lfoParamId (0, "rate"), 5.0f);
+            setParam (proc, lfoParamId (0, "shape"), (float) lfoTriangle);
+            setParam (proc, lfoParamId (0, "phase"), 90.0f);
+            setParam (proc, lfoParamId (1, "rate"), 0.5f);
+            setParam (proc, lfoParamId (1, "div"), 3.0f);
+
+            auto rateOf = [&proc] (int l) { return proc.apvts.getRawParameterValue (lfoParamId (l, "rate"))->load(); };
+
+            {
+                LfoPanel panel (proc);
+                panel.setSize (180, 320);
+
+                for (int l : { 0, 1, 2, 0, 3, 1, 0 })
+                    panel.showLfo (l);
+            }
+
+            expectWithinAbsoluteError (rateOf (0), 5.0f, 0.01f);
+            expectWithinAbsoluteError (rateOf (1), 0.5f, 0.01f);
+            expectEquals (juce::roundToInt (proc.apvts.getRawParameterValue (lfoParamId (0, "shape"))->load()), (int) lfoTriangle);
+            expectWithinAbsoluteError (proc.apvts.getRawParameterValue (lfoParamId (0, "phase"))->load(), 90.0f, 0.5f);
+            expectWithinAbsoluteError (proc.apvts.getRawParameterValue (lfoParamId (1, "div"))->load(), 3.0f, 0.01f);
+            expect (std::abs (rateOf (2) - rateOf (3)) < 0.01f);   // unberuehrte LFOs behalten ihren Standardwert
+        }
+
+        beginTest ("Sidechain + Spectral: nur die Frequenzen, die in der Quelle laut sind, werden abgesenkt");
+        {
+            auto& registry = InstanceRegistry::get();
+            auto kick = std::make_unique<EQAudioProcessor>();
+            auto bass = std::make_unique<EQAudioProcessor>();
+            constexpr double sr = 48000.0;
+            constexpr int bs = 512;
+
+            // Beide: Band 4 = Peak 100 Hz, Q 0.5 (breit, 50..200 Hz). Kick spielt 60 Hz laut,
+            // der Bass spielt 60 Hz und 150 Hz leise (unter dem Threshold).
+            for (auto* p : { kick.get(), bass.get() })
+            {
+                setParam (*p, paramId (3, "used"), 1.0f);
+                setParam (*p, paramId (3, "on"), 1.0f);
+                setParam (*p, paramId (3, "type"), (float) typePeak);
+                setParam (*p, paramId (3, "freq"), 100.0f);
+                setParam (*p, paramId (3, "q"), 0.5f);
+                setParam (*p, paramId (lowCutSlot, "on"), 0.0f);
+                p->setRateAndBufferSizeDetails (sr, bs);
+            }
+
+            bass->connectSidechain (0, 3, { registry.getUid (*kick), 0, 3 });
+            setParam (*bass, paramId (3, "range"), -12.0f);
+            setParam (*bass, paramId (3, "spectral"), 1.0f);
+            expect (bass->getBandSettings (0, 3).externalKey);
+            expect (bass->getBandSettings (0, 3).spectral);
+
+            for (auto* p : { kick.get(), bass.get() })
+                p->prepareToPlay (sr, bs);
+
+            expectEquals (bass->getLatencySamples(), 2048);
+
+            auto run = [&] (bool kickPlays, bool bassFirst)
+            {
+                const int numBlocks = (int) (2.0 * sr / bs);
+                std::vector<float> bassIn, bassOut;
+                juce::AudioBuffer<float> kb (2, bs), bb (2, bs);
+                juce::MidiBuffer midi;
+                double t = 0.0;
+
+                for (int blk = 0; blk < numBlocks; ++blk)
+                {
+                    for (int i = 0; i < bs; ++i, t += 1.0 / sr)
+                    {
+                        const float k = kickPlays ? 0.5f * (float) std::sin (juce::MathConstants<double>::twoPi * 60.0 * t) : 0.0f;
+                        const float b = 0.01f * (float) (std::sin (juce::MathConstants<double>::twoPi * 60.0 * t)
+                                                       + std::sin (juce::MathConstants<double>::twoPi * 150.0 * t));
+                        bassIn.push_back (b);
+
+                        for (int ch = 0; ch < 2; ++ch)
+                        {
+                            kb.setSample (ch, i, k);
+                            bb.setSample (ch, i, b);
+                        }
+                    }
+
+                    if (! bassFirst) kick->processBlock (kb, midi);
+                    bass->processBlock (bb, midi);
+                    if (bassFirst)   kick->processBlock (kb, midi);
+
+                    for (int i = 0; i < bs; ++i)
+                        bassOut.push_back (bb.getSample (0, i));
+                }
+
+                // eingeschwungener Teil, Ausgang um die Latenz verschoben
+                const size_t from = (size_t) sr, len = 32768;
+                std::vector<float> delayed (bassOut.begin() + 2048, bassOut.end());
+                return std::pair { toneLevelDb (delayed, from, len, 60.0, sr) - toneLevelDb (bassIn, from, len, 60.0, sr),
+                                   toneLevelDb (delayed, from, len, 150.0, sr) - toneLevelDb (bassIn, from, len, 150.0, sr) };
+            };
+
+            const auto [on60, on150] = run (true, false);
+            const auto [off60, off150] = run (false, false);
+            const auto [first60, first150] = run (true, true);
+            std::cout << "  Kick an: 60 Hz " << on60 << " dB, 150 Hz " << on150 << " dB; Kick aus: "
+                      << off60 << " / " << off150 << " dB" << std::endl;
+
+            expectLessThan (on60, -8.0);                          // wo der Kick laut ist: runter
+            expectWithinAbsoluteError (on150, 0.0, 1.0);          // daneben im selben Band: frei
+            expectWithinAbsoluteError (off60, 0.0, 0.5);          // Kick still: alles frei
+            expectWithinAbsoluteError (off150, 0.0, 0.5);
+            expectLessThan (first60, -8.0);                        // andere Reihenfolge der Spuren
+            expectLessThan (bass->getDetectedLevelDb (0, 3), -3.0f); // Anzeige: Pegel des Kicks
+            expectGreaterThan (bass->getDetectedLevelDb (0, 3), -20.0f);
+
+            // Quelle entfernt -> Stille als Key, nichts wird mehr abgesenkt
+            kick.reset();
+            expect (! bass->isSidechainResolved (0, 3));
+        }
+
+        beginTest ("Tiefe Frequenzen: gemessene Filterwirkung = Kurve im Analyzer");
+        {
+            // Misst mit Sinustoenen, was die Filter bei tiefen Frequenzen wirklich tun, und
+            // vergleicht mit der Kurve, die der Analyzer zeichnet (computeBandStages).
+            struct Case { const char* name; int slot; int type; float freq; float gain; float q; int slope; };
+            const Case cases[] {
+                { "Low Cut 80 Hz 12 dB/Okt",   lowCutSlot, typeLowCut,    80.0f,   0.0f, 0.71f, 1 },
+                { "Low Cut 80 Hz 48 dB/Okt",   lowCutSlot, typeLowCut,    80.0f,   0.0f, 0.71f, 5 },
+                { "Low Cut 30 Hz 96 dB/Okt",   lowCutSlot, typeLowCut,    30.0f,   0.0f, 0.71f, 7 },
+                { "Low Shelf 100 Hz -12 dB",   3,          typeLowShelf, 100.0f, -12.0f, 0.71f, 1 },
+                { "Low Shelf 60 Hz -18 dB 4.", 3,          typeLowShelf,  60.0f, -18.0f, 0.71f, 3 },
+                { "Peak 50 Hz -12 dB Q 4",     3,          typePeak,      50.0f, -12.0f, 4.0f,  1 },
+                { "Peak 30 Hz +9 dB Q 2",      3,          typePeak,      30.0f,   9.0f, 2.0f,  1 },
+            };
+
+            float worst = 0.0f, worstRate = 0.0f;
+            std::map<juce::String, float> at48k;   // Messung bei 48 kHz, andere Raten sollen gleich klingen
+
+            for (double sr : { 48000.0, 44100.0, 96000.0, 192000.0 })
+            {
+                for (const auto& c : cases)
+                {
+                    auto procOwner = std::make_unique<EQAudioProcessor>();
+                    auto& proc = *procOwner;
+                    setParam (proc, paramId (lowCutSlot, "on"), 0.0f);
+                    setParam (proc, paramId (highCutSlot, "on"), 0.0f);
+
+                    if (c.slot != lowCutSlot)
+                    {
+                        setParam (proc, paramId (c.slot, "used"), 1.0f);
+                        setParam (proc, paramId (c.slot, "on"), 1.0f);
+                        setParam (proc, paramId (c.slot, "type"), (float) c.type);
+                        setParam (proc, paramId (c.slot, "gain"), c.gain);
+                    }
+                    else
+                    {
+                        setParam (proc, paramId (c.slot, "on"), 1.0f);
+                    }
+
+                    setParam (proc, paramId (c.slot, "freq"), c.freq);
+                    setParam (proc, paramId (c.slot, "q"), c.q);
+                    setParam (proc, paramId (c.slot, "slope"), (float) c.slope);
+
+                    BandStages stages;
+                    computeBandStages (proc.getBandSettings (0, c.slot), sr, stages);
+
+                    juce::String line = juce::String ("  ") + c.name + " @ " + juce::String (sr / 1000.0, 1) + " kHz:";
+
+                    for (float ratio : { 0.25f, 0.5f, 1.0f, 2.0f, 4.0f })
+                    {
+                        const float f = c.freq * ratio;
+
+                        if (f < 10.0f)
+                            continue;
+
+                        const float measured = measureGainDb (proc, f, 0.25f, sr, 512);
+                        const float curve = (float) juce::Decibels::gainToDecibels (stages.getMagnitudeForFrequency (f, sr), -200.0);
+                        line << " " << juce::String (f, 0) << " Hz " << juce::String (measured, 1) << "/" << juce::String (curve, 1);
+
+                        // Bis -60 dB muss die Messung zur Kurve passen (darunter stoert die Messung selbst)
+                        if (curve > -60.0f)
+                            worst = juce::jmax (worst, std::abs (measured - curve));
+                        else
+                            expectLessThan (measured, -90.0f);   // mit float-Zustand bei 192 kHz nur ca. -52 dB
+
+                        const auto key = juce::String (c.name) + juce::String (ratio);
+
+                        if (juce::exactlyEqual (sr, 48000.0))
+                            at48k[key] = measured;
+                        else if (measured > -60.0f)
+                            worstRate = juce::jmax (worstRate, std::abs (measured - at48k[key]));
+                    }
+
+                    std::cout << line << std::endl;
+                }
+            }
+
+            std::cout << "  groesste Abweichung Messung/Kurve: " << worst << " dB, zwischen Sampleraten: " << worstRate << " dB" << std::endl;
+            expectLessThan (worst, 0.2f);
+            expectLessThan (worstRate, 0.3f);
+        }
+
+        beginTest ("Spectral-Modus im Bass: lauter Ton wird (fast) um die volle Range geregelt");
+        {
+            // Vorher regelte Spectral einen Ton nur teilweise (40 Hz: ca. -6 dB, 1 kHz: ca. -9 dB
+            // statt -12 dB), weil sich ein Ton im Spektrum auf mehrere Bins verteilt.
+            for (float f : { 40.0f, 60.0f, 1000.0f })
+            {
+                auto procOwner = std::make_unique<EQAudioProcessor>();
+                auto& proc = *procOwner;
+                setParam (proc, paramId (lowCutSlot, "on"), 0.0f);
+                setupDynamicBand (proc, true);
+                setParam (proc, paramId (3, "freq"), f);
+
+                const double sr = 48000.0;
+                std::vector<float> in ((size_t) (sr * 3));
+
+                for (size_t i = 0; i < in.size(); ++i)
+                    in[i] = 0.5f * (float) std::sin (juce::MathConstants<double>::twoPi * f * (double) i / sr);
+
+                const auto out = runSignal (proc, in, sr, 512);
+                const std::vector<float> delayed (out.begin() + proc.getLatencySamples(), out.end());
+                const double change = toneLevelDb (delayed, (size_t) sr * 2, 32768, f, sr)
+                                    - toneLevelDb (in, (size_t) sr * 2, 32768, f, sr);
+
+                std::cout << "  Spectral " << f << " Hz: " << change << " dB (Range -12 dB)" << std::endl;
+                expectLessThan (change, f < 100.0f ? -9.0 : -11.0);
+            }
         }
     }
 };
