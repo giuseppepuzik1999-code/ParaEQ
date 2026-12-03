@@ -114,7 +114,11 @@ void SpectralDynamics::setBand (int index, const BandSettings& s, bool active)
                            || b.settings.type != s.type || b.settings.slopeIndex != s.slopeIndex
                            || ! juce::exactlyEqual (b.settings.freq, s.freq)
                            || ! juce::exactlyEqual (b.settings.q, s.q)
-                           || (b.settings.range < 0.0f) != (s.range < 0.0f);
+                           || (b.settings.range < 0.0f) != (s.range < 0.0f)
+                           || b.settings.rangeMode != s.rangeMode
+                           || ! juce::exactlyEqual (b.settings.rangeLo, s.rangeLo)
+                           || ! juce::exactlyEqual (b.settings.rangeHi, s.rangeHi)
+                           || b.settings.smoothLo != s.smoothLo || b.settings.smoothHi != s.smoothHi;
 
     if (! b.active)
         std::fill (b.envelope.begin(), b.envelope.end(), 0.0f);
@@ -137,7 +141,11 @@ void SpectralDynamics::setBand (int index, const BandSettings& s, bool active)
     const float refDb = s.range < 0.0f ? -12.0f : 12.0f;
 
     BandStages stages;
-    computeBandStages (shape, sampleRate, stages, refDb);
+
+    if (s.rangeMode)
+        computeRangeShapeStages (shape, sampleRate, stages, refDb);   // Bereich: innen voll, aussen nichts
+    else
+        computeBandStages (shape, sampleRate, stages, refDb);
 
     b.firstBin = numBins;
     b.lastBin  = -1;

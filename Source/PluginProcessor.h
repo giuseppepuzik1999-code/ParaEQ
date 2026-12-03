@@ -21,6 +21,12 @@ constexpr int numSlots    = maxBands + 2;
 
 inline bool isCutSlot (int slot) { return slot == lowCutSlot || slot == highCutSlot; }
 
+// Mehrere EQs in Reihe ("EQ 1" -> "EQ 2" -> ...) innerhalb einer Plugin-Instanz.
+// Jeder EQ hat einen kompletten eigenen Parametersatz (Baender + Low/High Cut). Fuer die
+// Host-Automation gibt es immer alle maxEqStages Saetze, wie viele davon benutzt werden,
+// steuert der Parameter eq_count. Die EQs sind immer lueckenlos 0 .. eq_count-1.
+constexpr int maxEqStages = 4;
+
 // Kurzname fuer Anzeige: "1" ... "16", "LC", "HC"
 inline juce::String slotLabel (int slot)
 {
@@ -35,21 +41,52 @@ namespace ParamIDs
     inline constexpr const char* rtaPre    = "rta_pre";      // Pre-EQ-Kurve im RTA sichtbar
     inline constexpr const char* rtaPost   = "rta_post";     // Post-EQ-Kurve im RTA sichtbar
     inline constexpr const char* viewLinear = "view_linear"; // Frequenzachse linear statt logarithmisch
+    inline constexpr const char* eqCount   = "eq_count";     // Anzahl der EQs in Reihe (1..maxEqStages)
 }
 
 // Parameter-IDs der Baender: b1_used, b1_on, b1_type, b1_slope, b1_freq, b1_gain, b1_q,
 // b1_thresh, b1_range, b1_attack, b1_release, b1_spectral, b2_used, ...
 // Low Cut / High Cut: lc_on, lc_freq, lc_slope, lc_q bzw. hc_on, ...
-inline juce::String paramPrefix (int slot)
+// EQ 1 behaelt diese IDs (alte Projekte laden unveraendert), EQ 2..4 haben davor "e2_" usw.,
+// also z. B. e2_b1_gain oder e3_lc_freq.
+inline juce::String stagePrefix (int stage)
 {
-    if (slot == lowCutSlot)  return "lc_";
-    if (slot == highCutSlot) return "hc_";
-    return "b" + juce::String (slot + 1) + "_";
+    return stage <= 0 ? juce::String() : "e" + juce::String (stage + 1) + "_";
 }
 
-inline juce::String paramId (int slot, const juce::String& suffix)
+inline juce::String paramPrefix (int stage, int slot)
 {
-    return paramPrefix (slot) + suffix;
+    if (slot == lowCutSlot)  return stagePrefix (stage) + "lc_";
+    if (slot == highCutSlot) return stagePrefix (stage) + "hc_";
+    return stagePrefix (stage) + "b" + juce::String (slot + 1) + "_";
+}
+
+inline juce::String paramId (int stage, int slot, const juce::String& suffix)
+{
+    return paramPrefix (stage, slot) + suffix;
+}
+
+// Kurzform fuer EQ 1
+inline juce::String paramPrefix (int slot)                            { return paramPrefix (0, slot); }
+inline juce::String paramId (int slot, const juce::String& suffix)    { return paramId (0, slot, suffix); }
+
+// EQ an/aus (Bypass eines ganzen EQs): eq1_on, eq2_on, ...
+inline juce::String stageOnId (int stage)
+{
+    return "eq" + juce::String (stage + 1) + "_on";
+}
+
+// Modus eines EQs: eq1_mode, eq2_mode, ... (0 = Node, 1 = Range)
+inline juce::String stageModeId (int stage)
+{
+    return "eq" + juce::String (stage + 1) + "_mode";
+}
+
+enum StageMode { modeNode = 0, modeRange = 1 };
+
+inline juce::String stageName (int stage)
+{
+    return "EQ " + juce::String (stage + 1);
 }
 
 //==============================================================================
@@ -134,13 +171,24 @@ struct BandSettings
     float release = Dynamics::defaultReleaseMs;  // ms
     bool spectral = false;   // Spectral-Modus: Dynamik pro Frequenz statt fuer das ganze Band
 
+    // Range-Modus (ganzer EQ): das Band ist ein Frequenzbereich von rangeLo bis rangeHi
+    // (0 = keine Grenze, also bis ganz unten bzw. oben). freq ist die untere Grenze.
+    // smooth = weicher Uebergang zu den Nachbarbereichen; smoothLo/smoothHi gelten pro Grenze
+    // (weich, wenn einer der beiden angrenzenden Bereiche "Smooth" hat).
+    bool rangeMode = false;
+    float rangeLo = 0.0f, rangeHi = 0.0f;
+    bool smooth = false, smoothLo = false, smoothHi = false;
+
     bool operator== (const BandSettings& o) const
     {
         return on == o.on && type == o.type && slopeIndex == o.slopeIndex
             && juce::exactlyEqual (freq, o.freq) && juce::exactlyEqual (gain, o.gain)
             && juce::exactlyEqual (q, o.q) && juce::exactlyEqual (thresh, o.thresh)
             && juce::exactlyEqual (range, o.range) && juce::exactlyEqual (attack, o.attack)
-            && juce::exactlyEqual (release, o.release) && spectral == o.spectral;
+            && juce::exactlyEqual (release, o.release) && spectral == o.spectral
+            && rangeMode == o.rangeMode && juce::exactlyEqual (rangeLo, o.rangeLo)
+            && juce::exactlyEqual (rangeHi, o.rangeHi) && smooth == o.smooth
+            && smoothLo == o.smoothLo && smoothHi == o.smoothHi;
     }
 };
 
@@ -226,7 +274,29 @@ void computeBandStages (const BandSettings& settings, double sampleRate, BandSta
 
 // Sidechain-Filter fuer die Pegelerkennung: Peak = Bandpass mit Freq und Q des Bands,
 // Low Shelf = Tiefpass, High Shelf = Hochpass an der Eckfrequenz.
-StageCoeffs makeSidechainCoeffs (const BandSettings& settings, double sampleRate);
+// Range-Modus: Hochpass an der unteren und Tiefpass an der oberen Grenze (zwei Stufen).
+void makeSidechainCoeffs (const BandSettings& settings, double sampleRate, StageCoeffs& first, StageCoeffs& second);
+
+//==============================================================================
+// Range-Modus: Die Bereiche teilen das Spektrum lueckenlos auf, jeder hat seinen eigenen Gain.
+// Umgesetzt als Kette von Low-Shelf-Filtern an den Grenzen (Gain = Unterschied der beiden
+// Nachbarbereiche) plus einem breitbandigen Gain (= Gain des obersten Bereichs). Dadurch gibt
+// es keine Phasenprobleme wie bei Frequenzweichen und gleicher Gain ergibt exakt 0 dB.
+// Normaler Uebergang: steiles Shelf 4. Ordnung, "Smooth": Shelf 1. Ordnung (sehr weich).
+constexpr int rangeShelfOrder  = 4;
+constexpr int smoothShelfOrder = 1;
+
+// Filter aller Baender eines EQs. dynDb = momentane Gain-Aenderung der Dynamik pro Band.
+// Node-Modus: jedes Band fuer sich (wie computeBandStages). Range-Modus: siehe oben.
+void computeStageFilters (const std::array<BandSettings, numSlots>& settings,
+                          const std::array<float, numSlots>& dynDb, double sampleRate,
+                          std::array<BandStages, numSlots>& result);
+
+// Form eines Bereichs (gainDb innerhalb, 0 dB ausserhalb), fuer Spectral-Gewichte und Anzeige
+void computeRangeShapeStages (const BandSettings& settings, double sampleRate, BandStages& result, float gainDb);
+
+// Reihenfolge der benutzten Bereiche von tief nach hoch (Slots), liefert die Anzahl
+int sortRanges (const std::array<BandSettings, numSlots>& settings, std::array<int, maxBands>& order);
 
 // Biquad in Transposed Direct Form II
 struct Biquad
@@ -314,41 +384,79 @@ public:
     // Spurname/-farbe aus der DAW, fuer das Instanzen-Menue (InstanceRegistry)
     void updateTrackProperties (const TrackProperties&) override;
 
+    //--------------------------------------------------------------------------
+    // EQs in Reihe. Alle Funktionen mit "stage" bekommen den EQ (0 = EQ 1).
+
+    // Anzahl benutzter EQs (1..maxEqStages)
+    int getNumStages() const;
+
+    // EQ eingeschaltet (nicht gebypasst)?
+    bool isStageOn (int stage) const;
+
+    // EQ hinter dem letzten anhaengen (alle Werte auf Standard, klingt neutral).
+    // Liefert den neuen EQ oder -1, wenn schon maxEqStages benutzt werden. Nur Message-Thread.
+    int addStage();
+
+    // EQ kopieren: die Kopie wird direkt dahinter eingefuegt. Liefert die Kopie oder -1.
+    int duplicateStage (int stage);
+
+    // EQ entfernen (die folgenden ruecken nach). Der letzte verbleibende EQ bleibt immer.
+    void removeStage (int stage);
+
+    // EQ in der Reihenfolge nach vorne (-1) oder hinten (+1) schieben. Liefert die neue Position.
+    int moveStage (int stage, int direction);
+
+    void setStageOn (int stage, bool on);
+
+    // Node-Modus (Punkte) oder Range-Modus (verschiebbare Frequenzbereiche) pro EQ
+    bool isRangeMode (int stage) const;
+    void setRangeMode (int stage, bool range);
+
+    // Einstellungen aller Baender eines EQs so, wie sie gerechnet werden (im Range-Modus mit
+    // Bereichsgrenzen; "on" = Bereich vorhanden, ausgeschaltete Bereiche haben 0 dB)
+    void getStageSettings (int stage, std::array<BandSettings, numSlots>& result) const;
+
     // Aktuelle Einstellungen eines Bands (thread-sicher, wird auch von der GUI benutzt).
     // "on" ist nur true, wenn das Band benutzt wird und eingeschaltet ist.
-    BandSettings getBandSettings (int band) const;
+    BandSettings getBandSettings (int stage, int band) const;
 
     // Ist das Band vorhanden (hinzugefuegt)? Low Cut / High Cut sind immer vorhanden.
-    bool isBandUsed (int slot) const;
-    int getNumUsedBands() const;
+    bool isBandUsed (int stage, int slot) const;
+    int getNumUsedBands (int stage) const;
 
     // Band hinzufuegen (setzt alle Werte des freien Bands zurueck) bzw. entfernen.
     // Nur vom Message-Thread aufrufen. addBand liefert das neue Band oder -1, wenn alle belegt sind.
-    int addBand (float freq, float gainDb = 0.0f, int type = typePeak);
-    void removeBand (int slot);
+    int addBand (int stage, float freq, float gainDb = 0.0f, int type = typePeak);
+    void removeBand (int stage, int slot);
 
     // Zoom der Frequenzachse im Analyzer (nur Anzeige, wird mit dem Projekt gespeichert)
     std::atomic<bool>  zoomOn { false };
     std::atomic<float> zoomMinFreq { 20.0f }, zoomMaxFreq { 20000.0f };
 
+    // Welcher EQ im Plugin-Fenster angezeigt wird. Der Analyzer zeigt das Spektrum vor (Pre)
+    // und nach (Post) genau diesem EQ. Wird mit dem Projekt gespeichert.
+    std::atomic<int> editorStage { 0 };
+
     // Momentane Gain-Aenderung der Dynamik pro Band (dB), fuer die Anzeige
-    float getDynamicGainDb (int band) const { return dynGainDisplay[(size_t) band].load (std::memory_order_relaxed); }
+    float getDynamicGainDb (int stage, int band) const;
 
     // Momentan erkannter Pegel pro Band (dBFS), fuer die Anzeige
-    float getDetectedLevelDb (int band) const { return levelDisplay[(size_t) band].load (std::memory_order_relaxed); }
+    float getDetectedLevelDb (int stage, int band) const;
 
-    // Spectral-Modus: momentane Gain-Aenderung aller Spectral-Baender bei einer Frequenz (dB),
-    // fuer die Kurve im Analyzer
-    float getSpectralGainDb (double frequency) const;
+    // Spectral-Modus: momentane Gain-Aenderung aller Spectral-Baender eines EQs bei einer
+    // Frequenz (dB), fuer die Kurve im Analyzer
+    float getSpectralGainDb (int stage, double frequency) const;
 
-    // Ist gerade mindestens ein Band im Spectral-Modus (und damit Latenz gemeldet)?
-    bool isSpectralProcessingActive() const { return spectralActive.load (std::memory_order_relaxed); }
+    // Ist gerade mindestens ein Band (in irgendeinem EQ) im Spectral-Modus?
+    bool isSpectralProcessingActive() const;
 
     SampleFifo& getPreFifo()  { return preFifo; }
     SampleFifo& getPostFifo() { return postFifo; }
 
-    // Spektrum fuer die Vergleichsansicht im Instanzen-Menue (mehrere Leser moeglich)
+    // Spektrum fuer die Vergleichsansicht im Instanzen-Menue (mehrere Leser moeglich):
+    // getCompareTap = Ausgang des Plugins, getStageTap = direkt nach einem EQ
     SpectrumTap& getCompareTap() { return compareTap; }
+    SpectrumTap& getStageTap (int stage) { return stageTaps[(size_t) juce::jlimit (0, maxEqStages - 1, stage)]; }
 
     juce::AudioProcessorValueTreeState apvts;
 
@@ -358,7 +466,6 @@ public:
 
 private:
     static juce::AudioProcessorValueTreeState::ParameterLayout createLayout();
-    void updateFilters();
     void pushToAnalyzer (const juce::AudioBuffer<float>& buffer, SampleFifo& fifo);
 
     struct BandParams
@@ -375,43 +482,66 @@ private:
         std::atomic<float>* attack  = nullptr;
         std::atomic<float>* release = nullptr;
         std::atomic<float>* spectral = nullptr;
+        std::atomic<float>* smooth = nullptr;
     };
 
-    std::array<BandParams, numSlots> params;
-    std::array<BandSettings, numSlots> lastState;
-    std::array<BandStages, numSlots> bandStages {};
+    // Alles, was ein einzelner EQ zum Rechnen braucht
+    struct Stage
+    {
+        std::array<BandParams, numSlots> params;
+        std::atomic<float>* onParam = nullptr;
+        std::atomic<float>* modeParam = nullptr;
+
+        // alle Parameter dieses EQs in fester Reihenfolge (zum Kopieren/Verschieben von EQs)
+        std::vector<juce::RangedAudioParameter*> allParams;
+
+        std::array<BandSettings, numSlots> lastState;
+        std::array<BandStages, numSlots> bandStages {};
+
+        // [Kanal][Band][Stufe], maximal Stereo
+        std::array<std::array<std::array<Biquad, maxStages>, numSlots>, 2> filters {};
+
+        // Dynamik: Sidechain-Filter [Band][Kanal], Huellkurve und aktuell angewendete Gain-Aenderung
+        std::array<StageCoeffs, numSlots> sidechainCoeffs {}, sidechainCoeffs2 {};
+        std::array<std::array<Biquad, 2>, numSlots> sidechainFilters {}, sidechainFilters2 {};
+        bool rangeMode = false;
+        std::array<float, numSlots> envelope {};
+        std::array<float, numSlots> appliedDynDb {};
+        std::array<float, numSlots> attackCoeff {}, releaseCoeff {};
+
+        std::array<std::atomic<float>, numSlots> dynGainDisplay {};
+        std::array<std::atomic<float>, numSlots> levelDisplay {};
+
+        // Spectral-Modus (gemeinsame FFT fuer alle Spectral-Baender dieses EQs)
+        std::unique_ptr<SpectralDynamics> spectral;
+        std::atomic<bool> spectralActive { false };
+
+        bool running = false;   // EQ wurde im letzten Block bearbeitet (benutzt und an)
+    };
+
+    std::array<std::unique_ptr<Stage>, maxEqStages> stages;
+
+    void updateFilters (int stage);
+    void resetBandState (int stage, int band);
+    void processStage (Stage&, float* const* channelData, int numChannels, int numSamples);
+    void updateLatency();
+    void setParameterFromUi (const juce::String& id, float value);
+    void copyStageParams (int from, int to);
+    void resetStageParams (int stage);
+    static void migrateStateV1 (juce::XmlElement& xml);
+    void addMissingParameters (juce::XmlElement& xml) const;
 
     std::atomic<float>* outGainParam   = nullptr;
     std::atomic<float>* rtaPreParam    = nullptr;
     std::atomic<float>* rtaPostParam   = nullptr;
+    std::atomic<float>* eqCountParam   = nullptr;
     float lastOutGain = 1.0f;
-
-    // [Kanal][Band][Stufe], maximal Stereo
-    std::array<std::array<std::array<Biquad, maxStages>, numSlots>, 2> filters {};
-
-    // Dynamik: Sidechain-Filter [Band][Kanal], Huellkurve und aktuell angewendete Gain-Aenderung
-    std::array<StageCoeffs, numSlots> sidechainCoeffs {};
-    std::array<std::array<Biquad, 2>, numSlots> sidechainFilters {};
-    std::array<float, numSlots> envelope {};
-    std::array<float, numSlots> appliedDynDb {};
-    std::array<float, numSlots> attackCoeff {}, releaseCoeff {};
-
-    std::array<std::atomic<float>, numSlots> dynGainDisplay {};
-    std::array<std::atomic<float>, numSlots> levelDisplay {};
-
-    void resetBandState (int band);
-    void setParameterFromUi (const juce::String& id, float value);
-    static void migrateStateV1 (juce::XmlElement& xml);
-    void addMissingParameters (juce::XmlElement& xml) const;
-    void updateSpectralState();
-
-    // Spectral-Modus (gemeinsame FFT fuer alle Spectral-Baender)
-    std::unique_ptr<SpectralDynamics> spectral;
-    std::atomic<bool> spectralActive { false };
+    int reportedLatency = 0;
 
     std::vector<float> monoScratch;
     SampleFifo preFifo, postFifo;
     SpectrumTap compareTap;
+    std::array<SpectrumTap, maxEqStages> stageTaps;
 
     double currentSampleRate = 44100.0;
 

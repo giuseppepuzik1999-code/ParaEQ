@@ -23,7 +23,8 @@ class AnalyzerComponent : public juce::Component,
                           private juce::Timer
 {
 public:
-    explicit AnalyzerComponent (EQAudioProcessor&);
+    // stage = welcher EQ (0 = EQ 1) angezeigt und bearbeitet wird
+    AnalyzerComponent (EQAudioProcessor&, int stage);
     ~AnalyzerComponent() override;
 
     void paint (juce::Graphics&) override;
@@ -106,11 +107,28 @@ private:
     void showContextMenu (const juce::MouseEvent&, int band);
     void drawFrequencyGrid (juce::Graphics&) const;
 
+    // Range-Modus: Bereiche von tief nach hoch mit ihren Grenzen
+    struct RangeInfo
+    {
+        int slot;
+        float lo, hi;        // sichtbare Grenzen (unterster/oberster bis 20 Hz/20 kHz)
+        bool lowest;         // unterster Bereich: hat keine verschiebbare untere Grenze
+        bool enabled;        // eingeschaltet (aus = 0 dB)
+    };
+
+    bool isRangeView() const;
+    std::vector<RangeInfo> getRanges() const;
+    int findRangeEdgeAt (juce::Point<float> position) const;   // Slot, dessen untere Grenze dort liegt
+    bool rangeSmooth (int slot) const;
+    void drawRanges (juce::Graphics&) const;
+    static constexpr float rangeGrabDistance = 40.0f;
+
     juce::Point<float> nodePosition (int band) const;
     int findBandAt (juce::Point<float> position) const;
     juce::RangedAudioParameter* getParam (int band, const char* suffix) const;
 
     EQAudioProcessor& audioProcessor;
+    const int stage;
     std::atomic<float>* rtaPre  = nullptr;
     std::atomic<float>* rtaPost = nullptr;
     std::atomic<float>* viewLinear = nullptr;
@@ -131,6 +149,9 @@ private:
     int hoverLegend = legendNone;
     int selectedBand = 0;
     int draggedBand = -1;
+    int draggedEdge = -1, hoverEdge = -1;      // Range-Modus: angefasste Grenze
+    float edgeLimitLo = 20.0f, edgeLimitHi = 20000.0f;
+    bool freqGestureActive = false;
     bool gainGestureActive = false;
     bool panning = false;
     float panStartMin = 0.0f, panStartMax = 0.0f;

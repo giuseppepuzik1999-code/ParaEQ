@@ -51,8 +51,8 @@ namespace
 }
 
 //==============================================================================
-AnalyzerComponent::AnalyzerComponent (EQAudioProcessor& p)
-    : audioProcessor (p)
+AnalyzerComponent::AnalyzerComponent (EQAudioProcessor& p, int stageIndex)
+    : audioProcessor (p), stage (stageIndex)
 {
     rtaPre  = audioProcessor.apvts.getRawParameterValue (ParamIDs::rtaPre);
     rtaPost = audioProcessor.apvts.getRawParameterValue (ParamIDs::rtaPost);
@@ -184,9 +184,18 @@ std::vector<int> AnalyzerComponent::visibleSlots() const
 {
     std::vector<int> slots { lowCutSlot };
 
-    for (int b = 0; b < maxBands; ++b)
-        if (audioProcessor.isBandUsed (b))
-            slots.push_back (b);
+    if (isRangeView())
+    {
+        // Bereiche von tief nach hoch
+        for (const auto& r : getRanges())
+            slots.push_back (r.slot);
+    }
+    else
+    {
+        for (int b = 0; b < maxBands; ++b)
+            if (audioProcessor.isBandUsed (stage, b))
+                slots.push_back (b);
+    }
 
     slots.push_back (highCutSlot);
     return slots;
@@ -194,17 +203,75 @@ std::vector<int> AnalyzerComponent::visibleSlots() const
 
 bool AnalyzerComponent::isNodeVisible (int slot) const
 {
-    if (! audioProcessor.isBandUsed (slot))
+    if (! audioProcessor.isBandUsed (stage, slot))
         return false;
 
     // Punkte ausserhalb des gezoomten Bereichs werden nicht gezeigt
-    const float f = audioProcessor.getBandSettings (slot).freq;
+    const float f = audioProcessor.getBandSettings (stage, slot).freq;
     return f >= getViewMinFreq() * 0.999f && f <= getViewMaxFreq() * 1.001f;
+}
+
+bool AnalyzerComponent::isRangeView() const
+{
+    return audioProcessor.isRangeMode (stage);
+}
+
+std::vector<AnalyzerComponent::RangeInfo> AnalyzerComponent::getRanges() const
+{
+    std::array<BandSettings, numSlots> settings;
+    audioProcessor.getStageSettings (stage, settings);
+
+    std::array<int, maxBands> order {};
+    const int n = sortRanges (settings, order);
+    std::vector<RangeInfo> result;
+
+    for (int p = 0; p < n; ++p)
+    {
+        const auto& s = settings[(size_t) order[(size_t) p]];
+        const bool enabled = audioProcessor.getBandSettings (stage, order[(size_t) p]).on;
+        result.push_back ({ order[(size_t) p], s.rangeLo > 0.0f ? s.rangeLo : minFreq,
+                            s.rangeHi > 0.0f ? s.rangeHi : maxFreq, p == 0, enabled });
+    }
+
+    return result;
+}
+
+int AnalyzerComponent::findRangeEdgeAt (juce::Point<float> position) const
+{
+    if (! isRangeView() || ! plot.expanded (0.0f, 2.0f).contains (position))
+        return -1;
+
+    // Grenze = untere Kante eines Bereichs (nicht des untersten)
+    int best = -1;
+    float bestDistance = 6.0f;
+
+    for (const auto& r : getRanges())
+    {
+        if (r.lowest)
+            continue;
+
+        const float d = std::abs (position.x - freqToX (r.lo));
+
+        if (d <= bestDistance)
+        {
+            bestDistance = d;
+            best = r.slot;
+        }
+    }
+
+    return best;
 }
 
 void AnalyzerComponent::addBandAt (float freq, float gainDb)
 {
-    const int band = audioProcessor.addBand (freq, std::round (gainDb * 10.0f) / 10.0f);
+    // Range-Modus: neuer Bereich teilt den vorhandenen an dieser Stelle und uebernimmt dessen
+    // Gain, dadurch aendert sich der Klang beim Hinzufuegen nicht
+    if (isRangeView())
+        for (const auto& r : getRanges())
+            if (freq >= r.lo && freq < r.hi)
+                gainDb = audioProcessor.getBandSettings (stage, r.slot).gain;
+
+    const int band = audioProcessor.addBand (stage, freq, std::round (gainDb * 10.0f) / 10.0f);
 
     if (band >= 0)
     {
@@ -222,7 +289,7 @@ void AnalyzerComponent::removeBand (int slot)
     if (isCutSlot (slot))
         return;
 
-    audioProcessor.removeBand (slot);
+    audioProcessor.removeBand (stage, slot);
 
     if (onBandsChanged)
         onBandsChanged();
@@ -294,7 +361,7 @@ float AnalyzerComponent::specDbToY (float db) const
 
 juce::RangedAudioParameter* AnalyzerComponent::getParam (int band, const char* suffix) const
 {
-    return audioProcessor.apvts.getParameter (paramId (band, suffix));
+    return audioProcessor.apvts.getParameter (paramId (stage, band, suffix));
 }
 
 //==============================================================================
@@ -411,31 +478,31 @@ void AnalyzerComponent::updateResponse()
 {
     const double sr = getSampleRate();
 
-    std::array<BandStages, numSlots> dynamicStages, staticStages;
-    std::array<bool, numSlots> active {}, dynamic {};
+    // Gleiche Berechnung wie im Audio-Thread (Node- und Range-Modus)
+    std::array<BandSettings, numSlots> settings;
+    audioProcessor.getStageSettings (stage, settings);
+
+    std::array<float, numSlots> noDyn {}, dyn {};
     anyDynamicActive = false;
 
     for (int b = 0; b < numSlots; ++b)
     {
-        const auto s = audioProcessor.getBandSettings (b);
-        active[(size_t) b] = s.on;
-
-        if (! s.on)
-            continue;
-
-        computeBandStages (s, sr, staticStages[(size_t) b]);
+        const auto& s = settings[(size_t) b];
 
         // Bei aktiver Dynamik zusaetzlich die Kurve mit der momentanen Gain-Aenderung
         // (im Spectral-Modus kommt die Dynamik weiter unten pro Frequenz dazu)
-        const float dynDb = hasDynamics (s) && ! s.spectral ? audioProcessor.getDynamicGainDb (b) : 0.0f;
-        dynamic[(size_t) b] = std::abs (dynDb) > 0.01f;
-
-        if (dynamic[(size_t) b])
+        if (s.on && hasDynamics (s) && ! s.spectral)
         {
-            computeBandStages (s, sr, dynamicStages[(size_t) b], dynDb);
-            anyDynamicActive = true;
+            dyn[(size_t) b] = audioProcessor.getDynamicGainDb (stage, b);
+            anyDynamicActive = anyDynamicActive || std::abs (dyn[(size_t) b]) > 0.01f;
         }
     }
+
+    std::array<BandStages, numSlots> dynamicStages, staticStages;
+    computeStageFilters (settings, noDyn, sr, staticStages);
+
+    if (anyDynamicActive)
+        computeStageFilters (settings, dyn, sr, dynamicStages);
 
     for (int i = 0; i < numCurvePoints; ++i)
     {
@@ -447,16 +514,16 @@ void AnalyzerComponent::updateResponse()
 
         for (size_t b = 0; b < (size_t) numSlots; ++b)
         {
-            if (! active[b])
+            if (! settings[b].on)
                 continue;
 
             const double m = staticStages[b].getMagnitudeForFrequency (f, sr);
             staticMagnitude *= m;
-            magnitude *= dynamic[b] ? dynamicStages[b].getMagnitudeForFrequency (f, sr) : m;
+            magnitude *= anyDynamicActive ? dynamicStages[b].getMagnitudeForFrequency (f, sr) : m;
         }
 
         // Spectral-Modus: Gain-Aenderung genau bei dieser Frequenz
-        const float spectralDb = audioProcessor.getSpectralGainDb (f);
+        const float spectralDb = audioProcessor.getSpectralGainDb (stage, f);
 
         if (std::abs (spectralDb) > 0.01f)
             anyDynamicActive = true;
@@ -510,10 +577,12 @@ void AnalyzerComponent::drawBandChips (juce::Graphics& g) const
     static const juce::StringArray typeNames = bandTypeNames();
 
     g.setFont (11.0f);
+    const bool rangeView = isRangeView();
+    const auto ranges = rangeView ? getRanges() : std::vector<RangeInfo>();
 
     for (int b : visibleSlots())
     {
-        const auto s = audioProcessor.getBandSettings (b);
+        const auto s = audioProcessor.getBandSettings (stage, b);
         const bool highlighted = (b == draggedBand || b == hoverBand || b == selectedBand);
         const auto chip = chipBounds (b);
         const bool narrow = chip.getWidth() < 110.0f;   // viele Baender: kuerzere Texte
@@ -532,7 +601,7 @@ void AnalyzerComponent::drawBandChips (juce::Graphics& g) const
         static const juce::StringArray shortNames { "Peak", "LShelf", "HShelf", "LCut", "HCut" };
         const juce::String name = isCutSlot (b) ? (b == lowCutSlot ? "Low Cut" : "High Cut")
                                                 : (narrow ? shortNames[s.type] : typeNames[s.type]);
-        const juce::String line1 = (isCutSlot (b) ? juce::String() : slotLabel (b) + "  ") + name
+        juce::String line1 = (isCutSlot (b) ? juce::String() : slotLabel (b) + "  ") + name
                                  + (hasDynamics (s) ? (s.spectral ? (narrow ? " S" : "  SPEC")
                                                                   : (narrow ? " D" : "  DYN")) : "");
         // Bei Cut-Filtern wirkt Q als Resonanz: Anzeige der Ueberhoehung statt des Q-Werts
@@ -553,8 +622,20 @@ void AnalyzerComponent::drawBandChips (juce::Graphics& g) const
             qText = "Q " + juce::String (s.q, 2);
         }
 
-        const juce::String line2 = narrow ? qText + " | " + juce::String (6 * order)
-                                          : qText + "  |  " + juce::String (6 * order) + " dB/oct";
+        juce::String line2 = narrow ? qText + " | " + juce::String (6 * order)
+                                    : qText + "  |  " + juce::String (6 * order) + " dB/oct";
+
+        if (rangeView && ! isCutSlot (b))
+        {
+            // Range-Modus: Bereich von ... bis ...
+            line1 = slotLabel (b) + (narrow ? "  " : "  Range")
+                  + (hasDynamics (s) ? (s.spectral ? (narrow ? " S" : "  SPEC") : (narrow ? " D" : "  DYN")) : "")
+                  + (rangeSmooth (b) ? (narrow ? " ~" : "  ~") : "");
+
+            for (const auto& r : ranges)
+                if (r.slot == b)
+                    line2 = formatAxisFreq (r.lo) + juce::String::fromUTF8 (" \xe2\x80\x93 ") + formatAxisFreq (r.hi);
+        }
 
         auto area = chip;
         g.setColour (juce::Colours::white.withAlpha (alpha));
@@ -750,15 +831,21 @@ void AnalyzerComponent::paint (juce::Graphics& g)
     g.setColour (curveColour);
     g.strokePath (curve, juce::PathStrokeType (2.0f));
 
+    // ---- Range-Modus: Bereiche mit verschiebbaren Grenzen ----
+    if (isRangeView())
+        drawRanges (g);
+
     // ---- Band-Punkte (verschiebbar) ----
     g.setFont (10.0f);
 
+    const bool rangeView = isRangeView();
+
     for (int b : visibleSlots())
     {
-        if (! isNodeVisible (b))
+        if (! isNodeVisible (b) || (rangeView && ! isCutSlot (b)))
             continue;
 
-        const auto s = audioProcessor.getBandSettings (b);
+        const auto s = audioProcessor.getBandSettings (stage, b);
         const auto pos = nodePosition (b);
         const bool highlighted = (b == draggedBand || b == hoverBand || b == selectedBand);
 
@@ -770,7 +857,7 @@ void AnalyzerComponent::paint (juce::Graphics& g)
         {
             const float yEnd = juce::jlimit (plot.getY(), plot.getBottom(), eqDbToY (s.gain + s.range));
             const float yNow = juce::jlimit (plot.getY(), plot.getBottom(),
-                                             eqDbToY (s.gain + audioProcessor.getDynamicGainDb (b)));
+                                             eqDbToY (s.gain + audioProcessor.getDynamicGainDb (stage, b)));
 
             g.setColour (bandColour (b).withAlpha (0.35f));
             g.fillRoundedRectangle (juce::Rectangle<float> (pos.x - 2.0f, juce::jmin (pos.y, yEnd),
@@ -803,25 +890,46 @@ void AnalyzerComponent::paint (juce::Graphics& g)
     drawLegend (g);
 
     // ---- Anzeige von Frequenz und Gain beim Anfassen ----
-    const int active = draggedBand >= 0 ? draggedBand : hoverBand;
+    const int edge = draggedEdge >= 0 ? draggedEdge : hoverEdge;
+    const int active = edge >= 0 ? -1 : (draggedBand >= 0 ? draggedBand : hoverBand);
+
+    if (edge >= 0)
+    {
+        const float f = audioProcessor.getBandSettings (stage, edge).freq;
+        const juce::String text = "Grenze " + formatFreq (f);
+        juce::Rectangle<float> box (0.0f, 0.0f, 110.0f, 18.0f);
+        box.setCentre (freqToX (f), plot.getY() + 46.0f);
+        box.setX (juce::jlimit (plot.getX() + 2.0f, plot.getRight() - box.getWidth() - 2.0f, box.getX()));
+
+        g.setColour (juce::Colours::black.withAlpha (0.75f));
+        g.fillRoundedRectangle (box, 4.0f);
+        g.setColour (juce::Colours::white);
+        g.setFont (11.0f);
+        g.drawText (text, box, juce::Justification::centred);
+    }
 
     if (active >= 0)
     {
-        const auto s = audioProcessor.getBandSettings (active);
+        const auto s = audioProcessor.getBandSettings (stage, active);
         const auto pos = nodePosition (active);
 
-        juce::String text = formatFreq (s.freq);
+        juce::String text = isRangeView() && ! isCutSlot (active) ? juce::String() : formatFreq (s.freq);
+
+        if (text.isEmpty())
+            for (const auto& r : getRanges())
+                if (r.slot == active)
+                    text = formatAxisFreq (r.lo) + juce::String::fromUTF8 (" \xe2\x80\x93 ") + formatAxisFreq (r.hi) + " Hz";
 
         if (! isCutType (s.type))
             text << "   " << (s.gain > 0.0f ? "+" : "") << juce::String (s.gain, 1) << " dB";
 
         if (hasDynamics (s))
         {
-            const float dyn = audioProcessor.getDynamicGainDb (active);
+            const float dyn = audioProcessor.getDynamicGainDb (stage, active);
             text << "   Dyn " << (dyn > 0.0f ? "+" : "") << juce::String (dyn, 1) << " dB";
 
             // Erkannter Pegel im Band, hilft beim Einstellen des Thresholds
-            const float level = audioProcessor.getDetectedLevelDb (active);
+            const float level = audioProcessor.getDetectedLevelDb (stage, active);
             text << "   Pegel " << (level <= -99.0f ? juce::String ("-inf") : juce::String (level, 1))
                  << " / Thr " << juce::String (s.thresh, 1) << " dB";
         }
@@ -914,8 +1022,8 @@ void AnalyzerComponent::drawThreshold (juce::Graphics& g, int band, juce::Point<
     // Threshold auf der dBFS-Skala des Spektrums (linke Achse): waagerechter Strich neben dem
     // Bandpunkt, daneben ein schmaler Pegelbalken mit dem momentan erkannten Pegel im Band.
     // Liegt der Balken ueber dem Strich, arbeitet die Dynamik.
-    const auto s = audioProcessor.getBandSettings (band);
-    const float level = audioProcessor.getDetectedLevelDb (band);
+    const auto s = audioProcessor.getBandSettings (stage, band);
+    const float level = audioProcessor.getDetectedLevelDb (stage, band);
 
     const float x  = pos.x + 13.0f;
     const float yT = juce::jlimit (plot.getY(), plot.getBottom(), specDbToY (s.thresh));
@@ -1054,7 +1162,22 @@ void AnalyzerComponent::drawLegend (juce::Graphics& g) const
 //==============================================================================
 juce::Point<float> AnalyzerComponent::nodePosition (int band) const
 {
-    const auto s = audioProcessor.getBandSettings (band);
+    const auto s = audioProcessor.getBandSettings (stage, band);
+
+    // Range-Modus: Griff in der Mitte des (sichtbaren Teils des) Bereichs
+    if (isRangeView() && ! isCutSlot (band))
+    {
+        for (const auto& r : getRanges())
+        {
+            if (r.slot != band)
+                continue;
+
+            const float x0 = juce::jlimit (plot.getX(), plot.getRight(), freqToX (r.lo));
+            const float x1 = juce::jlimit (plot.getX(), plot.getRight(), freqToX (r.hi));
+            const float gain = r.enabled ? s.gain : 0.0f;
+            return { 0.5f * (x0 + x1), juce::jlimit (plot.getY(), plot.getBottom(), eqDbToY (gain)) };
+        }
+    }
 
     const float x = juce::jlimit (plot.getX(), plot.getRight(), freqToX (s.freq));
 
@@ -1068,6 +1191,30 @@ juce::Point<float> AnalyzerComponent::nodePosition (int band) const
 
 int AnalyzerComponent::findBandAt (juce::Point<float> position) const
 {
+    if (isRangeView())
+    {
+        // Low Cut / High Cut weiter als Punkte
+        for (int slot : { lowCutSlot, highCutSlot })
+            if (isNodeVisible (slot) && position.getDistanceFrom (nodePosition (slot)) <= nodeHitRadius)
+                return slot;
+
+        // Bereich: ueberall in seiner Breite, nahe an seiner Gain-Linie (oder am Griff)
+        for (const auto& r : getRanges())
+        {
+            const float x0 = freqToX (r.lo), x1 = freqToX (r.hi);
+
+            if (position.x < x0 || position.x >= x1 || ! plot.contains (position))
+                continue;
+
+            const auto handle = nodePosition (r.slot);
+
+            if (std::abs (position.y - handle.y) <= rangeGrabDistance)
+                return r.slot;
+        }
+
+        return -1;
+    }
+
     int best = -1;
     float bestDistance = nodeHitRadius;
 
@@ -1090,6 +1237,16 @@ int AnalyzerComponent::findBandAt (juce::Point<float> position) const
 
 void AnalyzerComponent::mouseMove (const juce::MouseEvent& e)
 {
+    hoverEdge = findRangeEdgeAt (e.position);
+
+    if (hoverEdge >= 0)
+    {
+        hoverBand = -1;
+        hoverLegend = legendNone;
+        setMouseCursor (juce::MouseCursor::LeftRightResizeCursor);
+        return;
+    }
+
     hoverBand   = findBandAt (e.position);
     hoverLegend = hoverBand < 0 ? findLegendAt (e.position) : (int) legendNone;
 
@@ -1104,19 +1261,54 @@ void AnalyzerComponent::mouseMove (const juce::MouseEvent& e)
 void AnalyzerComponent::mouseExit (const juce::MouseEvent&)
 {
     hoverBand = -1;
+    hoverEdge = -1;
     hoverLegend = legendNone;
 }
 
 void AnalyzerComponent::mouseDown (const juce::MouseEvent& e)
 {
     panning = false;
+    draggedEdge = e.mods.isPopupMenu() ? -1 : findRangeEdgeAt (e.position);
+
+    // Range-Modus: Grenze zwischen zwei Bereichen anfassen
+    if (draggedEdge >= 0)
+    {
+        draggedBand = -1;
+        edgeLimitLo = minFreq;
+        edgeLimitHi = maxFreq;
+
+        // Die Grenze darf nicht ueber die benachbarten Grenzen hinaus (Reihenfolge bleibt)
+        for (const auto& r : getRanges())
+        {
+            if (r.slot != draggedEdge)
+                continue;
+
+            edgeLimitHi = r.hi;
+        }
+
+        for (const auto& r : getRanges())
+            if (juce::exactlyEqual (r.hi, audioProcessor.getBandSettings (stage, draggedEdge).freq) && r.slot != draggedEdge)
+                edgeLimitLo = r.lo;
+
+        if (auto* p = getParam (draggedEdge, "freq"))
+            p->beginChangeGesture();
+
+        return;
+    }
+
     draggedBand = findBandAt (e.position);
 
     // Rechtsklick: Menue (Band entfernen, Typ, hinzufuegen, Zoom zuruecksetzen)
     if (e.mods.isPopupMenu())
     {
-        const int band = draggedBand >= 0 ? draggedBand : findChipAt (e.position);
+        int band = draggedBand >= 0 ? draggedBand : findChipAt (e.position);
         draggedBand = -1;
+
+        // Range-Modus: Rechtsklick irgendwo in einen Bereich (ausser zum Teilen: mit Shift)
+        if (band < 0 && isRangeView() && plot.contains (e.position) && ! e.mods.isShiftDown())
+            for (const auto& r : getRanges())
+                if (freqAtX (e.position.x) >= r.lo && freqAtX (e.position.x) < r.hi)
+                    band = r.slot;
         showContextMenu (e, band);
         return;
     }
@@ -1143,11 +1335,13 @@ void AnalyzerComponent::mouseDown (const juce::MouseEvent& e)
 
     setSelectedBand (draggedBand);
 
-    const auto s = audioProcessor.getBandSettings (draggedBand);
+    const auto s = audioProcessor.getBandSettings (stage, draggedBand);
     dragOffset = nodePosition (draggedBand) - e.position;
+    freqGestureActive = ! (isRangeView() && ! isCutSlot (draggedBand));   // Bereiche: nur Gain
 
-    if (auto* p = getParam (draggedBand, "freq"))
-        p->beginChangeGesture();
+    if (freqGestureActive)
+        if (auto* p = getParam (draggedBand, "freq"))
+            p->beginChangeGesture();
 
     gainGestureActive = ! isCutType (s.type);
 
@@ -1177,13 +1371,24 @@ void AnalyzerComponent::mouseDrag (const juce::MouseEvent& e)
         return;
     }
 
+    if (draggedEdge >= 0)
+    {
+        // Etwas Abstand zu den Nachbargrenzen lassen
+        const float freq = juce::jlimit (edgeLimitLo * 1.03f, edgeLimitHi / 1.03f, freqAtX (e.position.x));
+        setParamValue (getParam (draggedEdge, "freq"), freq);
+        return;
+    }
+
     if (draggedBand < 0)
         return;
 
     const auto pos = e.position + dragOffset;
 
-    const float freq = juce::jlimit (minFreq, maxFreq, freqAtX (pos.x));
-    setParamValue (getParam (draggedBand, "freq"), freq);
+    if (freqGestureActive)
+    {
+        const float freq = juce::jlimit (minFreq, maxFreq, freqAtX (pos.x));
+        setParamValue (getParam (draggedBand, "freq"), freq);
+    }
 
     if (gainGestureActive)
     {
@@ -1195,10 +1400,18 @@ void AnalyzerComponent::mouseDrag (const juce::MouseEvent& e)
 
 void AnalyzerComponent::mouseUp (const juce::MouseEvent& e)
 {
+    if (draggedEdge >= 0)
+        if (auto* p = getParam (draggedEdge, "freq"))
+            p->endChangeGesture();
+
+    draggedEdge = -1;
+    hoverEdge = findRangeEdgeAt (e.position);
+
     if (draggedBand >= 0)
     {
-        if (auto* p = getParam (draggedBand, "freq"))
-            p->endChangeGesture();
+        if (freqGestureActive)
+            if (auto* p = getParam (draggedBand, "freq"))
+                p->endChangeGesture();
 
         if (gainGestureActive)
             if (auto* p = getParam (draggedBand, "gain"))
@@ -1214,6 +1427,9 @@ void AnalyzerComponent::mouseUp (const juce::MouseEvent& e)
 
 void AnalyzerComponent::mouseDoubleClick (const juce::MouseEvent& e)
 {
+    if (findRangeEdgeAt (e.position) >= 0)
+        return;
+
     const int band = findBandAt (e.position);
 
     // Doppelklick auf eine freie Stelle im Plot: neues Band an dieser Stelle
@@ -1255,13 +1471,16 @@ void AnalyzerComponent::mouseWheelMove (const juce::MouseEvent& e, const juce::M
         return;
     }
 
-    // Mausrad ueber einem Punkt: Q aendern
+    // Mausrad ueber einem Punkt: Q aendern (Bereiche haben kein Q)
+    if (isRangeView() && ! isCutSlot (band))
+        return;
+
     auto* p = getParam (band, "q");
 
     if (p == nullptr)
         return;
 
-    const float q = juce::jlimit (0.1f, 10.0f, audioProcessor.getBandSettings (band).q * std::exp (delta * 1.2f));
+    const float q = juce::jlimit (0.1f, 10.0f, audioProcessor.getBandSettings (stage, band).q * std::exp (delta * 1.2f));
 
     p->beginChangeGesture();
     setParamValue (p, q);
@@ -1270,7 +1489,7 @@ void AnalyzerComponent::mouseWheelMove (const juce::MouseEvent& e, const juce::M
 
 void AnalyzerComponent::showContextMenu (const juce::MouseEvent& e, int band)
 {
-    enum { idToggle = 1, idRemove, idAdd, idZoomReset, idZoomToggle, idTypeBase = 100 };
+    enum { idToggle = 1, idRemove, idAdd, idZoomReset, idZoomToggle, idSmooth, idTypeBase = 100 };
 
     juce::PopupMenu menu;
     const float clickFreq = freqAtX (e.position.x);
@@ -1278,14 +1497,22 @@ void AnalyzerComponent::showContextMenu (const juce::MouseEvent& e, int band)
 
     if (band >= 0)
     {
-        const auto s = audioProcessor.getBandSettings (band);
+        const auto s = audioProcessor.getBandSettings (stage, band);
+        const bool rangeView = isRangeView();
         const juce::String name = band == lowCutSlot  ? juce::String ("Low Cut")
                                 : band == highCutSlot ? juce::String ("High Cut")
+                                : rangeView           ? "Bereich " + slotLabel (band)
                                                       : "Band " + slotLabel (band);
         menu.addSectionHeader (name);
         menu.addItem (idToggle, s.on ? "Ausschalten" : "Einschalten");
 
-        if (! isCutSlot (band))
+        if (rangeView && ! isCutSlot (band))
+        {
+            menu.addItem (idSmooth, juce::String::fromUTF8 ("Smooth (weicher \xc3\x9c" "bergang)"), true, rangeSmooth (band));
+            menu.addSeparator();
+            menu.addItem (idRemove, "Bereich entfernen", audioProcessor.getNumUsedBands (stage) > 1);
+        }
+        else if (! isCutSlot (band))
         {
             juce::PopupMenu types;
             const auto names = bandTypeNames();
@@ -1300,9 +1527,10 @@ void AnalyzerComponent::showContextMenu (const juce::MouseEvent& e, int band)
     }
     else
     {
-        const bool full = audioProcessor.getNumUsedBands() >= maxBands;
-        menu.addItem (idAdd, full ? "Band hinzufuegen (alle " + juce::String (maxBands) + " belegt)"
-                                  : "Band hier hinzufuegen (" + formatFreq (clickFreq) + ")",
+        const bool full = audioProcessor.getNumUsedBands (stage) >= maxBands;
+        const juce::String what = isRangeView() ? "Bereich hier teilen" : "Band hier hinzufuegen";
+        menu.addItem (idAdd, full ? what + " (alle " + juce::String (maxBands) + " belegt)"
+                                  : what + " (" + formatFreq (clickFreq) + ")",
                       ! full && plot.contains (e.position));
     }
 
@@ -1331,6 +1559,15 @@ void AnalyzerComponent::showContextMenu (const juce::MouseEvent& e, int band)
             }
         }
         else if (result == idRemove)       self.removeBand (band);
+        else if (result == idSmooth)
+        {
+            if (auto* p = self.getParam (band, "smooth"))
+            {
+                p->beginChangeGesture();
+                p->setValueNotifyingHost (p->getValue() >= 0.5f ? 0.0f : 1.0f);
+                p->endChangeGesture();
+            }
+        }
         else if (result == idAdd)          self.addBandAt (clickFreq, clickGain);
         else if (result == idZoomToggle)   self.toggleTrack (legendZoom);
         else if (result == idZoomReset)    self.setZoomRange (minFreq, maxFreq);
@@ -1346,4 +1583,113 @@ void AnalyzerComponent::showContextMenu (const juce::MouseEvent& e, int band)
 
         self.repaint();
     });
+}
+
+//==============================================================================
+bool AnalyzerComponent::rangeSmooth (int slot) const
+{
+    if (auto* p = getParam (slot, "smooth"))
+        return p->getValue() >= 0.5f;
+
+    return false;
+}
+
+void AnalyzerComponent::drawRanges (juce::Graphics& g) const
+{
+    const float zeroY = eqDbToY (0.0f);
+    const auto ranges = getRanges();
+
+    for (const auto& r : ranges)
+    {
+        const auto s = audioProcessor.getBandSettings (stage, r.slot);
+        const auto colour = bandColour (r.slot);
+        const bool highlighted = (r.slot == draggedBand || r.slot == hoverBand || r.slot == selectedBand);
+        const float alpha = r.enabled ? 1.0f : 0.35f;
+
+        const float x0 = juce::jmax (plot.getX(), freqToX (r.lo));
+        const float x1 = juce::jmin (plot.getRight(), freqToX (r.hi));
+
+        if (x1 <= x0)
+            continue;
+
+        const auto handle = nodePosition (r.slot);
+
+        // Flaeche zwischen 0 dB und Gain des Bereichs, ausgewaehlter Bereich leicht hinterlegt
+        g.setColour (colour.withAlpha ((highlighted ? 0.07f : 0.03f) * alpha));
+        g.fillRect (juce::Rectangle<float> (x0, plot.getY(), x1 - x0, plot.getHeight()));
+
+        g.setColour (colour.withAlpha ((highlighted ? 0.28f : 0.16f) * alpha));
+        g.fillRect (juce::Rectangle<float>::leftTopRightBottom (x0, juce::jmin (zeroY, handle.y), x1, juce::jmax (zeroY, handle.y)));
+
+        // Gain-Linie des Bereichs
+        g.setColour (colour.withAlpha ((highlighted ? 1.0f : 0.75f) * alpha));
+        g.fillRect (juce::Rectangle<float> (x0 + 2.0f, handle.y - 1.5f, x1 - x0 - 4.0f, 3.0f));
+
+        // Dynamik: Balken vom Gain bis Gain + Range, Strich = momentane Position (wie bei Punkten)
+        if (r.enabled && hasDynamics (s))
+        {
+            const float yEnd = juce::jlimit (plot.getY(), plot.getBottom(), eqDbToY (s.gain + s.range));
+            const float yNow = juce::jlimit (plot.getY(), plot.getBottom(),
+                                             eqDbToY (s.gain + audioProcessor.getDynamicGainDb (stage, r.slot)));
+
+            g.setColour (colour.withAlpha (0.35f));
+            g.fillRoundedRectangle (juce::Rectangle<float> (handle.x - 2.0f, juce::jmin (handle.y, yEnd),
+                                                            4.0f, std::abs (yEnd - handle.y)), 2.0f);
+            g.setColour (colour);
+            g.fillRoundedRectangle (handle.x - 9.0f, yNow - 1.5f, 18.0f, 3.0f, 1.5f);
+
+            if (r.slot == selectedBand)
+                drawThreshold (g, r.slot, handle);
+        }
+
+        // Griff in der Mitte (Nummer des Bereichs)
+        const float radius = highlighted ? 10.0f : 8.0f;
+        g.setColour (colour.withAlpha (alpha));
+        g.fillRoundedRectangle (handle.x - radius - 3.0f, handle.y - radius, (radius + 3.0f) * 2.0f, radius * 2.0f, radius);
+
+        if (highlighted)
+        {
+            g.setColour (juce::Colours::white.withAlpha (alpha));
+            g.drawRoundedRectangle (handle.x - radius - 3.0f, handle.y - radius, (radius + 3.0f) * 2.0f, radius * 2.0f, radius, 1.5f);
+        }
+
+        g.setColour (juce::Colours::black.withAlpha (alpha));
+        g.setFont (10.0f);
+        g.drawText (slotLabel (r.slot), juce::Rectangle<float> (handle.x - radius, handle.y - radius, radius * 2.0f, radius * 2.0f),
+                    juce::Justification::centred);
+    }
+
+    // Grenzen: senkrechte Linien zum Verschieben. Weiche Uebergaenge ("Smooth") gestrichelt.
+    for (const auto& r : ranges)
+    {
+        if (r.lowest)
+            continue;
+
+        const float x = freqToX (r.lo);
+
+        if (x < plot.getX() || x > plot.getRight())
+            continue;
+
+        const bool active = (r.slot == draggedEdge || r.slot == hoverEdge);
+        bool smooth = rangeSmooth (r.slot);
+
+        for (const auto& below : ranges)
+            if (juce::exactlyEqual (below.hi, r.lo) && below.slot != r.slot)
+                smooth = smooth || rangeSmooth (below.slot);
+
+        g.setColour (juce::Colours::white.withAlpha (active ? 0.9f : 0.4f));
+
+        if (smooth)
+        {
+            const float dashes[] { 5.0f, 4.0f };
+            g.drawDashedLine (juce::Line<float> (x, plot.getY(), x, plot.getBottom()), dashes, 2, active ? 2.0f : 1.2f);
+        }
+        else
+        {
+            g.fillRect (juce::Rectangle<float> (x - (active ? 1.0f : 0.5f), plot.getY(), active ? 2.0f : 1.0f, plot.getHeight()));
+        }
+
+        // Griff unten
+        g.fillRoundedRectangle (x - 4.0f, plot.getBottom() - 46.0f, 8.0f, 20.0f, 3.0f);
+    }
 }

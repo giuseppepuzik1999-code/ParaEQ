@@ -5,7 +5,24 @@ gebaut mit JUCE 8.
 
 ![ParaEQ](docs/screenshot.png)
 
-**Was er kann (Version 0.9.0):**
+**Was er kann (Version 0.10.0):**
+
+- **Mehrere EQs in Reihe** (bis zu 4) in einer Plugin-Instanz: Reiter oben über dem Analyzer
+  („EQ 1“, „EQ 2“ …). Klick auf einen Reiter zeigt diesen EQ, „+ EQ“ hängt einen neuen an (startet
+  neutral, ohne Low/High Cut), das „×“ im gewählten Reiter entfernt ihn. Der Punkt links im Reiter
+  schaltet den ganzen EQ an/aus (Bypass). Rechtsklick auf einen Reiter: Duplizieren, nach
+  vorne/hinten schieben, entfernen. Das Signal läuft von links nach rechts durch alle EQs, danach
+  kommt der Output-Regler. Der Analyzer zeigt Pre/Post des gerade gewählten EQs. Latenz durch
+  Spectral-Bänder in mehreren EQs wird zusammengezählt. Alte Projekte laden mit einem EQ
+- **Node- oder Range-Modus pro EQ** (Umschalter „Node | Range“ rechts neben den Reitern, oder
+  Rechtsklick auf den Reiter). Im Range-Modus ist das Spektrum lückenlos in Frequenzbereiche
+  aufgeteilt (wie bei einem Multiband-Effekt): Die senkrechten Linien im Analyzer sind die Grenzen
+  und lassen sich mit der Maus verschieben, die waagerechte Linie eines Bereichs zieht man hoch
+  oder runter (Gain). Doppelklick in einen Bereich teilt ihn an dieser Stelle (der neue Bereich
+  übernimmt den Gain, der Klang bleibt gleich). Jeder Bereich hat dieselben Regler wie ein Band
+  (Gain, Thresh/Range/Attack/Release, Spectral), „Ab“ ist seine untere Grenze. Der Knopf
+  **„Smooth“** macht den Übergang zu den Nachbarbereichen weich (6 statt ca. 24 dB/Oktave),
+  im Analyzer ist die Grenze dann gestrichelt. Gleicher Gain in allen Bereichen = exakt flach
 
 - Bänder hinzufügen und entfernen (bis zu 16): Knopf „+ Band“, Doppelklick auf eine freie
   Stelle im Analyzer oder Rechtsklick → „Band hier hinzufügen“. Entfernen mit dem „×“ oben in
@@ -34,7 +51,10 @@ gebaut mit JUCE 8.
   die DAW ihn mitteilt, sonst „ParaEQ 1, 2 …“). Ein Klick öffnet die Instanz zum Bearbeiten im
   selben Fenster, „Zurück zu …“ führt zur eigenen. Doppelklick auf den Namen = umbenennen.
   **Vergleich**: alle Instanzen untereinander mit Spektrum und EQ-Kurve; Reihenfolge per Pfeilen
-  oder „Nach Name sortieren“, Häkchen blendet Instanzen aus und wieder ein. Name, Reihenfolge und
+  oder „Nach Name sortieren“, Häkchen blendet Instanzen aus und wieder ein. Hat eine Instanz mehrere
+  EQs, wählt man in ihrer Zeile „Alle“ (Summe, dazu jeder EQ als farbige Linie) oder einen
+  einzelnen EQ (Spektrum direkt nach diesem EQ und seine Kurve); „Öffnen“ zeigt dann genau diesen
+  EQ. Name, Reihenfolge und
   Ausblenden werden im Projekt gespeichert. Hinweis: Instanzen, die in FL Studio „gebridged“ bzw. in
   einem eigenen Prozess laufen, erscheinen nicht in der Liste.
 
