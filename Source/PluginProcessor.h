@@ -615,6 +615,12 @@ public:
     int addBand (int stage, float freq, float gainDb = 0.0f, int type = typePeak);
     void removeBand (int stage, int slot);
 
+    // Filtertyp eines Bands aendern (Peak, Shelf, Low Cut = Hochpass, High Cut = Tiefpass).
+    // Beim Wechsel zwischen "Cut" und "kein Cut" wird Q passend zurueckgesetzt, weil Q bei
+    // Cut-Filtern als Resonanz wirkt (sonst wuerde z. B. ein schmaler Peak zu einer starken
+    // Resonanzspitze). Nur vom Message-Thread aufrufen.
+    void setBandType (int stage, int band, int type);
+
     // Zoom der Frequenzachse im Analyzer (nur Anzeige, wird mit dem Projekt gespeichert)
     std::atomic<bool>  zoomOn { false };
     std::atomic<float> zoomMinFreq { 20.0f }, zoomMaxFreq { 20000.0f };

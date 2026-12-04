@@ -1557,7 +1557,7 @@ void AnalyzerComponent::showContextMenu (const juce::MouseEvent& e, int band)
             juce::PopupMenu types;
             const auto names = bandTypeNames();
 
-            for (int t : { (int) typePeak, (int) typeLowShelf, (int) typeHighShelf })
+            for (int t = 0; t < (int) numTypes; ++t)
                 types.addItem (idTypeBase + t, names[t], true, s.type == t);
 
             menu.addSubMenu ("Typ", types);
@@ -1613,12 +1613,7 @@ void AnalyzerComponent::showContextMenu (const juce::MouseEvent& e, int band)
         else if (result == idZoomReset)    self.setZoomRange (minFreq, maxFreq);
         else if (result >= idTypeBase)
         {
-            if (auto* p = self.getParam (band, "type"))
-            {
-                p->beginChangeGesture();
-                setParamValue (p, (float) (result - idTypeBase));
-                p->endChangeGesture();
-            }
+            self.audioProcessor.setBandType (self.stage, band, result - idTypeBase);
         }
 
         self.repaint();

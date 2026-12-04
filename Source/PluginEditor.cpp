@@ -89,19 +89,13 @@ void EditorContent::setupBand (int i)
         b.removeButton.onClick = [this, i] { analyzer.removeBand (i); };
         strip.addAndMakeVisible (b.removeButton);
 
-        // Typ: nur Peak und Shelves (Low/High Cut sind eigene Filter)
+        // Typ: Peak, Shelves, Low Cut (Hochpass) und High Cut (Tiefpass)
         b.typeBox.onChange = [this, i]
         {
             if (syncingType)
                 return;
 
-            if (auto* param = audioProcessor.apvts.getParameter (paramId (stage, i, "type")))
-            {
-                param->beginChangeGesture();
-                param->setValueNotifyingHost (param->convertTo0to1 ((float) (bands[(size_t) i].typeBox.getSelectedId() - 1)));
-                param->endChangeGesture();
-            }
-
+            audioProcessor.setBandType (stage, i, bands[(size_t) i].typeBox.getSelectedId() - 1);
             updateBandEnablement (i);
         };
         strip.addAndMakeVisible (b.typeBox);
@@ -370,24 +364,18 @@ void EditorContent::DragOverlay::paint (juce::Graphics& g)
 void EditorContent::syncTypeBox (int band)
 {
     // Auswahlliste an den Parameter anpassen (Preset, Automation, Rechtsklick-Menue im Analyzer).
-    // Ein Band kann nur noch aus alten Projekten ein Cut-Filter sein, dann steht dieser Typ zusaetzlich da.
+    // Jedes Band kann Peak, Shelf, Low Cut (Hochpass) oder High Cut (Tiefpass) sein.
     auto& box = bands[(size_t) band].typeBox;
     const int type = audioProcessor.getBandSettings (stage, band).type;
-    const bool needsCutItem = isCutType (type);
 
     juce::ScopedValueSetter<bool> svs (syncingType, true);
 
-    if (box.getNumItems() == 0 || (box.getNumItems() > 3) != needsCutItem
-        || (needsCutItem && box.getItemId (3) != type + 1))
+    if (box.getNumItems() == 0)
     {
         const auto names = bandTypeNames();
-        box.clear (juce::dontSendNotification);
 
-        for (int t : { (int) typePeak, (int) typeLowShelf, (int) typeHighShelf })
+        for (int t = 0; t < (int) numTypes; ++t)
             box.addItem (names[t], t + 1);
-
-        if (needsCutItem)
-            box.addItem (names[type], type + 1);
     }
 
     if (box.getSelectedId() != type + 1)

@@ -1053,6 +1053,23 @@ int EQAudioProcessor::addBand (int stage, float freq, float gainDb, int type)
     return band;
 }
 
+void EQAudioProcessor::setBandType (int stage, int band, int type)
+{
+    if (isCutSlot (band) || band < 0 || band >= maxBands)
+        return;
+
+    type = juce::jlimit (0, (int) numTypes - 1, type);
+    const int oldType = getBandSettings (stage, band).type;
+
+    if (type == oldType)
+        return;
+
+    setParameterFromUi (paramId (stage, band, "type"), (float) type);
+
+    if (isCutType (type) != isCutType (oldType))
+        setParameterFromUi (paramId (stage, band, "q"), isCutType (type) ? flatCutQ : 1.0f);
+}
+
 void EQAudioProcessor::removeBand (int stage, int slot)
 {
     if (! isCutSlot (slot))

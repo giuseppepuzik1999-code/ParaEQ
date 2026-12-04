@@ -119,6 +119,16 @@ namespace
     {
         return l.has_value() && l->sourceUid == uid && l->sourceStage == stage && l->sourceBand == band;
     }
+
+    // Wirkt das Band als Hoch-/Tiefpass? Feste Low/High-Cut-Slots und normale Baender mit
+    // Typ Low Cut / High Cut (im Range-Modus sind normale Baender immer Bereiche).
+    bool actsAsCut (const EQAudioProcessor& p, int stage, int slot)
+    {
+        if (isCutSlot (slot))
+            return true;
+
+        return slot >= 0 && ! p.isRangeMode (stage) && isCutType (p.getBandSettings (stage, slot).type);
+    }
 }
 
 float InstanceOverview::freqToX (float freq, float width)
@@ -314,7 +324,7 @@ public:
         // Rechtsklick auf ein Band und ziehen: Sidechain von diesem Band (Quelle) zu einem anderen (Ziel)
         if (e.mods.isPopupMenu())
         {
-            if (hit.slot >= 0 && ! isCutSlot (hit.slot))
+            if (hit.slot >= 0 && ! actsAsCut (processor, hit.stage, hit.slot))
             {
                 linkDragging = true;
                 linkHit = hit;
@@ -359,7 +369,7 @@ public:
         {
             dragOffset = handlePos (hit.stage, hit.slot, false).value_or (e.position) - e.position;
             dragFreq = ! (processor.isRangeMode (hit.stage) && ! isCutSlot (hit.slot));
-            dragGain = ! isCutSlot (hit.slot);
+            dragGain = ! actsAsCut (processor, hit.stage, hit.slot);
         }
 
         if (dragFreq)
@@ -441,7 +451,7 @@ public:
 
             const auto hit = r->findHit (holderPos - r->getPosition().toFloat());
 
-            if (hit.slot < 0 || isCutSlot (hit.slot))
+            if (hit.slot < 0 || actsAsCut (r->processor, hit.stage, hit.slot))
                 return false;
 
             row = r.get();
@@ -465,7 +475,7 @@ public:
 
         if (hit.slot < 0)
             setMouseCursor (juce::MouseCursor::NormalCursor);
-        else if (hit.edge || (isCutSlot (hit.slot)))
+        else if (hit.edge || actsAsCut (processor, hit.stage, hit.slot))
             setMouseCursor (juce::MouseCursor::LeftRightResizeCursor);
         else if (processor.isRangeMode (hit.stage))
             setMouseCursor (juce::MouseCursor::UpDownResizeCursor);
@@ -898,7 +908,7 @@ private:
 
         const auto s = processor.getBandSettings (stage, slot);
 
-        if (isCutSlot (slot))
+        if (actsAsCut (processor, stage, slot))
         {
             if (! s.on)
                 return std::nullopt;   // ausgeschaltete Cuts haben keinen Griff
@@ -1155,7 +1165,7 @@ private:
         t << slotName (selSlot);
         if (! isCutSlot (selSlot))
             t << juce::String::fromUTF8 (" \xc2\xb7 ") << (rangeBand ? juce::String ("Bereich") : types[s.type]);
-        if (! rangeBand && ! isCutSlot (selSlot))
+        if (! rangeBand && ! actsAsCut (processor, selStage, selSlot))
             t << juce::String::fromUTF8 (" \xc2\xb7 ") << juce::String (s.gain, 1) << " dB";
 
         g.setColour (c);
@@ -1167,7 +1177,7 @@ private:
         g.setColour (juce::Colours::white.withAlpha (0.7f));
         g.setFont (juce::FontOptions (11.0f));
         g.drawText (rangeBand ? "Frequenz (ab)" : "Frequenz", labels.removeFromLeft (70), juce::Justification::centred);
-        g.drawText (isCutSlot (selSlot) ? "Reso" : "Q", labels.removeFromLeft (70), juce::Justification::centred);
+        g.drawText (actsAsCut (processor, selStage, selSlot) ? "Reso" : "Q", labels.removeFromLeft (70), juce::Justification::centred);
 
         // Quelle der Sidechain unter dem Knopf
         if (const auto link = selectedLink())
