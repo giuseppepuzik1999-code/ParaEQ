@@ -1520,19 +1520,27 @@ public:
                 expectWithinAbsoluteError (bass->getBandSettings (0, bassBand).freq, 240.0f, 8.0f);
                 expectWithinAbsoluteError (bass->getBandSettings (0, bassBand).gain, 0.0f, 0.5f);
 
-                // Band ist ausgewaehlt: zwei Regler (Frequenz, Q) sichtbar und mit der Instanz verbunden
-                bassRow = rowOf (*bass);
-                std::vector<juce::Component*> knobs;
-                findComponents (*bassRow, [] (juce::Component& c) { return dynamic_cast<juce::Slider*> (&c) != nullptr && c.isVisible(); }, knobs);
-                expectEquals ((int) knobs.size(), 2);
+                // Band ist ausgewaehlt: unten erscheint das Feld mit allen Reglern des Bands
+                // (Freq, Gain, Q, Order, Thresh, Range, Attack, Release), verbunden mit der Instanz
+                std::vector<juce::Component*> editors;
+                findComponents (overview, [] (juce::Component& c) { return c.getComponentID() == "overviewEditor" && c.isVisible(); }, editors);
+                expectEquals ((int) editors.size(), 1);
 
-                if (knobs.size() == 2)
+                std::vector<juce::Component*> knobs;
+                if (editors.size() == 1)
+                    findComponents (*editors[0], [] (juce::Component& c) { return dynamic_cast<juce::Slider*> (&c) != nullptr && c.isVisible(); }, knobs);
+                expectEquals ((int) knobs.size(), 8);
+
+                if (knobs.size() == 8)
                 {
                     std::sort (knobs.begin(), knobs.end(), [] (auto* a, auto* b) { return a->getX() < b->getX(); });
                     dynamic_cast<juce::Slider*> (knobs[0])->setValue (500.0, juce::sendNotificationSync);
                     expectWithinAbsoluteError (bass->getBandSettings (0, bassBand).freq, 500.0f, 1.0f);
-                    dynamic_cast<juce::Slider*> (knobs[1])->setValue (3.0, juce::sendNotificationSync);
+                    dynamic_cast<juce::Slider*> (knobs[1])->setValue (4.0, juce::sendNotificationSync);
+                    expectWithinAbsoluteError (bass->getBandSettings (0, bassBand).gain, 4.0f, 0.05f);
+                    dynamic_cast<juce::Slider*> (knobs[2])->setValue (3.0, juce::sendNotificationSync);
                     expectWithinAbsoluteError (bass->getBandSettings (0, bassBand).q, 3.0f, 0.02f);
+                    dynamic_cast<juce::Slider*> (knobs[1])->setValue (0.0, juce::sendNotificationSync);
                 }
 
                 // 2) Rechtsklick auf das Kick-Band und auf das Bass-Band ziehen = Sidechain (Kick -> Bass)
@@ -1562,7 +1570,7 @@ public:
                 // 3) Knopf "Frequenz der Quelle" uebernimmt 60 Hz vom Kick-Band
                 bassRow = rowOf (*bass);
                 std::vector<juce::Component*> buttons;
-                findComponents (*bassRow, [] (juce::Component& c)
+                findComponents (overview, [] (juce::Component& c)
                 {
                     auto* b = dynamic_cast<juce::TextButton*> (&c);
                     return b != nullptr && b->isVisible() && b->getButtonText().contains ("Quelle");
@@ -1641,7 +1649,7 @@ public:
                     for (auto* child : c.getChildren())
                     {
                         if (auto* s = dynamic_cast<juce::Slider*> (child); s != nullptr && s->isVisible()
-                                && s->getSliderStyle() == juce::Slider::LinearVertical)
+                                && s->getName() == "gain")
                             return s;
                         if (auto* found = findGain (*child))
                             return found;

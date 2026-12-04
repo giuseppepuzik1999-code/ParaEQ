@@ -1,6 +1,6 @@
 cmake_minimum_required(VERSION 3.22)
 
-project(ParaEQ VERSION 0.13.0)
+project(ParaEQ VERSION 0.14.0)
 
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -57,6 +57,8 @@ target_sources(ParaEQ PRIVATE
     Source/StageTabs.cpp
     Source/StageTabs.h
     Source/LfoPanel.cpp
+    Source/ParaLookAndFeel.cpp
+    Source/ParaLookAndFeel.h
     Source/LfoPanel.h)
 
 target_compile_definitions(ParaEQ PUBLIC

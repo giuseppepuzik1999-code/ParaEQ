@@ -1,5 +1,6 @@
 #include "LfoPanel.h"
 #include "AnalyzerComponent.h"   // bandColour
+#include "ParaLookAndFeel.h"
 
 LfoPanel::LfoPanel (EQAudioProcessor& p) : processor (p)
 {
@@ -31,7 +32,7 @@ LfoPanel::LfoPanel (EQAudioProcessor& p) : processor (p)
 
     for (auto* b : { &hzButton, &syncButton })
     {
-        b->setColour (juce::TextButton::buttonOnColourId, juce::Colour (0xff3a7bd5));
+        b->setColour (juce::TextButton::buttonOnColourId, Theme::accentFill);
         addAndMakeVisible (*b);
     }
 
@@ -41,7 +42,7 @@ LfoPanel::LfoPanel (EQAudioProcessor& p) : processor (p)
     for (auto* s : { &rate, &division, &amount })
     {
         s->setSliderStyle (juce::Slider::RotaryHorizontalVerticalDrag);
-        s->setTextBoxStyle (juce::Slider::TextBoxBelow, false, 54, 16);
+        s->setTextBoxStyle (juce::Slider::TextBoxBelow, false, 80, 18);
         addChildComponent (*s);
     }
 
@@ -56,12 +57,15 @@ LfoPanel::LfoPanel (EQAudioProcessor& p) : processor (p)
     for (auto* l : { &rateLabel, &phaseLabel, &amountLabel })
     {
         l->setJustificationType (juce::Justification::centred);
-        l->setFont (juce::FontOptions (12.0f));
+        l->setFont (juce::FontOptions (11.5f, juce::Font::bold));
+        l->setColour (juce::Label::textColourId, Theme::textDim);
         addAndMakeVisible (*l);
     }
 
-    phaseLabel.setText ("Phase", juce::dontSendNotification);
-    amountLabel.setText ("Amount", juce::dontSendNotification);
+    phaseLabel.setText ("PHASE", juce::dontSendNotification);
+    amountLabel.setText ("AMOUNT", juce::dontSendNotification);
+    amount.getProperties().set ("bipolar", true);
+    enableWheelSelection (shapeBox);
     phaseLabel.setJustificationType (juce::Justification::centredLeft);
 
     showLfo (juce::jlimit (0, numLfos - 1, processor.editorLfo.load()));
@@ -107,9 +111,14 @@ void LfoPanel::showLfo (int lfo)
     for (auto* s : { &rate, &division, &amount })
         s->setColour (juce::Slider::rotarySliderFillColourId, lfoColour (current));
 
+    phase.setColour (juce::Slider::trackColourId, lfoColour (current));
+
     updateSyncView();
     dragHandle.repaint();
     repaint();
+
+    if (onLfoShown)
+        onLfoShown();
 }
 
 void LfoPanel::setSync (bool sync)
@@ -132,7 +141,7 @@ void LfoPanel::updateSyncView()
     syncButton.setToggleState (sync, juce::dontSendNotification);
     rate.setVisible (! sync);
     division.setVisible (sync);
-    rateLabel.setText (sync ? "Notenwert" : "Rate", juce::dontSendNotification);
+    rateLabel.setText (sync ? "NOTENWERT" : "RATE", juce::dontSendNotification);
 }
 
 void LfoPanel::timerCallback()
@@ -153,42 +162,40 @@ void LfoPanel::timerCallback()
 
 void LfoPanel::paint (juce::Graphics& g)
 {
-    g.setColour (juce::Colours::white.withAlpha (0.04f));
-    g.fillRoundedRectangle (getLocalBounds().toFloat(), 6.0f);
-
-    g.setColour (juce::Colours::white);
-    g.setFont (juce::FontOptions (13.0f, juce::Font::bold));
-    g.drawText ("LFO", juce::Rectangle<int> (6, 3, getWidth() - 12, 18), juce::Justification::centredLeft);
+    // Hintergrund und farbige Oberkante zeichnet die Oberflaeche (Feld "LFO")
+    g.setColour (Theme::textDim);
+    g.setFont (juce::FontOptions (10.5f, juce::Font::bold));
+    g.drawText ("LFO", juce::Rectangle<int> (13, 7, 60, 14), juce::Justification::centredLeft);
 }
 
 void LfoPanel::resized()
 {
-    auto area = getLocalBounds().reduced (4);
+    auto area = getLocalBounds().reduced (12, 6);
 
-    dragHandle.setBounds (getWidth() - 4 - 44, 4, 44, 16);   // Griff rechts neben dem Titel
-    area.removeFromTop (18);   // Titel "LFO"
-    auto header = area.removeFromTop (20);
-    const int tabWidth = header.getWidth() / numLfos;
+    dragHandle.setBounds (getWidth() - 12 - 56, 4, 56, 20);   // Griff rechts neben dem Titel
+    area.removeFromTop (22);   // Titel "LFO"
+    auto header = area.removeFromTop (26);
+    const int tabWidth = (header.getWidth() + 4) / numLfos;
 
     for (auto& t : tabs)
-        t.setBounds (header.removeFromLeft (tabWidth).reduced (1, 0));
+        t.setBounds (header.removeFromLeft (tabWidth).withTrimmedRight (4));
 
-    area.removeFromTop (4);
-    wave.setBounds (area.removeFromTop (46));
-    area.removeFromTop (4);
-    shapeBox.setBounds (area.removeFromTop (22));
-    area.removeFromTop (4);
+    area.removeFromTop (8);
+    wave.setBounds (area.removeFromTop (72));
+    area.removeFromTop (8);
 
-    auto modeRow = area.removeFromTop (20);
-    hzButton.setBounds (modeRow.removeFromLeft (modeRow.getWidth() / 2).withTrimmedRight (1));
-    syncButton.setBounds (modeRow.withTrimmedLeft (1));
+    auto row = area.removeFromTop (26);
+    shapeBox.setBounds (row.removeFromLeft (row.getWidth() / 2 + 10));
+    row.removeFromLeft (6);
+    hzButton.setBounds (row.removeFromLeft (row.getWidth() / 2));
+    syncButton.setBounds (row);
     hzButton.setConnectedEdges (juce::Button::ConnectedOnRight);
     syncButton.setConnectedEdges (juce::Button::ConnectedOnLeft);
 
     // Rate (bzw. Notenwert) und Amount nebeneinander
-    area.removeFromTop (2);
-    auto labels = area.removeFromTop (14);
-    auto knobs = area.removeFromTop (72);
+    area.removeFromTop (10);
+    auto labels = area.removeFromTop (16);
+    auto knobs = area.removeFromTop (100);
     const int half = knobs.getWidth() / 2;
     rateLabel.setBounds (labels.removeFromLeft (half));
     amountLabel.setBounds (labels);
@@ -197,16 +204,17 @@ void LfoPanel::resized()
     division.setBounds (knob);
     amount.setBounds (knobs);
 
-    area.removeFromTop (2);
-    phaseLabel.setBounds (area.removeFromTop (14));
-    phase.setBounds (area.removeFromTop (20));
+    area.removeFromTop (6);
+    auto phaseRow = area.removeFromTop (22);
+    phaseLabel.setBounds (phaseRow.removeFromLeft (52));
+    phase.setBounds (phaseRow);
 }
 
 void LfoPanel::WaveDisplay::paint (juce::Graphics& g)
 {
     auto r = getLocalBounds().toFloat();
-    g.setColour (juce::Colour (0xff1d2128));
-    g.fillRoundedRectangle (r, 4.0f);
+    g.setColour (juce::Colours::black);
+    g.fillRect (r);
 
     r = r.reduced (4.0f, 5.0f);
     const int lfo = owner.current;
@@ -260,9 +268,9 @@ void LfoPanel::DragHandle::paint (juce::Graphics& g)
     auto r = getLocalBounds().toFloat().reduced (0.5f);
 
     g.setColour (colour.withAlpha (isMouseOverOrDragging() ? 0.45f : 0.25f));
-    g.fillRoundedRectangle (r, r.getHeight() * 0.5f);
+    g.fillRect (r);
     g.setColour (colour);
-    g.drawRoundedRectangle (r, r.getHeight() * 0.5f, 1.0f);
+    g.drawRect (r, 1.0f);
 
     // Symbol: Kreuz mit vier Pfeilspitzen (verschieben)
     const auto icon = r.removeFromLeft (r.getHeight()).reduced (3.0f);
@@ -346,10 +354,9 @@ void ModRingOverlay::paint (juce::Graphics& g)
         {
             // Gleiche Geometrie wie der Drehregler (LookAndFeel_V4), Ring etwas ausserhalb
             const auto layout = s->getLookAndFeel().getSliderLayout (*s);
-            const auto bounds = layout.sliderBounds.toFloat().translated ((float) offset.x, (float) offset.y).reduced (10.0f);
-            const float radius = juce::jmin (bounds.getWidth(), bounds.getHeight()) * 0.5f;
-            const float ringRadius = radius + 3.5f;
-            const auto centre = bounds.getCentre();
+            const auto knob = Theme::knobGeometry (layout.sliderBounds.toFloat().translated ((float) offset.x, (float) offset.y));
+            const float ringRadius = knob.modRadius;
+            const auto centre = knob.centre;
             const auto rp = s->getRotaryParameters();
             auto angle = [&rp] (float prop) { return rp.startAngleRadians + prop * (rp.endAngleRadians - rp.startAngleRadians); };
 

@@ -25,6 +25,9 @@ public:
     // Ziehen am Griff: e = Mausereignis (vom Griff), released = losgelassen (dann zuweisen)
     std::function<void (int lfo, const juce::MouseEvent& e, bool released)> onModDrag;
 
+    // Ein anderer LFO-Reiter wurde gewaehlt (Farbe der Oberkante des Felds)
+    std::function<void()> onLfoShown;
+
 private:
     struct DragHandle : public juce::Component, public juce::SettableTooltipClient
     {

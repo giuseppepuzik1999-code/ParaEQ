@@ -6,18 +6,23 @@
 #include "InstanceOverview.h"
 #include "StageTabs.h"
 #include "LfoPanel.h"
+#include "ParaLookAndFeel.h"
 #include <array>
 #include <functional>
 #include <memory>
+#include <vector>
 
 // Die gesamte Oberflaeche in ihrer Grundgroesse (baseWidth x baseHeight).
 // Das eigentliche Plugin-Fenster (EQAudioProcessorEditor unten) vergroessert oder
 // verkleinert sie als Ganzes, dadurch skalieren alle Elemente inklusive Schrift mit.
 //
-// Aufbau des Bandbereichs unter dem Analyzer:
-//   [Low Cut] [Band | Band | Band | ... | + Band] [High Cut] [Output]
-// Ueber dem Analyzer liegen die Reiter der EQs in Reihe (StageTabs, gehoeren zum Fenster).
-// Die Baender liegen in einem waagerecht scrollbaren Bereich, damit auch viele Baender Platz haben.
+// Aufbau seit v0.14.0 (wie bei Waves F6: ein Parameterbereich fuer das ausgewaehlte Band):
+//   Kopfzeile (Instanzen, Titel, Vergleich, Output) und EQ-Reiter (gehoeren zum Fenster)
+//   grosser Analyzer
+//   Bandleiste: [LC] [Band] [Band] ... [+ Band]                      [HC]
+//   [ FILTER: Freq / Gain / Q / Order ] [ DYNAMIK: Thresh / Range / Att / Rel ] [ LFO ]
+// Fuer jedes Band gibt es weiterhin eigene Bedienelemente (BandUI), sichtbar sind aber nur die
+// des ausgewaehlten Bands. Ausgewaehlt wird per Klick in die Bandleiste oder auf den Punkt im Analyzer.
 class EditorContent : public juce::Component,
                       private juce::Timer
 {
@@ -33,7 +38,7 @@ public:
     void paint (juce::Graphics&) override;
     void resized() override;
 
-    // Klicks auf die Bedienelemente eines Bands waehlen dieses Band aus
+    // Rechtsklick auf einen modulierten Regler: Menue (LFO entfernen / umstellen)
     void mouseDown (const juce::MouseEvent&) override;
 
 private:
@@ -42,42 +47,57 @@ private:
 
     struct BandUI
     {
-        juce::ToggleButton onButton;
-        juce::TextButton removeButton;     // "x": Band entfernen (nicht bei Low/High Cut)
+        juce::ToggleButton onButton;       // leuchtendes Kaestchen + Name des Bands
+        juce::TextButton removeButton;     // Band entfernen (nicht bei Low/High Cut)
         juce::TextButton spectralButton;   // Spectral-Modus der Dynamik an/aus
         juce::TextButton smoothButton;     // Range-Modus: weicher Uebergang zu den Nachbarbereichen
         std::unique_ptr<ModRingOverlay> modRings;   // Ringe um modulierte Regler
         juce::ComboBox typeBox;
-        juce::Slider freq, slope, gain, q, thresh, range, attack, release;   // gain = Fader, slope = Filterordnung
+        juce::Slider freq, slope, gain, q, thresh, range, attack, release;   // slope = Filterordnung
         juce::Label freqLabel, slopeLabel, gainLabel, qLabel, threshLabel, rangeLabel, attackLabel, releaseLabel;
 
         std::unique_ptr<ButtonAttachment> onAtt, spectralAtt, smoothAtt;
         std::unique_ptr<SliderAttachment> freqAtt, slopeAtt, gainAtt, qAtt, threshAtt, rangeAtt, attackAtt, releaseAtt;
     };
 
-    // Waagerecht scrollbarer Bereich mit den Band-Spalten
-    struct BandStrip : public juce::Component
+    // Leiste unter dem Analyzer: ein Feld pro Band (Kaestchen = an/aus, Klick = auswaehlen)
+    struct BandBar : public juce::Component,
+                     public juce::SettableTooltipClient
     {
-        std::function<void (juce::Graphics&)> onPaint;
-        void paint (juce::Graphics& g) override { if (onPaint) onPaint (g); }
+        explicit BandBar (EditorContent& o) : owner (o) {}
+        void paint (juce::Graphics&) override;
+        void mouseDown (const juce::MouseEvent&) override;
+        void mouseMove (const juce::MouseEvent&) override;
+        void mouseExit (const juce::MouseEvent&) override;
+
+        struct Chip { int slot; juce::Rectangle<int> bounds; };   // slot -1 = "+ Band"
+        std::vector<Chip> chips() const;
+        static juce::Rectangle<int> ledArea (juce::Rectangle<int> chip) { return chip.withWidth (26); }
+
+        EditorContent& owner;
+        int hover = -2;
     };
 
     void setupBand (int slot);
-    void setupKnob (juce::Component& parent, juce::Slider&, juce::Label&, const juce::String& labelText);
+    void setupKnob (juce::Slider&, juce::Label&, const juce::String& labelText, juce::Colour, bool bipolar);
     void updateBandEnablement (int band);
     void selectBand (int band);
-    void registerForSelection (juce::Component&, int band);
+    void toggleBandOn (int slot);
 
     void timerCallback() override;
-    void layoutBands();
-    void layoutColumn (int slot, juce::Rectangle<int> column);
-    void paintColumn (juce::Graphics&, int slot) const;
+    void updateBands();        // benutzte Baender neu einlesen (hinzugefuegt/entfernt, Moduswechsel)
+    void updatePanel();        // Bedienelemente des ausgewaehlten Bands zeigen und anordnen
+    void layoutSelected (int slot);
     void syncTypeBox (int band);
     void addBandFromButton();
     std::array<int, maxBands> computeColumnOrder() const;
     std::array<int, maxBands> columnOrder {};
-    void applyMode();          // Node-/Range-Modus: passende Bedienelemente zeigen
+    void applyMode();          // Node-/Range-Modus: passende Beschriftungen
     void updateRangeEdges();   // Range-Modus: unterster Bereich hat keine einstellbare Grenze
+    void updateSidechainButton();
+    void showSidechainMenu();
+    juce::String bandTitle (int slot) const;
+
     // LFO per Drag & Drop: Ziel unter einer Position (in eigenen Koordinaten)
     struct ModTargetHit { int slot = -1, target = -1; juce::Slider* slider = nullptr; };
     juce::Slider* getModTargetSlider (int slot, int target);
@@ -96,25 +116,30 @@ private:
         ModTargetHit hit;
     };
 
+    // Felder unten (Grundgroesse 1120 x 880)
+    const juce::Rectangle<int> filterArea   { 12, 508, 470, 360 };
+    const juce::Rectangle<int> dynamicsArea { 490, 508, 372, 360 };
+    const juce::Rectangle<int> lfoArea      { 870, 508, 238, 360 };
+    const juce::Rectangle<int> meterArea    { 786, 590, 60, 236 };
+
     EQAudioProcessor& audioProcessor;
     const int stage;
 
     AnalyzerComponent analyzer;
+    BandBar bandBar { *this };
     std::array<BandUI, numSlots> bands;
-    std::array<juce::Rectangle<int>, numSlots> columnBounds;   // im Koordinatensystem des Elternteils
     int selectedBand = 0;
 
-    juce::Viewport viewport;
-    BandStrip strip;
-    juce::TextButton addButton;
     std::array<bool, maxBands> usedState {};
     bool syncingType = false;
     bool rangeView = false;    // dieser EQ ist im Range-Modus
 
-    juce::Slider outGain;
-    juce::Label outGainLabel;
+    juce::TextButton sidechainButton;   // zeigt die Sidechain-Quelle, Klick = trennen
+    juce::String sidechainText;
 
-    LfoPanel lfoPanel;                    // LFOs der Instanz (rechts unter Output)
+    juce::Slider outGain;      // "OUT 0.0 dB" oben rechts
+
+    LfoPanel lfoPanel;                    // LFOs der Instanz (rechts unten)
     DragOverlay dragOverlay { *this };    // Anzeige beim Ziehen eines LFOs auf einen Regler
 
     // Attachments zuletzt deklarieren, damit sie vor den Bedienelementen zerstoert werden
@@ -150,6 +175,12 @@ private:
     void showStage (int stage);
     void setOverviewShown (bool);
     void instanceAboutToBeRemoved (EQAudioProcessor&) override;
+
+    // Aussehen: wird vor allen Bedienelementen als Standard gesetzt (auch fuer Menues und Hinweise)
+    juce::SharedResourcePointer<ParaLookAndFeel> lookAndFeel;
+    const bool lookAndFeelInstalled = installLookAndFeel();
+    bool installLookAndFeel();
+    static int openEditors;   // offene ParaEQ-Fenster (alle Instanzen teilen das Aussehen)
 
     EQAudioProcessor& audioProcessor;          // die eigene Instanz (Fenstergroesse usw.)
     EQAudioProcessor* viewed = nullptr;        // die gerade angezeigte Instanz
