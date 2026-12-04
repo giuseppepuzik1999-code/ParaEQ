@@ -24,97 +24,38 @@ namespace
         if (band == 2) return typeHighShelf;
         return typePeak;
     }
-
-    // Shelving-Filter 1. Ordnung (6 dB/Oktave). JUCE bietet dafuer keine fertige Funktion,
-    // deshalb wird hier ein analoger Prototyp per bilinearer Transformation umgesetzt.
-    // Bei der Eckfrequenz liegt jeweils die halbe Verstaerkung (in dB) an.
-    StageCoeffs makeFirstOrderLowShelf (double sampleRate, float freq, float gainFactor)
-    {
-        const double k  = std::tan (juce::MathConstants<double>::pi * (double) freq / sampleRate);
-        const double rg = std::sqrt ((double) gainFactor);
-
-        return StageCoeffs::fromArray (std::array<double, 4> { 1.0 + k * rg, k * rg - 1.0, 1.0 + k / rg, k / rg - 1.0 });
-    }
-
-    StageCoeffs makeFirstOrderHighShelf (double sampleRate, float freq, float gainFactor)
-    {
-        const double k  = std::tan (juce::MathConstants<double>::pi * (double) freq / sampleRate);
-        const double g  = (double) gainFactor;
-        const double rg = std::sqrt (g);
-
-        return StageCoeffs::fromArray (std::array<double, 4> { g + k * rg, k * rg - g, 1.0 + k * rg, k * rg - 1.0 });
-    }
 }
 
 //==============================================================================
 void computeBandStages (const BandSettings& s, double sampleRate, BandStages& result, float gainOffsetDb)
 {
-    // ArrayCoefficients liefern die Werte direkt als std::array, ohne Speicherallokation
-    using Coeffs = juce::dsp::IIR::ArrayCoefficients<double>;
-
+    // Analog-angepasster Entwurf (siehe FilterDesign.h), kommt ohne Speicherallokation aus
     result.numStages = 0;
-    const float gainDb = s.gain + gainOffsetDb;
 
-    const float freq  = juce::jlimit (20.0f, (float) (sampleRate * 0.49), s.freq);
-    const float q     = juce::jmax (0.05f, s.q);
-    const int   order = slopeOrders[(size_t) juce::jlimit (0, numSlopes - 1, s.slopeIndex)];
-
-    auto add = [&result] (const StageCoeffs& c)
-    {
-        if (result.numStages < maxStages)
-            result.stages[(size_t) result.numStages++] = c;
-    };
+    const double gainDb = (double) s.gain + (double) gainOffsetDb;
+    const double freq   = juce::jlimit (20.0, sampleRate * 0.49, (double) s.freq);
+    const double q      = juce::jmax (0.05, (double) s.q);
+    const int    order  = slopeOrders[(size_t) juce::jlimit (0, numSlopes - 1, s.slopeIndex)];
 
     // Peak: immer ein Biquad (12 dB/Oktave), die Ordnung hat hier keine Wirkung
     if (s.type == typePeak)
     {
-        add (StageCoeffs::fromArray (Coeffs::makePeakFilter (sampleRate, freq, q, juce::Decibels::decibelsToGain (gainDb))));
+        result.add (FilterDesign::peak (sampleRate, freq, q, gainDb));
         return;
     }
 
-    const int  numBiquads    = order / 2;
-    const bool hasFirstOrder = (order % 2) == 1;
-
-    // Shelf: Reihenschaltung gleicher Stufen, der Gain wird gleichmaessig verteilt
+    // Shelf hoeherer Ordnung (Holters/Zoelzer): die Ordnung macht den Uebergang steiler
     if (s.type == typeLowShelf || s.type == typeHighShelf)
     {
-        const bool low = (s.type == typeLowShelf);
-        const int totalStages = numBiquads + (hasFirstOrder ? 1 : 0);
-        const float stageGain = juce::Decibels::decibelsToGain (gainDb / (float) totalStages);
-
-        if (hasFirstOrder)
-            add (low ? makeFirstOrderLowShelf  (sampleRate, freq, stageGain)
-                     : makeFirstOrderHighShelf (sampleRate, freq, stageGain));
-
-        for (int i = 0; i < numBiquads; ++i)
-            add (StageCoeffs::fromArray (low ? Coeffs::makeLowShelf  (sampleRate, freq, q, stageGain)
-                                             : Coeffs::makeHighShelf (sampleRate, freq, q, stageGain)));
-
+        FilterDesign::addShelf (result, sampleRate, freq, gainDb, order, q, s.type == typeHighShelf);
         return;
     }
 
-    // Low Cut (Hochpass) / High Cut (Tiefpass): Butterworth-Kaskade
-    const bool highPass = (s.type == typeLowCut);
-
-    if (hasFirstOrder)
-        add (StageCoeffs::fromArray (highPass ? Coeffs::makeFirstOrderHighPass (sampleRate, freq)
-                                              : Coeffs::makeFirstOrderLowPass  (sampleRate, freq)));
-
-    for (int k = 0; k < numBiquads; ++k)
-    {
-        const float angle = (2.0f * (float) k + 1.0f) * juce::MathConstants<float>::pi
-                          / (2.0f * (float) order);
-        float stageQ = 1.0f / (2.0f * std::sin (angle));
-
-        // Der Q-Regler (in der Oberflaeche "Reso") wirkt auf die Stufe mit der staerksten Resonanz.
-        // q = 0.71 entspricht dem reinen Butterworth-Verlauf ohne Ueberhoehung, groessere Werte
-        // ergeben unabhaengig von der Flankensteilheit etwa die Spitze aus resonancePeakDb().
-        if (k == 0)
-            stageQ *= q / 0.7071f;
-
-        add (StageCoeffs::fromArray (highPass ? Coeffs::makeHighPass (sampleRate, freq, stageQ)
-                                              : Coeffs::makeLowPass  (sampleRate, freq, stageQ)));
-    }
+    // Low Cut (Hochpass) / High Cut (Tiefpass): Butterworth-Kaskade. Der Q-Regler (in der
+    // Oberflaeche "Reso") wirkt auf die Stufe mit der staerksten Resonanz: q = 0.71 (flatCutQ)
+    // ergibt genau den Butterworth-Verlauf (-3 dB bei freq) ohne Ueberhoehung, groessere Werte
+    // unabhaengig von der Flankensteilheit etwa die Spitze aus resonancePeakDb().
+    FilterDesign::addCut (result, sampleRate, freq, order, q / (double) flatCutQ, s.type == typeLowCut);
 }
 
 void makeSidechainCoeffs (const BandSettings& s, double sampleRate, StageCoeffs& first, StageCoeffs& second)
@@ -148,50 +89,15 @@ void makeSidechainCoeffs (const BandSettings& s, double sampleRate, StageCoeffs&
 //==============================================================================
 namespace
 {
-    // Low Shelf an einer Bereichsgrenze. Damit der Uebergang wirklich steil ist, wird ein
-    // Shelf hoeherer Ordnung nach Butterworth-Art entworfen (Pole und Nullstellen auf Kreisen
-    // um die Grenzfrequenz, Holters/Zoelzer): Ordnung 4 = steil (ca. 1/2 Oktave Uebergang),
-    // Ordnung 1 = "Smooth" (mehrere Oktaven). Die Grenzfrequenz liegt immer genau beim halben
-    // Gain (in dB), egal wie gross der Gain ist.
+    // Low Shelf an einer Bereichsgrenze: Butterworth-artiges Shelf hoeherer Ordnung
+    // (Holters/Zoelzer, gleicher Entwurf wie die Shelf-Baender): Ordnung 4 = steil (ca. 1/2 Oktave
+    // Uebergang), Ordnung 1 = "Smooth" (mehrere Oktaven). Die Grenzfrequenz liegt immer genau beim
+    // halben Gain (in dB), egal wie gross der Gain ist.
     void addRangeShelf (BandStages& result, float freq, float gainDb, bool smooth, double sampleRate)
     {
-        const int order = smooth ? smoothShelfOrder : rangeShelfOrder;
-        const double f  = juce::jlimit (10.0, sampleRate * 0.45, (double) freq);
-        const double k  = 1.0 / std::tan (juce::MathConstants<double>::pi * f / sampleRate);   // bilinear, f -> 1
-
-        // Nullstellen-/Polradius (normiert auf die Grenzfrequenz): Gain liegt symmetrisch darum
-        const double g  = juce::Decibels::decibelsToGain ((double) gainDb);
-        const double rz = std::pow (g,  1.0 / (2.0 * order));
-        const double rp = std::pow (g, -1.0 / (2.0 * order));
-
-        auto add = [&result] (const StageCoeffs& c)
-        {
-            if (result.numStages < maxStages)
-                result.stages[(size_t) result.numStages++] = c;
-        };
-
-        // Ungerade Ordnung: eine Stufe 1. Ordnung (s + rz) / (s + rp)
-        if (order % 2 == 1)
-        {
-            const double a0 = k + rp;
-            add ({ (k + rz) / a0, (rz - k) / a0, 0.0, (rp - k) / a0, 0.0 });
-        }
-
-        // Paare: (s^2 + 2 sin(a) rz s + rz^2) / (s^2 + 2 sin(a) rp s + rp^2)
-        for (int m = 1; m <= order / 2; ++m)
-        {
-            const double d  = 2.0 * std::sin ((2.0 * m - 1.0) * juce::MathConstants<double>::pi / (2.0 * order));
-            const double k2 = k * k;
-
-            const double b0 = k2 + d * rz * k + rz * rz;
-            const double b1 = 2.0 * (rz * rz - k2);
-            const double b2 = k2 - d * rz * k + rz * rz;
-            const double a0 = k2 + d * rp * k + rp * rp;
-            const double a1 = 2.0 * (rp * rp - k2);
-            const double a2 = k2 - d * rp * k + rp * rp;
-
-            add ({ b0 / a0, b1 / a0, b2 / a0, a1 / a0, a2 / a0 });
-        }
+        const double f = juce::jlimit (10.0, sampleRate * 0.45, (double) freq);
+        FilterDesign::addShelf (result, sampleRate, f, (double) gainDb, smooth ? smoothShelfOrder : rangeShelfOrder,
+                                0.70710678118654752440, false);
     }
 
     void addBroadbandGain (BandStages& result, float gainDb)
@@ -644,16 +550,18 @@ juce::AudioProcessorValueTreeState::ParameterLayout EQAudioProcessor::createLayo
             addModParameters (layout, k, b, name);
         }
 
-        // Feste Filter: Low Cut (Hochpass) und High Cut (Tiefpass). Die Startfrequenzen (20 Hz / 20 kHz)
-        // sind so gewaehlt, dass beide beim Einfuegen des Plugins praktisch nichts veraendern.
-        // In EQ 2.. sind sie anfangs aus, damit ein neuer EQ den Klang gar nicht veraendert.
+        // Feste Filter: Low Cut (Hochpass) und High Cut (Tiefpass), beim Einfuegen in allen EQs aus.
+        // Frueher waren sie in EQ 1 an (20 Hz / 20 kHz, 12 dB/Okt). Das veraenderte den Klang aber
+        // hoerbar: -3 dB bei 20 Hz und 20 kHz, -0,8 dB bei 30 Hz, -0,7 dB bei 18 kHz (48 kHz) und
+        // Phasendrehung im Bass. Ein frisch eingefuegter EQ soll das Signal unveraendert lassen.
+        // Projekte speichern lc_on/hc_on, alte Projekte behalten deshalb ihre Einstellung.
         for (int slot : { lowCutSlot, highCutSlot })
         {
             const bool low = (slot == lowCutSlot);
             const String name = stageLabel + (low ? "Low Cut" : "High Cut");
 
             layout.add (std::make_unique<AudioParameterBool> (
-                ParameterID { paramId (k, slot, "on"), 1 }, name + " On", k == 0));
+                ParameterID { paramId (k, slot, "on"), 1 }, name + " On", false));
 
             layout.add (std::make_unique<AudioParameterChoice> (
                 ParameterID { paramId (k, slot, "slope"), 1 }, name + " Slope", slopeNames(), 1));

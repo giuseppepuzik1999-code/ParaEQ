@@ -45,6 +45,8 @@ target_sources(ParaEQ PRIVATE
     Source/AnalyzerComponent.h
     Source/SpectralDynamics.cpp
     Source/SpectralDynamics.h
+    Source/FilterDesign.cpp
+    Source/FilterDesign.h
 
     Source/InstanceRegistry.cpp
     Source/InstanceRegistry.h

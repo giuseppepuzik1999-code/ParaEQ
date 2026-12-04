@@ -291,6 +291,7 @@ public:
         {
             auto procOwner = std::make_unique<EQAudioProcessor>();   // auf dem Heap (Stack unter Windows nur 1 MB)
             auto& proc = *procOwner;
+            setParam (proc, paramId (highCutSlot, "on"), 1.0f);      // seit v0.15 beim Einfuegen aus
             setParam (proc, paramId (highCutSlot, "freq"), 2000.0f);
             setParam (proc, paramId (highCutSlot, "slope"), 3.0f);   // 24 dB/oct
 

@@ -4,6 +4,7 @@
 #include <juce_dsp/juce_dsp.h>
 #include "SpectrumTap.h"
 #include "SidechainBus.h"
+#include "FilterDesign.h"
 #include <algorithm>
 #include <complex>
 #include <array>
@@ -132,8 +133,7 @@ inline juce::StringArray bandTypeNames()
 }
 
 // Filterordnung -> 6 dB/Oktave pro Ordnung
-constexpr int numSlopes = 8;
-constexpr int maxStages = 8;   // 16. Ordnung = 8 Biquads
+constexpr int numSlopes = 8;   // maxStages (8 Biquads = 16. Ordnung) steht in FilterDesign.h
 constexpr std::array<int, numSlopes> slopeOrders { 1, 2, 3, 4, 6, 8, 12, 16 };
 
 inline juce::StringArray slopeNames()
@@ -387,56 +387,7 @@ inline float dynamicGainForLevel (const BandSettings& s, float levelDb)
 }
 
 //==============================================================================
-// Normierte Koeffizienten einer Filterstufe (a0 = 1). Stufen 1. Ordnung haben b2 = a2 = 0.
-// In double: Bei tiefen Frequenzen (besonders bei 96/192 kHz) weichen float-Koeffizienten
-// merklich von der gewuenschten Kurve ab (z. B. Low Shelf 60 Hz bei 192 kHz um 0,4 dB).
-struct StageCoeffs
-{
-    double b0 = 1.0, b1 = 0.0, b2 = 0.0, a1 = 0.0, a2 = 0.0;
-
-    // Formate wie bei juce::dsp::IIR::ArrayCoefficients: { b0, b1, b2, a0, a1, a2 } bzw. { b0, b1, a0, a1 }
-    template <typename T>
-    static StageCoeffs fromArray (const std::array<T, 6>& c)
-    {
-        const double n = 1.0 / (double) c[3];
-        return { c[0] * n, c[1] * n, c[2] * n, c[4] * n, c[5] * n };
-    }
-
-    template <typename T>
-    static StageCoeffs fromArray (const std::array<T, 4>& c)
-    {
-        const double n = 1.0 / (double) c[2];
-        return { c[0] * n, c[1] * n, 0.0, c[3] * n, 0.0 };
-    }
-
-    double getMagnitudeForFrequency (double frequency, double sampleRate) const
-    {
-        const auto w = juce::MathConstants<double>::twoPi * frequency / sampleRate;
-        const std::complex<double> z1 = std::polar (1.0, -w);
-        const std::complex<double> z2 = z1 * z1;
-
-        const auto num = (double) b0 + (double) b1 * z1 + (double) b2 * z2;
-        const auto den = 1.0 + (double) a1 * z1 + (double) a2 * z2;
-        return std::abs (num / den);
-    }
-};
-
-// Ein Band besteht aus bis zu 8 in Reihe geschalteten Filterstufen (Biquads bzw. 1. Ordnung).
-struct BandStages
-{
-    int numStages = 0;
-    std::array<StageCoeffs, maxStages> stages {};
-
-    double getMagnitudeForFrequency (double frequency, double sampleRate) const
-    {
-        double magnitude = 1.0;
-
-        for (int i = 0; i < numStages; ++i)
-            magnitude *= stages[(size_t) i].getMagnitudeForFrequency (frequency, sampleRate);
-
-        return magnitude;
-    }
-};
+// Filterstufen (StageCoeffs, BandStages) und ihr Entwurf: siehe FilterDesign.h
 
 // Berechnet die Filterstufen eines Bands. Kommt ohne Speicherallokation aus und kann deshalb
 // im Audio-Thread laufend (fuer die Dynamik) neu aufgerufen werden.
