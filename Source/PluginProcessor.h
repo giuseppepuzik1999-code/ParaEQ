@@ -165,6 +165,17 @@ namespace Dynamics
 }
 
 //==============================================================================
+// Glaettung gegen Knacken und "Zipper"-Geraeusche: Aendert sich ein Wert (Drehen am Regler,
+// Automation, Preset), gleitet das Filter dorthin, statt zu springen. Was sich nicht gleitend
+// aendern laesst (Band an/aus, Typ, Flankensteilheit, Spectral, Node/Range, ganzer EQ an/aus),
+// wird kurz uebergeblendet: die alten Filter laufen weiter, bis die neuen ganz da sind.
+namespace Smoothing
+{
+    constexpr double valueMs = 10.0;   // Zeitkonstante fuer Freq, Gain, Q, Threshold, Range und LFO-Tiefen
+    constexpr double fadeMs  = 10.0;   // Dauer des Ueberblendens
+}
+
+//==============================================================================
 // LFOs: periodische Modulation von Band-Parametern (Freq, Gain, Q, Threshold, Range).
 // Es gibt numLfos LFOs pro Plugin-Instanz (fuer alle EQs gemeinsam). Jedes Band waehlt einen
 // davon und stellt pro Ziel eine Tiefe ein. Die Modulation wird nur beim Rechnen addiert,
@@ -507,7 +518,9 @@ public:
     bool acceptsMidi() const override { return false; }
     bool producesMidi() const override { return false; }
     bool isMidiEffect() const override { return false; }
-    double getTailLengthSeconds() const override { return 0.0; }
+    // Nachklingen: Filter mit hoher Guete bei tiefen Frequenzen klingen bis zu etwa einer
+    // Sekunde nach (dazu kommt die Latenz des Spectral-Modus)
+    double getTailLengthSeconds() const override { return tailSeconds.load (std::memory_order_relaxed); }
 
     int getNumPrograms() override { return 1; }
     int getCurrentProgram() override { return 0; }
@@ -755,17 +768,41 @@ private:
         // (publishAudio: auch das Signal selbst, fuer Spectral-Ziele)
         std::array<bool, maxBands> publishKey {}, publishAudio {};
 
-        // LFO-Modulation: Zuordnung pro Band (pro Block gelesen), modulierte Einstellungen
-        // (pro Abschnitt neu) und die Einstellungen, mit denen die Filter zuletzt gerechnet wurden
-        std::array<BandMod, numSlots> mods {};
+        // LFO-Modulation: eingestellte Zuordnung pro Band (pro Block gelesen) und die geglaettete,
+        // mit der gerechnet wird (Tiefen gleiten, z. B. beim Drehen am Amount oder Entfernen),
+        // modulierte Einstellungen (pro Abschnitt neu) und die Einstellungen, mit denen die
+        // Filter zuletzt gerechnet wurden
+        std::array<BandMod, numSlots> targetMods {}, mods {};
         std::array<BandSettings, numSlots> modState, coeffState;
         bool anyMod = false, wasModulated = false;
         int modCountdown = 0;   // Samples bis zum naechsten Neuberechnen der Modulation
+
+        // Glaettung: Einstellungen, mit denen gerade gerechnet wird. Sie gleiten zu lastState
+        // (den eingestellten Werten); Typ, Steilheit, an/aus usw. springen (siehe Ueberblenden).
+        std::array<BandSettings, numSlots> smoothState;
+        bool smoothing = false;      // smoothState oder LFO-Tiefen sind noch nicht am Ziel
+        bool snapMods = true;        // LFO-Tiefen sofort uebernehmen (nach prepareToPlay usw.)
+        bool recomputeAll = false;   // Range-Modus: Struktur geaendert, alle Filter neu
+
+        // Ueberblenden pro Band, wenn sich die Struktur aendert: die alten Filter (Zustand und
+        // Koeffizienten) laufen weiter, bis die neuen ganz uebernommen haben
+        std::array<std::array<std::array<Biquad, maxStages>, numSlots>, 2> oldFilters {};
+        std::array<BandStages, numSlots> oldStages {};
+        std::array<float, numSlots> xfade {};          // 0..1 = Anteil der neuen Filter
+        std::array<bool, numSlots> xfadeActive {};
+
+        // Ganzer EQ an/aus (Bypass, hinzugefuegt/entfernt): Anteil des bearbeiteten Signals (0..1)
+        float stageGain = 0.0f;
     };
 
     std::array<std::unique_ptr<Stage>, maxEqStages> stages;
 
-    void updateFilters (int stage);
+    // Eingestellte Werte eines EQs uebernehmen. snap = sofort (ohne Gleiten/Ueberblenden), z. B.
+    // im ersten Block, beim Start der Wiedergabe oder wenn der EQ dazukommt.
+    void updateFilters (int stage, bool snap = false);
+    void snapStage (Stage&);
+    void advanceSmoothing (Stage&);
+    void startCrossfade (Stage&, int band, bool wasOn);
     void resetBandState (int stage, int band);
     void processStage (Stage&, float* const* channelData, int numChannels, int numSamples);
     void updateLatency();
@@ -804,6 +841,17 @@ private:
     std::atomic<float>* eqCountParam   = nullptr;
     float lastOutGain = 1.0f;
     int reportedLatency = 0;
+    std::atomic<double> tailSeconds { 1.0 };
+
+    // Glaettung: Anteil pro Abschnitt (Dynamics::blockSize Samples), um den die Werte zum Ziel
+    // gleiten, und Fortschritt des Ueberblendens pro Sample
+    double smoothCoeff = 0.0;
+    float fadeStep = 1.0f;
+    bool snapNextBlock = true;   // erster Block nach prepareToPlay: alles sofort auf die eingestellten Werte
+    bool wasPlaying = false;     // Start der Wiedergabe erkennen (dann ebenfalls sofort)
+
+    // Trockenes Signal zum Ueberblenden ganzer EQs (Groesse = Blockgroesse aus prepareToPlay)
+    std::array<std::vector<float>, 2> dryScratch;
 
     std::vector<float> monoScratch;
     SampleFifo preFifo, postFifo;

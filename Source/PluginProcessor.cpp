@@ -204,6 +204,95 @@ void assignRangeBounds (std::array<BandSettings, numSlots>& settings)
 //==============================================================================
 namespace
 {
+    // Einstellungen, die sich nicht gleitend aendern lassen (anderer Filteraufbau bzw. anderes
+    // Verhalten). Sie springen, die Filter werden dann uebergeblendet.
+    bool sameStructureSettings (const BandSettings& a, const BandSettings& b)
+    {
+        return a.on == b.on && a.type == b.type && a.slopeIndex == b.slopeIndex && a.spectral == b.spectral
+            && a.rangeMode == b.rangeMode && a.smooth == b.smooth;
+    }
+
+    // Gleicher Aufbau der Filter eines Bands (Anzahl und Art der Stufen)? Wenn nicht, wird
+    // uebergeblendet, statt die Filterzustaende mitten im Signal umzudeuten.
+    bool sameFilterStructure (const BandSettings& a, const BandSettings& b, bool cutSlot)
+    {
+        if (a.on != b.on)
+            return false;
+
+        if (! a.on)
+            return true;
+
+        if (a.rangeMode != b.rangeMode || a.spectral != b.spectral)
+            return false;
+
+        // Bereich: unterster (breitbandiger Gain) oder Shelf an der unteren Grenze (steil/weich)
+        if (a.rangeMode && ! cutSlot)
+            return (a.rangeLo > 0.0f) == (b.rangeLo > 0.0f) && a.smoothLo == b.smoothLo;
+
+        return a.type == b.type && a.slopeIndex == b.slopeIndex;
+    }
+
+    bool sameMod (const BandMod& a, const BandMod& b)
+    {
+        for (int t = 0; t < numModTargets; ++t)
+            if (a.lfo[(size_t) t] != b.lfo[(size_t) t] || ! juce::exactlyEqual (a.depth[(size_t) t], b.depth[(size_t) t]))
+                return false;
+
+        return true;
+    }
+
+    // Ein Schritt der Glaettung: value bewegt sich um den Anteil coeff zum Ziel und erreicht es in
+    // dessen Naehe genau. Liefert true, wenn das Ziel erreicht ist.
+    bool glideLinear (float& value, float target, double coeff, float tolerance)
+    {
+        if (std::abs (target - value) <= tolerance)
+        {
+            value = target;
+            return true;
+        }
+
+        value = (float) ((double) value + coeff * ((double) target - (double) value));
+        return false;
+    }
+
+    // Wie glideLinear, aber im logarithmischen Mass (Frequenz in Oktaven, Q als Verhaeltnis)
+    bool glideLog (float& value, float target, double coeff, double tolerance)
+    {
+        if (! (value > 0.0f) || ! (target > 0.0f))
+        {
+            value = target;
+            return true;
+        }
+
+        const double ratio = std::log ((double) target / (double) value);
+
+        if (std::abs (ratio) <= tolerance)
+        {
+            value = target;
+            return true;
+        }
+
+        value = (float) ((double) value * std::exp (coeff * ratio));
+        return false;
+    }
+
+    // Filterstufen eines Bands auf einen Abschnitt anwenden
+    inline void runStages (std::array<Biquad, maxStages>& filters, const BandStages& bs, float* data, int len) noexcept
+    {
+        for (int si = 0; si < bs.numStages; ++si)
+        {
+            auto& filter = filters[(size_t) si];
+            const auto& c = bs.stages[(size_t) si];
+
+            for (int i = 0; i < len; ++i)
+                data[i] = filter.process (data[i], c);
+        }
+    }
+}
+
+//==============================================================================
+namespace
+{
     // Reproduzierbarer Zufallswert (-1..+1) fuer eine Periode: gleiche Periode = gleicher Wert,
     // dadurch laeuft Sample & Hold mit Tempo-Sync bei jedem Abspielen gleich
     float hashRandom (juce::int64 cycle, int seed)
@@ -1230,6 +1319,14 @@ void EQAudioProcessor::prepareToPlay (double sampleRate, int samplesPerBlock)
         sub.assign ((size_t) (juce::jmax (1, samplesPerBlock) / Dynamics::blockSize + 2), 0.0f);
     lastOutGain = juce::Decibels::decibelsToGain (outGainParam->load());
 
+    // Glaettung: Anteil pro Abschnitt fuer die Zeitkonstante Smoothing::valueMs, Ueberblenden
+    // in Smoothing::fadeMs
+    smoothCoeff = 1.0 - std::exp (-(double) Dynamics::blockSize / (Smoothing::valueMs * 0.001 * sampleRate));
+    fadeStep = (float) (1.0 / juce::jmax (1.0, Smoothing::fadeMs * 0.001 * sampleRate));
+
+    for (auto& d : dryScratch)
+        d.assign ((size_t) juce::jmax (1, samplesPerBlock), 0.0f);
+
     const int numStages = getNumStages();
 
     for (int k = 0; k < maxEqStages; ++k)
@@ -1247,10 +1344,14 @@ void EQAudioProcessor::prepareToPlay (double sampleRate, int samplesPerBlock)
             s.freq = -1.0f;
         }
 
-        updateFilters (k);
+        updateFilters (k, true);
         st.running = k < numStages && isStageOn (k);
+        st.stageGain = st.running ? 1.0f : 0.0f;
         st.spectralActive.store (false);
     }
+
+    // Werte, die bis zum ersten Block noch gesetzt werden (z. B. Projekt laden), gelten sofort
+    snapNextBlock = true;
 
     // Latenz schon hier melden, damit der Host sie von Anfang an ausgleicht
     reportedLatency = -1;
@@ -1392,8 +1493,9 @@ bool EQAudioProcessor::getModulatedStageSettings (int stage, std::array<BandSett
 
 bool EQAudioProcessor::modulatesDynamics (const Stage& st, int slot) const
 {
-    // Dynamik rechnen, wenn Range eingestellt ist oder Range per LFO moduliert wird
-    const auto& base = st.lastState[(size_t) slot];
+    // Dynamik rechnen, wenn Range eingestellt ist (auch solange Range noch zu 0 gleitet, dadurch
+    // laeuft die Gain-Aenderung weich aus) oder Range per LFO moduliert wird
+    const auto& base = st.smoothState[(size_t) slot];
     const auto& s = st.modState[(size_t) slot];
 
     return s.on && ! isCutType (s.type) && ! s.spectral
@@ -1406,9 +1508,9 @@ void EQAudioProcessor::updateLfos (int numSamples)
     double bpm = 120.0, ppq = 0.0, barQuarters = 4.0;
     bool synced = false;
 
-    if (auto* playHead = getPlayHead())
+    if (auto* host = getPlayHead())
     {
-        if (const auto pos = playHead->getPosition())
+        if (const auto pos = host->getPosition())
         {
             if (const auto b = pos->getBpm())
                 bpm = juce::jlimit (10.0, 999.0, *b);
@@ -1477,9 +1579,12 @@ void EQAudioProcessor::updateLfos (int numSamples)
 
 void EQAudioProcessor::updateModulation (Stage& st, int subBlock, std::array<bool, numSlots>& changed)
 {
-    // Modulierte Einstellungen fuer diesen Abschnitt; Baender, deren Werte sich gegenueber den
-    // zuletzt gerechneten Filtern geaendert haben, werden markiert
-    st.modState = st.lastState;
+    // Geglaettete und modulierte Einstellungen fuer diesen Abschnitt; Baender, deren Werte sich
+    // gegenueber den zuletzt gerechneten Filtern geaendert haben, werden markiert
+    if (st.smoothing)
+        advanceSmoothing (st);
+
+    st.modState = st.smoothState;
 
     if (st.anyMod)
     {
@@ -1498,18 +1603,153 @@ void EQAudioProcessor::updateModulation (Stage& st, int subBlock, std::array<boo
     {
         const auto& s = st.modState[(size_t) b];
         auto& last = st.coeffState[(size_t) b];
-        changed[(size_t) b] = s.on && ! (s == last);
+        changed[(size_t) b] = false;
 
-        if (! changed[(size_t) b])
+        if (s == last)
             continue;
 
-        // Pegelerkennung folgt Freq/Q bzw. den Bereichsgrenzen
-        if (! juce::exactlyEqual (s.freq, last.freq) || ! juce::exactlyEqual (s.q, last.q)
-            || ! juce::exactlyEqual (s.rangeLo, last.rangeLo) || ! juce::exactlyEqual (s.rangeHi, last.rangeHi))
+        // Anderer Filteraufbau (an/aus, Typ, Steilheit, Node/Range ...): alte Filter laufen aus,
+        // neue starten von vorn und werden eingeblendet. Im Range-Modus haengen die Filter
+        // voneinander ab, dann werden alle neu berechnet.
+        const bool structure = ! sameFilterStructure (s, last, isCutSlot (b));
+
+        if (structure)
+        {
+            startCrossfade (st, b, last.on);
+            st.recomputeAll = st.recomputeAll || st.rangeMode;
+        }
+
+        changed[(size_t) b] = s.on;
+
+        // Pegelerkennung folgt Typ, Freq/Q bzw. den Bereichsgrenzen
+        if (s.on && (structure || s.type != last.type
+                     || ! juce::exactlyEqual (s.freq, last.freq) || ! juce::exactlyEqual (s.q, last.q)
+                     || ! juce::exactlyEqual (s.rangeLo, last.rangeLo) || ! juce::exactlyEqual (s.rangeHi, last.rangeHi)))
             makeSidechainCoeffs (s, currentSampleRate, st.sidechainCoeffs[(size_t) b], st.sidechainCoeffs2[(size_t) b]);
 
         last = s;
     }
+}
+
+void EQAudioProcessor::advanceSmoothing (Stage& st)
+{
+    // Ein Schritt (Dynamics::blockSize Samples) der Glaettung von smoothState zu lastState
+    bool settled = true;
+
+    // Was sich nicht gleitend aendern laesst, springt, aber erst wenn kein Ueberblenden mehr
+    // laeuft, und dann fuer alle Baender gleichzeitig (im Range-Modus haengen sie voneinander ab)
+    bool structureDiffers = false, crossfading = false;
+
+    for (int b = 0; b < numSlots; ++b)
+    {
+        structureDiffers = structureDiffers || ! sameStructureSettings (st.smoothState[(size_t) b], st.lastState[(size_t) b]);
+        crossfading = crossfading || st.xfadeActive[(size_t) b];
+    }
+
+    if (structureDiffers && ! crossfading)
+    {
+        for (int b = 0; b < numSlots; ++b)
+            if (! sameStructureSettings (st.smoothState[(size_t) b], st.lastState[(size_t) b]))
+                st.smoothState[(size_t) b] = st.lastState[(size_t) b];
+
+        st.rangeMode = st.lastState[0].rangeMode;
+    }
+
+    const double c = smoothCoeff;
+
+    for (int b = 0; b < numSlots; ++b)
+    {
+        auto& cur = st.smoothState[(size_t) b];
+        const auto& target = st.lastState[(size_t) b];
+
+        if (! sameStructureSettings (cur, target))
+        {
+            settled = false;   // wartet, bis das Ueberblenden fertig ist
+            continue;
+        }
+
+        // Frequenz und Q gleiten im logarithmischen Mass (gleichmaessig in Oktaven), Gain,
+        // Threshold und Range in dB
+        bool done = glideLog (cur.freq, target.freq, c, 1.0e-4);
+        done = glideLog (cur.q, target.q, c, 1.0e-4) && done;
+        done = glideLinear (cur.gain, target.gain, c, 0.001f) && done;
+        done = glideLinear (cur.thresh, target.thresh, c, 0.001f) && done;
+        done = glideLinear (cur.range, target.range, c, 0.001f) && done;
+        settled = settled && done;
+
+        // Zeiten und Sidechain ohne Gleiten. Bereichsgrenzen im Range-Modus: siehe unten.
+        cur.attack = target.attack;
+        cur.release = target.release;
+        cur.externalKey = target.externalKey;
+
+        if (! cur.rangeMode)
+        {
+            cur.rangeLo = target.rangeLo;
+            cur.rangeHi = target.rangeHi;
+            cur.smoothLo = target.smoothLo;
+            cur.smoothHi = target.smoothHi;
+        }
+    }
+
+    // Range-Modus: Grenzen aus den geglaetteten Frequenzen (die Reihenfolge bleibt dabei erhalten)
+    if (st.rangeMode)
+        assignRangeBounds (st.smoothState);
+
+    // LFO-Tiefen: gleiten ebenfalls. Ein entfernter LFO laeuft mit seinem bisherigen Wert aus,
+    // ein neu zugewiesener wird von 0 eingeblendet, ein anderer LFO wechselt sofort.
+    for (int b = 0; b < numSlots; ++b)
+    {
+        auto& m = st.mods[(size_t) b];
+        const auto& tm = st.targetMods[(size_t) b];
+
+        for (int t = 0; t < numModTargets; ++t)
+        {
+            auto& lfo = m.lfo[(size_t) t];
+            auto& depth = m.depth[(size_t) t];
+            const int targetLfo = tm.lfo[(size_t) t];
+
+            if (targetLfo >= 0 && lfo != targetLfo)
+            {
+                if (lfo < 0)
+                    depth = 0.0f;
+
+                lfo = targetLfo;
+            }
+
+            const float targetDepth = targetLfo >= 0 ? tm.depth[(size_t) t] : 0.0f;
+
+            if (glideLinear (depth, targetDepth, c, 1.0e-4f))
+                lfo = targetLfo;
+            else
+                settled = false;
+        }
+    }
+
+    if (settled)
+        st.smoothState = st.lastState;   // exakt auf den eingestellten Werten
+
+    st.smoothing = ! settled;
+}
+
+void EQAudioProcessor::startCrossfade (Stage& st, int band, bool wasOn)
+{
+    const auto b = (size_t) band;
+
+    // Die bisherigen Filter (Zustand und Koeffizienten) laufen weiter und werden ausgeblendet.
+    // Laeuft schon ein Ueberblenden (selten, z. B. wenn sich Bereiche beim Gleiten ueberholen),
+    // starten nur die neuen Filter von vorn.
+    if (! st.xfadeActive[b])
+    {
+        st.oldStages[b] = wasOn ? st.bandStages[b] : BandStages();
+
+        for (size_t ch = 0; ch < st.filters.size(); ++ch)
+            st.oldFilters[ch][b] = st.filters[ch][b];
+
+        st.xfade[b] = 0.0f;
+        st.xfadeActive[b] = true;
+    }
+
+    resetBandState (st.index, band);   // neue Filter und Dynamik starten von vorn
 }
 
 void EQAudioProcessor::updateLatency()
@@ -1543,6 +1783,7 @@ void EQAudioProcessor::updateLatency()
     {
         reportedLatency = total;
         setLatencySamples (total);
+        tailSeconds.store (1.0 + (double) total / currentSampleRate, std::memory_order_relaxed);
     }
 }
 
@@ -1576,43 +1817,58 @@ void EQAudioProcessor::resetBandState (int stage, int band)
     st.levelDisplay[(size_t) band].store (-100.0f, std::memory_order_relaxed);
 }
 
-void EQAudioProcessor::updateFilters (int stage)
+void EQAudioProcessor::updateFilters (int stage, bool snap)
 {
     auto& st = *stages[(size_t) stage];
 
     std::array<BandSettings, numSlots> current;
     getStageSettings (stage, current);
 
-    // Moduswechsel: alles neu (die Filter bedeuten danach etwas anderes)
-    const bool modeChanged = current[0].rangeMode != st.rangeMode;
-    st.rangeMode = current[0].rangeMode;
     bool anyChanged = false;
 
     for (int b = 0; b < numSlots; ++b)
     {
         const BandSettings& s = current[(size_t) b];
-
         auto& last = st.lastState[(size_t) b];
-        if (s == last && ! modeChanged)
+
+        if (s == last)
             continue;
 
         anyChanged = true;
-        const bool wasOn = last.on;
-        const bool structureChanged = (s.type != last.type) || (s.slopeIndex != last.slopeIndex)
-                                   || (s.spectral != last.spectral) || modeChanged;
         last = s;
 
-        st.spectral->setBand (b, s, isSpectralBand (s) && hasDynamics (s));
+        // Spectral: an/aus und neuer Aufbau sofort. Gleitende Werte (Freq, Q ...) uebernimmt
+        // processStage einmal pro Block mit den geglaetteten Werten.
+        const bool spectralActive = isSpectralBand (s) && hasDynamics (s);
 
-        if (! s.on)
-        {
-            resetBandState (stage, b);
-            continue;
-        }
+        if (snap || ! spectralActive || ! sameStructureSettings (st.smoothState[(size_t) b], s))
+            st.spectral->setBand (b, s, spectralActive);
 
-        // Zustand loeschen, wenn das Band neu eingeschaltet wird oder sich die Struktur aendert
-        if (! wasOn || structureChanged)
-            resetBandState (stage, b);
+        // Einpolige Glaettung der Huellkurve: coeff = exp (-1 / (Zeit * Samplerate))
+        st.attackCoeff[(size_t) b]  = (float) std::exp (-1.0 / (juce::jmax (0.01f, s.attack)  * 0.001 * currentSampleRate));
+        st.releaseCoeff[(size_t) b] = (float) std::exp (-1.0 / (juce::jmax (0.01f, s.release) * 0.001 * currentSampleRate));
+    }
+
+    // Normalerweise gleiten die Filter in processStage zu den neuen Werten (bzw. werden
+    // uebergeblendet), nur beim Sofort-Uebernehmen werden sie hier direkt neu berechnet
+    if (snap)
+        snapStage (st);
+    else if (anyChanged)
+        st.smoothing = true;
+}
+
+void EQAudioProcessor::snapStage (Stage& st)
+{
+    for (int b = 0; b < numSlots; ++b)
+    {
+        const auto& s = st.lastState[(size_t) b];
+
+        // Zustand loeschen, wenn das Band aus ist, neu dazukommt oder sich der Filteraufbau aendert
+        if (! s.on || ! sameFilterStructure (s, st.coeffState[(size_t) b], isCutSlot (b)))
+            resetBandState (st.index, b);
+
+        st.xfadeActive[(size_t) b] = false;
+        st.xfade[(size_t) b] = 1.0f;
 
         // Dynamik abgeschaltet (Range 0 oder Cut-Filter): keine Gain-Aenderung mehr
         if (! hasDynamics (s))
@@ -1628,21 +1884,20 @@ void EQAudioProcessor::updateFilters (int stage)
         if (s.spectral)
             st.appliedDynDb[(size_t) b] = 0.0f;
 
-        makeSidechainCoeffs (s, currentSampleRate, st.sidechainCoeffs[(size_t) b], st.sidechainCoeffs2[(size_t) b]);
-
-        // Einpolige Glaettung der Huellkurve: coeff = exp (-1 / (Zeit * Samplerate))
-        st.attackCoeff[(size_t) b]  = (float) std::exp (-1.0 / (juce::jmax (0.01f, s.attack)  * 0.001 * currentSampleRate));
-        st.releaseCoeff[(size_t) b] = (float) std::exp (-1.0 / (juce::jmax (0.01f, s.release) * 0.001 * currentSampleRate));
+        if (s.on)
+            makeSidechainCoeffs (s, currentSampleRate, st.sidechainCoeffs[(size_t) b], st.sidechainCoeffs2[(size_t) b]);
     }
 
-    // Im Range-Modus haengen die Filter aller Bereiche voneinander ab -> immer alle neu.
-    // (Modulierte Baender rechnet processStage gleich im ersten Abschnitt mit dem LFO neu.)
-    if (anyChanged)
-    {
-        st.modState = st.lastState;
-        st.coeffState = st.lastState;
-        computeStageFilters (st.lastState, st.appliedDynDb, currentSampleRate, st.bandStages);
-    }
+    // Filter direkt mit den eingestellten Werten (modulierte Baender rechnet processStage gleich
+    // im ersten Abschnitt mit dem LFO neu)
+    st.smoothState = st.lastState;
+    st.modState = st.lastState;
+    st.coeffState = st.lastState;
+    st.rangeMode = st.lastState[0].rangeMode;
+    st.smoothing = false;
+    st.snapMods = true;
+    st.recomputeAll = false;
+    computeStageFilters (st.lastState, st.appliedDynDb, currentSampleRate, st.bandStages);
 }
 
 void EQAudioProcessor::pushToAnalyzer (const juce::AudioBuffer<float>& buffer, SampleFifo& fifo)
@@ -1670,20 +1925,33 @@ void EQAudioProcessor::pushToAnalyzer (const juce::AudioBuffer<float>& buffer, S
 
 void EQAudioProcessor::processStage (Stage& st, float* const* channelData, int numChannels, int numSamples)
 {
-    // LFO-Modulation: Zuordnung fuer diesen Block lesen. Auch im ersten Block nach dem
-    // Abschalten noch rechnen, damit die Filter auf die eingestellten Werte zurueckgehen.
+    // LFO-Modulation: Zuordnung fuer diesen Block lesen. Die Tiefen, mit denen gerechnet wird,
+    // gleiten dorthin (advanceSmoothing). Auch nach dem Abschalten noch rechnen, bis die Filter
+    // wieder auf den eingestellten Werten sind.
+    for (int b = 0; b < numSlots; ++b)
+        st.targetMods[(size_t) b] = readBandMod (st, b);
+
+    if (st.snapMods)
+    {
+        st.mods = st.targetMods;
+        st.snapMods = false;
+    }
+
     st.anyMod = false;
 
     for (int b = 0; b < numSlots; ++b)
     {
-        st.mods[(size_t) b] = readBandMod (st, b);
-        st.anyMod = st.anyMod || st.mods[(size_t) b].isActive();
+        st.anyMod = st.anyMod || st.mods[(size_t) b].isActive() || st.targetMods[(size_t) b].isActive();
+
+        if (! sameMod (st.mods[(size_t) b], st.targetMods[(size_t) b]))
+            st.smoothing = true;
     }
 
     if (st.anyMod)
         st.wasModulated = true;
 
-    const bool runMod = st.wasModulated;
+    // Filter neu rechnen, solange moduliert wird oder Werte noch gleiten
+    const bool runMod = st.wasModulated || st.smoothing;
     std::array<bool, numSlots> modChanged {};
 
     // Neue Koeffizienten hoechstens alle Dynamics::blockSize Samples (auch bei sehr kleinen
@@ -1699,15 +1967,25 @@ void EQAudioProcessor::processStage (Stage& st, float* const* channelData, int n
             st.wasModulated = false;   // Filter sind wieder auf den eingestellten Werten
     };
 
+    // Spectral-Baender: Form und Threshold mit den modulierten bzw. geglaetteten Werten nachfuehren
+    auto updateSpectralBands = [&st]
+    {
+        for (int b = 0; b < numSlots; ++b)
+        {
+            const auto& target = st.lastState[(size_t) b];
+
+            if (isSpectralBand (target) && sameStructureSettings (st.smoothState[(size_t) b], target))
+                st.spectral->setBand (b, st.modState[(size_t) b],
+                                      hasDynamics (target) || st.mods[(size_t) b].modulates (modRange));
+        }
+    };
+
+    const bool wasSmoothing = st.smoothing;
+
     if (modulationDue())
     {
         runModulation (0);
-
-        // Spectral-Baender: Form und Threshold einmal pro Block nachfuehren
-        for (int b = 0; b < numSlots; ++b)
-            if (st.mods[(size_t) b].isActive() && isSpectralBand (st.lastState[(size_t) b]))
-                st.spectral->setBand (b, st.modState[(size_t) b],
-                                      hasDynamics (st.lastState[(size_t) b]) || st.mods[(size_t) b].modulates (modRange));
+        updateSpectralBands();   // einmal pro Block
     }
 
     // Spectral-Modus: zuerst die Dynamik pro Frequenz (Erkennung am Eingang dieses EQs),
@@ -1755,6 +2033,13 @@ void EQAudioProcessor::processStage (Stage& st, float* const* channelData, int n
         if (start > 0 && modulationDue())
             runModulation (start / Dynamics::blockSize);
 
+        // Range-Modus: Aufbau geaendert (z. B. Bereich entfernt), alle Filter neu
+        if (st.recomputeAll)
+        {
+            rangeDirty = true;
+            st.recomputeAll = false;
+        }
+
         for (size_t b = 0; b < (size_t) numSlots; ++b)
         {
             const auto& s = st.modState[b];
@@ -1764,9 +2049,20 @@ void EQAudioProcessor::processStage (Stage& st, float* const* channelData, int n
 
             const bool dynamic = modulatesDynamics (st, (int) b);
             const bool publish = b < (size_t) maxBands && st.publishKey[b] && ! isCutType (s.type);
+            bool recompute = runMod && modChanged[b];
 
-            // Nur vom LFO geaenderte Baender ohne Dynamik: Filter mit den neuen Werten
-            if (runMod && modChanged[b] && ! dynamic)
+            // Dynamik ist aus (Range zu 0 geglitten, LFO entfernt ...): Gain-Aenderung zuruecknehmen
+            if (! dynamic && (! juce::exactlyEqual (st.appliedDynDb[b], 0.0f) || ! juce::exactlyEqual (st.envelope[b], 0.0f)))
+            {
+                recompute = recompute || ! juce::exactlyEqual (st.appliedDynDb[b], 0.0f);
+                st.appliedDynDb[b] = 0.0f;
+                st.envelope[b] = 0.0f;
+                st.dynGainDisplay[b].store (0.0f, std::memory_order_relaxed);
+                st.levelDisplay[b].store (-100.0f, std::memory_order_relaxed);
+            }
+
+            // Von LFO oder Glaettung geaenderte Baender ohne Dynamik: Filter mit den neuen Werten
+            if (recompute && ! dynamic)
             {
                 if (st.rangeMode)
                     rangeDirty = true;
@@ -1839,8 +2135,8 @@ void EQAudioProcessor::processStage (Stage& st, float* const* channelData, int n
                 const float dynDb   = dynamicGainForLevel (s, levelDb);
 
                 // Koeffizienten nur neu berechnen, wenn sich die Gain-Aenderung merklich aendert
-                // (oder der LFO das Band veraendert hat)
-                if (std::abs (dynDb - st.appliedDynDb[b]) > 0.01f || (runMod && modChanged[b]))
+                // (oder LFO bzw. Glaettung das Band veraendert haben)
+                if (std::abs (dynDb - st.appliedDynDb[b]) > 0.01f || recompute)
                 {
                     st.appliedDynDb[b] = dynDb;
 
@@ -1861,6 +2157,16 @@ void EQAudioProcessor::processStage (Stage& st, float* const* channelData, int n
         modChanged.fill (false);
         st.modCountdown = juce::jmax (-Dynamics::blockSize, st.modCountdown - len);
 
+        // Ueberblenden: Anteil der neuen Filter am Anfang und am Ende dieses Abschnitts
+        std::array<float, numSlots> fadeFrom {}, fadeTo {};
+
+        for (size_t b = 0; b < (size_t) numSlots; ++b)
+            if (st.xfadeActive[b])
+            {
+                fadeFrom[b] = st.xfade[b];
+                fadeTo[b] = juce::jmin (1.0f, st.xfade[b] + fadeStep * (float) len);
+            }
+
         // Filtern
         for (int ch = 0; ch < numChannels; ++ch)
         {
@@ -1868,22 +2174,50 @@ void EQAudioProcessor::processStage (Stage& st, float* const* channelData, int n
 
             for (size_t b = 0; b < (size_t) numSlots; ++b)
             {
-                if (! st.modState[b].on)
-                    continue;
+                const bool on = st.modState[b].on;
 
-                const auto& bs = st.bandStages[b];
-
-                for (int si = 0; si < bs.numStages; ++si)
+                if (st.xfadeActive[b])
                 {
-                    auto& filter = st.filters[(size_t) ch][b][(size_t) si];
-                    const auto& c = bs.stages[(size_t) si];
+                    // Alte Filter (bzw. unbearbeitet, wenn das Band vorher aus war) ...
+                    std::array<float, Dynamics::blockSize> previous {};
+                    std::copy (data, data + len, previous.begin());
+                    runStages (st.oldFilters[(size_t) ch][b], st.oldStages[b], previous.data(), len);
+
+                    // ... und neue Filter (bzw. unbearbeitet, wenn das Band jetzt aus ist), linear ueberblendet
+                    if (on)
+                        runStages (st.filters[(size_t) ch][b], st.bandStages[b], data, len);
+
+                    const float step = (fadeTo[b] - fadeFrom[b]) / (float) len;
 
                     for (int i = 0; i < len; ++i)
-                        data[i] = filter.process (data[i], c);
+                    {
+                        const float g = fadeFrom[b] + step * (float) (i + 1);
+                        data[i] = previous[(size_t) i] + g * (data[i] - previous[(size_t) i]);
+                    }
+
+                    continue;
                 }
+
+                if (on)
+                    runStages (st.filters[(size_t) ch][b], st.bandStages[b], data, len);
             }
         }
+
+        for (size_t b = 0; b < (size_t) numSlots; ++b)
+        {
+            if (! st.xfadeActive[b])
+                continue;
+
+            st.xfade[b] = fadeTo[b];
+
+            if (fadeTo[b] >= 1.0f)
+                st.xfadeActive[b] = false;   // nur noch die neuen Filter
+        }
     }
+
+    // Glaettung in diesem Block fertig geworden: Spectral-Baender genau auf die Endwerte
+    if (wasSmoothing && ! st.smoothing)
+        updateSpectralBands();
 }
 
 void EQAudioProcessor::processBlock (juce::AudioBuffer<float>& buffer, juce::MidiBuffer&)
@@ -1894,26 +2228,64 @@ void EQAudioProcessor::processBlock (juce::AudioBuffer<float>& buffer, juce::Mid
         buffer.clear (i, 0, buffer.getNumSamples());
 
     const int numStages = getNumStages();
+    const int numSamples = buffer.getNumSamples();
     blockNowMs = juce::Time::getMillisecondCounter();
+
+    // Erster Block nach prepareToPlay oder Start der Wiedergabe: alle Werte sofort (ohne Gleiten
+    // und Ueberblenden), damit z. B. Automation am Songanfang oder ein Export von Beginn an exakt stimmt
+    bool playing = false;
+
+    if (auto* host = getPlayHead())
+        if (const auto pos = host->getPosition())
+            playing = pos->getIsPlaying();
+
+    const bool snap = snapNextBlock || (playing && ! wasPlaying);
+    snapNextBlock = false;
+    wasPlaying = playing;
+
+    // Ganze EQs ein-/ausblenden geht nur, wenn das unbearbeitete Signal in den Zwischenspeicher passt
+    const bool canFade = ! snap && numSamples <= (int) dryScratch[0].size();
+    std::array<bool, maxEqStages> stageRuns {};
 
     for (int k = 0; k < maxEqStages; ++k)
     {
         auto& st = *stages[(size_t) k];
         const bool run = k < numStages && isStageOn (k);
+        stageRuns[(size_t) k] = run;
 
-        // EQ kommt (wieder) dazu: alte Filterzustaende verwerfen, damit nichts knackt
         if (run && ! st.running)
+        {
+            // EQ kommt (wieder) dazu: alte Filterzustaende verwerfen, Werte sofort uebernehmen und
+            // einblenden. Mit Spectral-Baendern nicht (die Latenz aendert sich, das knackt ohnehin).
             for (int b = 0; b < numSlots; ++b)
                 resetBandState (k, b);
 
-        st.running = run;
+            updateFilters (k, true);
+            st.running = true;
 
-        if (run)
-            updateFilters (k);
+            bool spectralBands = false;
+            for (const auto& s : st.lastState)
+                spectralBands = spectralBands || isSpectralBand (s);
+
+            st.stageGain = canFade && ! spectralBands ? 0.0f : 1.0f;
+        }
+        else if (run)
+        {
+            updateFilters (k, snap);
+
+            if (snap)
+                st.stageGain = 1.0f;
+        }
+        else if (st.running && (! canFade || st.spectralActive.load (std::memory_order_relaxed)))
+        {
+            st.running = false;   // sofort aus
+        }
+
+        // Sonst (EQ aus oder entfernt): laeuft mit den bisherigen Werten weiter, bis er ausgeblendet ist
     }
 
     updateLatency();
-    updateLfos (buffer.getNumSamples());
+    updateLfos (numSamples);
 
     // Ausgeblendete Kurven werden gar nicht erst in den FIFO geschrieben
     const bool rtaPreOn  = rtaPreParam->load()  > 0.5f;
@@ -1922,12 +2294,12 @@ void EQAudioProcessor::processBlock (juce::AudioBuffer<float>& buffer, juce::Mid
     // Der Analyzer zeigt Pre/Post des EQs, der gerade im Fenster angezeigt wird
     const int viewedStage = juce::jlimit (0, numStages - 1, editorStage.load (std::memory_order_relaxed));
 
-    const int numSamples  = buffer.getNumSamples();
     const int numChannels = juce::jmin (2, buffer.getNumChannels());
     std::array<float*, 2> channelData { buffer.getWritePointer (0),
                                         buffer.getWritePointer (numChannels > 1 ? 1 : 0) };
 
-    for (int k = 0; k < numStages; ++k)
+    // Auch EQs hinter eq_count rechnen, solange sie noch ausgeblendet werden (gerade entfernt)
+    for (int k = 0; k < maxEqStages; ++k)
     {
         auto& st = *stages[(size_t) k];
 
@@ -1935,7 +2307,46 @@ void EQAudioProcessor::processBlock (juce::AudioBuffer<float>& buffer, juce::Mid
             pushToAnalyzer (buffer, preFifo);
 
         if (st.running)
-            processStage (st, channelData.data(), numChannels, numSamples);
+        {
+            const float target = stageRuns[(size_t) k] ? 1.0f : 0.0f;
+
+            if (juce::exactlyEqual (st.stageGain, target) && stageRuns[(size_t) k])
+            {
+                processStage (st, channelData.data(), numChannels, numSamples);
+            }
+            else
+            {
+                // Ein-/Ausblenden: linear zwischen unbearbeitetem und bearbeitetem Signal
+                for (int ch = 0; ch < numChannels; ++ch)
+                    std::copy (channelData[(size_t) ch], channelData[(size_t) ch] + numSamples, dryScratch[(size_t) ch].begin());
+
+                processStage (st, channelData.data(), numChannels, numSamples);
+
+                const float from = st.stageGain;
+                const float step = target > from ? fadeStep : -fadeStep;
+
+                for (int ch = 0; ch < numChannels; ++ch)
+                {
+                    float* data = channelData[(size_t) ch];
+                    const float* dry = dryScratch[(size_t) ch].data();
+                    float g = from;
+
+                    for (int i = 0; i < numSamples; ++i)
+                    {
+                        g = juce::jlimit (0.0f, 1.0f, g + step);
+                        data[i] = dry[i] + g * (data[i] - dry[i]);
+                    }
+                }
+
+                st.stageGain = juce::jlimit (0.0f, 1.0f, from + step * (float) numSamples);
+
+                if (! stageRuns[(size_t) k] && st.stageGain <= 0.0f)
+                    st.running = false;   // ganz ausgeblendet
+            }
+        }
+
+        if (k >= numStages)
+            continue;
 
         stageTaps[(size_t) k].push (buffer);   // nur aktiv, wenn die Instanzen-Uebersicht offen ist
 
