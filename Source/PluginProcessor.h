@@ -615,6 +615,12 @@ public:
     int addBand (int stage, float freq, float gainDb = 0.0f, int type = typePeak);
     void removeBand (int stage, int slot);
 
+    // Filtertyp eines Bands aendern (Peak, Shelf, Low Cut = Hochpass, High Cut = Tiefpass).
+    // Beim Wechsel zwischen "Cut" und "kein Cut" wird Q passend zurueckgesetzt, weil Q bei
+    // Cut-Filtern als Resonanz wirkt (sonst wuerde z. B. ein schmaler Peak zu einer starken
+    // Resonanzspitze). Nur vom Message-Thread aufrufen.
+    void setBandType (int stage, int band, int type);
+
     // Zoom der Frequenzachse im Analyzer (nur Anzeige, wird mit dem Projekt gespeichert)
     std::atomic<bool>  zoomOn { false };
     std::atomic<float> zoomMinFreq { 20.0f }, zoomMaxFreq { 20000.0f };
@@ -652,8 +658,11 @@ public:
     // Wird der LFO von irgendeinem Band (in irgendeinem EQ) benutzt?
     bool isLfoUsed (int lfo) const;
 
-    // Drag & Drop (Message-Thread): LFO auf einen Regler legen (Tiefe startet bei +25 %, wenn sie 0 war)
-    // bzw. die Zuweisung wieder entfernen (Quelle aus, Tiefe 0)
+    // Drag & Drop (Message-Thread): LFO auf einen Regler legen bzw. die Zuweisung wieder entfernen.
+    // Die Staerke stellt der Amount des LFOs ein (lfoN_amount), die Tiefe pro Regler ist seit v0.14
+    // nicht mehr sichtbar: neue Zuweisungen bekommen assignedDepth (Amount 100 % = +-50 % Reglerweg),
+    // alte Projekte behalten ihre Tiefen (Amount steht dort auf 100 % = Klang unveraendert).
+    static constexpr float assignedDepth = 50.0f;
     void assignLfo (int stage, int slot, int target, int lfo);
     void removeLfo (int stage, int slot, int target);
 
@@ -738,6 +747,7 @@ private:
         std::atomic<float>* sync  = nullptr;
         std::atomic<float>* div   = nullptr;
         std::atomic<float>* phase = nullptr;
+        std::atomic<float>* amount = nullptr;
     };
 
     // Sidechain im Spectral-Modus: Quell-Signal wird in Abschnitten dieser Laenge uebergeben

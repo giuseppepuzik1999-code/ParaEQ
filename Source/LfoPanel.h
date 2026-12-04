@@ -6,7 +6,8 @@
 #include <memory>
 
 // LFO-Bereich rechts im Fenster: Reiter "1 2 3 4", Anzeige der Wellenform mit laufendem Punkt,
-// Form, Umschalter Hz / Sync (Tempo der DAW), Geschwindigkeit bzw. Notenwert und Phase.
+// Form, Umschalter Hz / Sync (Tempo der DAW), Geschwindigkeit bzw. Notenwert, Amount (Staerke auf
+// allen zugewiesenen Reglern, 0 = aus) und Phase.
 // Die LFOs gehoeren zur ganzen Instanz (alle EQs). Zugewiesen werden sie per Drag & Drop:
 // den Griff oben rechts auf einen Regler ziehen (onModDrag meldet die Bewegung an die Oberflaeche).
 class LfoPanel : public juce::Component,
@@ -23,6 +24,9 @@ public:
 
     // Ziehen am Griff: e = Mausereignis (vom Griff), released = losgelassen (dann zuweisen)
     std::function<void (int lfo, const juce::MouseEvent& e, bool released)> onModDrag;
+
+    // Ein anderer LFO-Reiter wurde gewaehlt (Farbe der Oberkante des Felds)
+    std::function<void()> onLfoShown;
 
 private:
     struct DragHandle : public juce::Component, public juce::SettableTooltipClient
@@ -54,44 +58,13 @@ private:
     DragHandle dragHandle { *this };
     juce::ComboBox shapeBox;
     juce::TextButton hzButton, syncButton;
-    juce::Slider rate, division, phase;
-    juce::Label rateLabel, phaseLabel;
+    juce::Slider rate, division, phase, amount;
+    juce::Label rateLabel, phaseLabel, amountLabel;
 
     std::unique_ptr<juce::AudioProcessorValueTreeState::ComboBoxAttachment> shapeAtt;
-    std::unique_ptr<juce::AudioProcessorValueTreeState::SliderAttachment> rateAtt, divAtt, phaseAtt;
+    std::unique_ptr<juce::AudioProcessorValueTreeState::SliderAttachment> rateAtt, divAtt, phaseAtt, amountAtt;
 
     JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR (LfoPanel)
-};
-
-//==============================================================================
-// Kleiner Knopf oben links an einem modulierten Regler (wie in Serum): zeigt den LFO in seiner
-// Farbe und stellt die Tiefe ein (bipolar -100 .. +100 % des Reglerwegs).
-//   Ziehen = Tiefe, Doppelklick = 0, Rechtsklick = Menue (Entfernen, Umkehren, anderer LFO)
-class ModDepthKnob : public juce::Slider
-{
-public:
-    ModDepthKnob (EQAudioProcessor&, int stage, int slot, int target, const juce::String& targetName);
-    ~ModDepthKnob() override;
-
-    static constexpr int size = 15;
-
-    // Sichtbarkeit und Farbe an die Zuweisung anpassen (Timer der Oberflaeche)
-    void refresh (bool sliderVisible);
-
-    void paint (juce::Graphics&) override;
-    void mouseDown (const juce::MouseEvent&) override;
-    juce::String getTooltip() override;
-
-private:
-    void showMenu();
-
-    EQAudioProcessor& processor;
-    const int stage, slot, target;
-    const juce::String targetName;
-    int lfo = -1;
-    std::unique_ptr<juce::AudioProcessorValueTreeState::SliderAttachment> attachment;
-
-    JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR (ModDepthKnob)
 };
 
 //==============================================================================

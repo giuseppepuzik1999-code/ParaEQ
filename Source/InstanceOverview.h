@@ -13,6 +13,7 @@
 //    mit gleicher Frequenzachse, damit man sie direkt vergleichen kann
 //  - kleiner Master-RTA oben: Summe aller eingeblendeten Instanzen (nur Anzeige, abschaltbar)
 //  - "Oeffnen" zeigt die Instanz im aktuellen Fenster zum Bearbeiten
+//  - Klick auf ein Band: unten erscheint ein Feld mit allen Reglern dieses Bands (seit v0.14.0)
 class InstanceOverview : public juce::Component,
                          private juce::ChangeListener,
                          private InstanceRegistry::Listener,
@@ -30,12 +31,13 @@ public:
     void visibilityChanged() override;
 
     // Gemeinsame Frequenzachse aller Spektren (Bereich der Spektren innerhalb einer Zeile)
-    static constexpr int listWidth = 300;
+    static constexpr int listWidth = 240;
     static float freqToX (float freq, float width);
 
     class Row;
     class LinkLayer;
     class MasterRta;
+    class EditPanel;
 
 private:
     void changeListenerCallback (juce::ChangeBroadcaster*) override;
@@ -45,6 +47,8 @@ private:
     void rebuildRows (const EQAudioProcessor* excluded = nullptr);
     void repaintLinks();
     void layoutRows();
+    void bandSelectionChanged (Row&);
+    void rowDeleted (Row&);   // Band in einer Zeile ausgewaehlt (oder Auswahl aufgehoben)
 
     EQAudioProcessor& own;
 
@@ -59,6 +63,8 @@ private:
     std::vector<std::unique_ptr<Row>> rows;
     std::unique_ptr<LinkLayer> linkLayer;
     std::unique_ptr<MasterRta> masterRta;   // kleiner Master-RTA (nur Anzeige)
+    std::unique_ptr<EditPanel> editPanel;   // Regler fuer das ausgewaehlte Band (unten)
+    static constexpr int editPanelHeight = 206;
 
     juce::dsp::FFT fft { 13 };   // 8192 Samples, wie der Haupt-Analyzer
 

@@ -5,12 +5,24 @@ gebaut mit JUCE 8.
 
 ![ParaEQ](docs/screenshot.png)
 
-**Was er kann (Version 0.13.0):**
+**Was er kann (Version 0.14.0):**
+
+- **Neue Oberfläche (seit 0.14.0)**: schwarzer Hintergrund, hellgraue Felder für die Regler, klare
+  eckige Kanten. Unter dem großen Analyzer liegt die **Bandleiste** (LC, alle Bänder, „+ Band“, HC):
+  Klick auf ein Feld wählt das Band, das **leuchtende Kästchen** darin schaltet es ein/aus,
+  Rechtsklick = Menü (ein/aus, entfernen). Darunter gibt es nur noch **einen Parameterbereich für
+  das ausgewählte Band** (wie bei Waves F6) mit großen Reglern: **Filter** (Freq, Gain, Q, Order,
+  Typ, Entfernen), **Dynamik** (Spectral, Sidechain-Quelle, Thresh, Range, Attack, Release und eine
+  Anzeige für Gain-Änderung und Pegel mit Threshold-Strich) und **LFO**. Jede Gruppe hat ihre
+  Akzentfarbe als Oberkante. Auswahlfelder wie „‹ Peak ›“ oder „‹ Sinus ›“ schalten mit dem
+  **Mausrad** um, ohne aufzuklappen (Klick öffnet weiterhin die Liste). Schalter sind leuchtende
+  Kästchen statt Häkchen. „OUT“ (Ausgangspegel) steht oben rechts: ziehen oder Mausrad,
+  Doppelklick = 0 dB.
 
 - **Mehrere EQs in Reihe** (bis zu 4) in einer Plugin-Instanz: Reiter oben über dem Analyzer
   („EQ 1“, „EQ 2“ …). Klick auf einen Reiter zeigt diesen EQ, „+ EQ“ hängt einen neuen an (startet
   neutral, ohne Low/High Cut), das „×“ im gewählten Reiter entfernt ihn. Der Punkt links im Reiter
-  schaltet den ganzen EQ an/aus (Bypass). Rechtsklick auf einen Reiter: Duplizieren, nach
+  (leuchtendes Kästchen) schaltet den ganzen EQ an/aus (Bypass). Rechtsklick auf einen Reiter: Duplizieren, nach
   vorne/hinten schieben, entfernen. Das Signal läuft von links nach rechts durch alle EQs, danach
   kommt der Output-Regler. Der Analyzer zeigt Pre/Post des gerade gewählten EQs. Latenz durch
   Spectral-Bänder in mehreren EQs wird zusammengezählt. Alte Projekte laden mit einem EQ
@@ -27,15 +39,16 @@ gebaut mit JUCE 8.
   einschalten). Sind sie an, sieht man sie in der Kurve, der weggeschnittene Bereich ist abgedunkelt
 
 - Bänder hinzufügen und entfernen (bis zu 16): Knopf „+ Band“, Doppelklick auf eine freie
-  Stelle im Analyzer oder Rechtsklick → „Band hier hinzufügen“. Entfernen mit dem „×“ oben in
-  der Band-Spalte oder Rechtsklick auf den Punkt → „Band entfernen“. Start: 3 Bänder
-  (Low Shelf 100 Hz, Peak 1 kHz, High Shelf 8 kHz). Viele Bänder: Bandbereich seitlich scrollen
-- Bandtypen: Peak, Low Shelf, High Shelf, Filter-Ordnung (Steilheit) per Drehregler
+  Stelle im Analyzer oder Rechtsklick → „Band hier hinzufügen“. Entfernen mit „Entfernen“ im
+  Filter-Feld, Rechtsklick auf das Feld in der Bandleiste oder Rechtsklick auf den Punkt → „Band entfernen“. Start: 3 Bänder
+  (Low Shelf 100 Hz, Peak 1 kHz, High Shelf 8 kHz).
+- Bandtypen: Peak, Low Shelf, High Shelf, Low Cut (Hochpass), High Cut (Tiefpass), Filter-Ordnung (Steilheit) per Drehregler.
+  Jedes Band kann ein Hoch- oder Tiefpass sein (Typ-Auswahl oder Rechtsklick > Typ), zusätzlich zu den festen Low/High-Cut-Filtern.
 - **Low Cut und High Cut** sind feste, eigene Filter (ganz links/rechts, Punkte „LC“/„HC“),
   Voreinstellung 20 Hz / 20 kHz. Alte Projekte laden weiter und klingen gleich: ein Band, das dort
   Low Cut oder High Cut war, wird automatisch zum festen Filter
 - Dynamischer EQ pro Band: Threshold (bis -80 dBFS), Range (-36 bis +36 dB), Attack und Release
-- **Spectral-Modus** pro Band (Knopf „Spectral“ über Thresh/Range): Statt das ganze Band zu
+- **Spectral-Modus** pro Band (Knopf „Spectral“ oben im Dynamik-Feld): Statt das ganze Band zu
   regeln, werden nur die einzelnen Frequenzen im Band abgesenkt (oder angehoben), die den
   Threshold überschreiten. Der Rest des Bands bleibt unberührt. Gut für wandernde
   Resonanzen. Bringt ca. 43 ms Latenz, die FL Studio automatisch ausgleicht. Grenze im Bass:
@@ -56,14 +69,13 @@ gebaut mit JUCE 8.
   die DAW ihn mitteilt, sonst „ParaEQ 1, 2 …“). Ein Klick öffnet die Instanz zum Bearbeiten im
   selben Fenster, „Zurück zu …“ führt zur eigenen. Doppelklick auf den Namen = umbenennen.
   **Vergleich**: alle Instanzen untereinander mit Spektrum und EQ-Kurve; Reihenfolge per Pfeilen
-  oder „Nach Name sortieren“, Häkchen blendet Instanzen aus und wieder ein. Hat eine Instanz mehrere
+  oder „Nach Name sortieren“, das leuchtende Kästchen blendet Instanzen aus und wieder ein. Hat eine Instanz mehrere
   EQs, wählt man in ihrer Zeile „Alle“ (Summe, dazu jeder EQ als farbige Linie) oder einen
   einzelnen EQ (Spektrum direkt nach diesem EQ und seine Kurve); „Öffnen“ zeigt dann genau diesen
   EQ. Name, Reihenfolge und
   Ausblenden werden im Projekt gespeichert. Hinweis: Instanzen, die in FL Studio „gebridged“ bzw. in
   einem eigenen Prozess laufen, erscheinen nicht in der Liste.
-- **Sidechain zwischen Instanzen** (im Vergleich, Knopf „Sidechain“ in der Zeile der Instanz, die
-  reagieren soll): Band wählen → Instanz → (EQ) → Band, auf dessen Pegel es hören soll. Beispiel:
+- **Sidechain zwischen Instanzen** (im Vergleich per Rechtsklick-Ziehen, siehe unten). Beispiel:
   Band 4 im EQ auf dem Bass reagiert auf Band 4 (60 Hz) im EQ auf der Kick. Threshold, Range,
   Attack und Release des Bass-Bands gelten wie immer, nur der Pegel kommt von der Kick. Hat das
   Band noch keine Dynamik, werden Range −6 dB und Threshold −30 dBFS vorgeschlagen. Die
@@ -73,18 +85,21 @@ gebaut mit JUCE 8.
   Mit **Spectral** reagiert das Band pro Frequenz auf die Quelle: Nur die Frequenzen, die im
   Quell-Band gerade laut sind, werden abgesenkt (z. B. nur der Grundton der Kick im Bass), das
   Band zeigt dann „SC SPEC“.
-  Schneller geht es direkt im Spektrum: **Rechtsklick auf ein Band halten und auf ein Band einer
+  So verbindet man: **Rechtsklick auf ein Band halten und auf ein Band einer
   anderen Instanz (oder eines anderen EQs) ziehen**. Gezogen wird von der Quelle zum Ziel, also von
   der Kick zum Bass. Die orange Linie zeigt mit wandernden Pfeilen, in welche Richtung das Signal
-  läuft (Quelle → Ziel). Rechtsklick ohne Ziehen: Menü mit „Sidechain trennen“.
+  läuft (Quelle → Ziel). Rechtsklick ohne Ziehen: Menü mit „Sidechain trennen“. Im Plugin-Fenster
+  zeigt das Dynamik-Feld die Quelle („Sidechain: Kick · Band 4“), ein Klick darauf trennt sie.
 - **Bänder im Vergleich bearbeiten**: Bänder per Drag and Drop im Spektrum verschieben wie im
   normalen Fenster (Punkte frei, Low/High Cut nur die Frequenz, im Range-Modus Bereiche im Gain und
-  die Grenzen dazwischen seitlich). Ein Klick auf ein Band zeigt links neben dem Spektrum die
-  Regler **Frequenz** und **Q** (Doppelklick = Standardwert, Wert auch eintippbar). Hat das Band eine
+  die Grenzen dazwischen seitlich). Ein Klick auf ein Band zeigt **unten ein Feld mit allen Reglern**
+  dieses Bands (Freq, Gain, Q, Order, Typ, Thresh, Range, Attack, Release, Spectral; Doppelklick =
+  Standardwert, Wert auch eintippbar), oben steht, welches Band es ist (Instanz › EQ › Band).
+  „Öffnen“ zeigt die Instanz im Fenster. Hat das Band eine
   Sidechain-Quelle, übernimmt **„Freq. der Quelle“** die Frequenz des Quell-Bands (z. B. 60 Hz von
   der Kick). Klick auf eine freie Stelle oder „×“ hebt die Auswahl auf.
 
-  ![Vergleich bearbeiten](docs/screenshot_vergleich_bearbeiten.png)
+  ![Vergleich](docs/screenshot_vergleich.png)
 
 - **Vergleich: Farben, Sidechain-Linien, Master-RTA**: Punkte und Bereiche im Vergleich haben die
   Farbe ihres EQs (wie die Reiter „EQ 1“, „EQ 2“ …). Eine Sidechain-Linie erscheint nur, wenn
@@ -92,22 +107,22 @@ gebaut mit JUCE 8.
   „Alle“ bzw. seinen Knopf gewählt). Ist nur ein Ende zu sehen, ist die Linie blass und das andere
   Ende ein gestrichelter Ring. Oben zeigt ein kleiner **Master-RTA** die Summe aller eingeblendeten
   Instanzen (weiß) und jede Instanz dünn in ihrer Farbe – nur zum Ansehen, abschaltbar mit dem
-  Häkchen „Master-RTA“.
+  Kästchen „Master-RTA“.
 
   ![Vergleich mit Master-RTA](docs/screenshot_vergleich_master.png)
 
-- **LFO-Modulation**: 4 LFOs pro Instanz (rechts unter „Output“, Reiter „1 2 3 4“). Wellenformen
+- **LFO-Modulation**: 4 LFOs pro Instanz (Feld rechts unten, Reiter „1 2 3 4“). Wellenformen
   Sinus, Dreieck, Säge auf/ab, Rechteck, Sample & Hold, Zufall weich. Geschwindigkeit wahlweise
   **frei in Hz** (0,02–30 Hz) oder mit **„Sync“ im Tempo der DAW** (8 Takte bis 1/64, auch
   punktiert „.“ und Triolen „T“; läuft die DAW, sitzt der LFO fest im Taktraster). „Phase“
-  verschiebt den Startpunkt. **Zuweisen per Drag & Drop** (wie in Serum): den kleinen Griff
-  oben rechts im LFO-Fenster (Pfeilkreuz mit LFO-Nummer) auf einen Regler ziehen – Freq, Gain,
-  Q, Thresh, Range (Low/High Cut: Freq, Reso). Beim Ziehen leuchten alle möglichen Ziele auf.
-  Danach sitzt oben links am Regler ein kleiner Knopf in der LFO-Farbe: **hoch/runter ziehen =
-  Tiefe** (bipolar, startet bei +25 %), Doppelklick = 0, **Rechtsklick = Menü** (Modulation
-  entfernen, Tiefe umkehren, auf anderen LFO umstellen). Jeder Regler kann einen eigenen LFO
-  haben, auch innerhalb eines Bands. Die Tiefe ist in % des Reglerwegs,
-  negativ = gegenläufig. Die Regler selbst bleiben stehen (Automation bleibt unberührt), um
+  verschiebt den Startpunkt. **Amount** (neben Rate) stellt ein, wie stark der LFO alle Regler
+  bewegt, denen er zugewiesen ist: 0 = aus, negativ = gegenläufig, 100 % = ±50 % des Reglerwegs.
+  **Zuweisen per Drag & Drop** (wie in Serum): den kleinen Griff oben rechts im LFO-Feld
+  (Pfeilkreuz mit LFO-Nummer) auf einen Regler ziehen – Freq, Gain, Q, Thresh, Range
+  (Low/High Cut: Freq, Reso). Beim Ziehen leuchten alle möglichen Ziele auf. Jeder Regler kann
+  einen eigenen LFO haben, auch innerhalb eines Bands. **Rechtsklick auf einen modulierten
+  Regler** = Modulation entfernen oder auf einen anderen LFO umstellen. Alte Projekte behalten
+  ihre bisherigen Tiefen (Amount steht dort auf 100 %). Die Regler selbst bleiben stehen (Automation bleibt unberührt), um
   jeden modulierten Regler läuft ein farbiger Ring mit dem Bereich und der momentanen Position;
   im Analyzer bewegt sich die Kurve mit (eingestellte Kurve gestrichelt) und ein Ring in der
   LFO-Farbe zeigt, wo der Punkt gerade ist. Range per LFO wirkt auch, wenn Range auf „Off“ steht. Auch im Vergleich bewegen sich
@@ -399,7 +414,8 @@ ParaEQ/
 ├─ CMakeLists.txt              Build-Konfiguration (JUCE 8.0.4 wird per FetchContent geholt)
 ├─ Source/
 │  ├─ PluginProcessor.h/.cpp   DSP: Biquads, dynamischer EQ, Parameter
-│  ├─ PluginEditor.h/.cpp      Oberfläche: Band-Spalten, Regler
+│  ├─ PluginEditor.h/.cpp      Oberfläche: Bandleiste, Felder Filter/Dynamik/LFO
+│  ├─ ParaLookAndFeel.h/.cpp   Aussehen: Farben, Drehregler, leuchtende Kästchen
 │  └─ AnalyzerComponent.h/.cpp Analyzer, EQ-Kurve, Knoten zum Ziehen
 └─ docs/                       Screenshots
 ```

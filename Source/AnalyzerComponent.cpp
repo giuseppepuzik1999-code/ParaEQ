@@ -1,4 +1,5 @@
 #include "AnalyzerComponent.h"
+#include "ParaLookAndFeel.h"
 
 namespace
 {
@@ -75,7 +76,7 @@ void AnalyzerComponent::resized()
     plot = getLocalBounds().toFloat();
     plot.removeFromLeft (40.0f);
     plot.removeFromRight (36.0f);
-    plot.removeFromTop (38.0f);      // Platz fuer die Band-Infos (Q, Flankensteilheit)
+    plot.removeFromTop (10.0f);
     plot.removeFromBottom (20.0f);
 }
 
@@ -342,10 +343,8 @@ juce::Rectangle<float> AnalyzerComponent::chipBounds (int band) const
 
 int AnalyzerComponent::findChipAt (juce::Point<float> position) const
 {
-    for (int b : visibleSlots())
-        if (chipBounds (b).contains (position))
-            return b;
-
+    // Seit v0.14.0 zeigt die Bandleiste unter dem Analyzer die Baender (keine Info-Felder mehr hier)
+    juce::ignoreUnused (position);
     return -1;
 }
 
@@ -602,10 +601,10 @@ void AnalyzerComponent::drawBandChips (juce::Graphics& g) const
         const float alpha = s.on ? 1.0f : 0.35f;
 
         g.setColour (bandColour (b).withAlpha ((highlighted ? 0.30f : 0.12f) * alpha));
-        g.fillRoundedRectangle (chip, 4.0f);
+        g.fillRect (chip);
 
         g.setColour (bandColour (b).withAlpha ((highlighted ? 1.0f : 0.45f) * alpha));
-        g.drawRoundedRectangle (chip, 4.0f, 1.0f);
+        g.drawRect (chip, 1.0f);
 
         // Peak ist immer 12 dB/Oktave, bei den anderen Typen gilt die eingestellte Ordnung
         const int order = (s.type == typePeak) ? 2 : slopeOrders[(size_t) s.slopeIndex];
@@ -747,12 +746,12 @@ void AnalyzerComponent::drawFrequencyGrid (juce::Graphics& g) const
 
 void AnalyzerComponent::paint (juce::Graphics& g)
 {
-    g.fillAll (juce::Colour (0xff15181d));
+    g.fillAll (Theme::background);
 
     if (plot.isEmpty())
         return;
 
-    g.setColour (juce::Colour (0xff1d2128));
+    g.setColour (Theme::plot);
     g.fillRect (plot);
 
     // ---- Raster: Frequenzen ----
@@ -783,8 +782,6 @@ void AnalyzerComponent::paint (juce::Graphics& g)
                     juce::Justification::centredRight);
     }
 
-    // ---- Info-Felder pro Band (Typ, Q, Flankensteilheit) ----
-    drawBandChips (g);
 
     juce::Graphics::ScopedSaveState clipState (g);
     g.reduceClipRegion (plot.toNearestInt());
@@ -942,7 +939,7 @@ void AnalyzerComponent::paint (juce::Graphics& g)
         box.setX (juce::jlimit (plot.getX() + 2.0f, plot.getRight() - box.getWidth() - 2.0f, box.getX()));
 
         g.setColour (juce::Colours::black.withAlpha (0.75f));
-        g.fillRoundedRectangle (box, 4.0f);
+        g.fillRect (box);
         g.setColour (juce::Colours::white);
         g.setFont (11.0f);
         g.drawText (text, box, juce::Justification::centred);
@@ -984,7 +981,7 @@ void AnalyzerComponent::paint (juce::Graphics& g)
         box.setX (juce::jlimit (plot.getX() + 2.0f, plot.getRight() - box.getWidth() - 2.0f, box.getX()));
 
         g.setColour (juce::Colours::black.withAlpha (0.75f));
-        g.fillRoundedRectangle (box, 4.0f);
+        g.fillRect (box);
 
         g.setColour (juce::Colours::white);
         g.setFont (11.0f);
@@ -1094,12 +1091,12 @@ void AnalyzerComponent::drawLegend (juce::Graphics& g) const
         const bool hovered = (hoverLegend == legendScale);
 
         g.setColour (juce::Colours::black.withAlpha (hovered ? 0.55f : 0.35f));
-        g.fillRoundedRectangle (box, 4.0f);
+        g.fillRect (box);
 
         if (hovered)
         {
             g.setColour (juce::Colours::white.withAlpha (0.4f));
-            g.drawRoundedRectangle (box, 4.0f, 1.0f);
+            g.drawRect (box, 1.0f);
         }
 
         auto halves = box.reduced (3.0f, 2.0f);
@@ -1107,7 +1104,7 @@ void AnalyzerComponent::drawLegend (juce::Graphics& g) const
         const bool linear = isLinearView();
 
         g.setColour (juce::Colours::white.withAlpha (0.18f));
-        g.fillRoundedRectangle (linear ? halves : logArea, 3.0f);
+        g.fillRect (linear ? halves : logArea);
 
         g.setColour (juce::Colours::white.withAlpha (linear ? 0.5f : 1.0f));
         g.drawText ("Log", logArea, juce::Justification::centred);
@@ -1123,10 +1120,10 @@ void AnalyzerComponent::drawLegend (juce::Graphics& g) const
 
         g.setColour (on ? curveColour.withAlpha (hovered ? 0.45f : 0.32f)
                         : juce::Colours::black.withAlpha (hovered ? 0.55f : 0.35f));
-        g.fillRoundedRectangle (box, 4.0f);
+        g.fillRect (box);
 
         g.setColour (on ? curveColour : juce::Colours::white.withAlpha (hovered ? 0.4f : 0.0f));
-        g.drawRoundedRectangle (box, 4.0f, 1.0f);
+        g.drawRect (box, 1.0f);
 
         // Lupe
         const juce::Rectangle<float> lens (box.getX() + 6.0f, box.getCentreY() - 5.0f, 8.0f, 8.0f);
@@ -1141,12 +1138,12 @@ void AnalyzerComponent::drawLegend (juce::Graphics& g) const
             const bool resetHovered = (hoverLegend == legendZoomReset);
 
             g.setColour (juce::Colours::black.withAlpha (resetHovered ? 0.55f : 0.35f));
-            g.fillRoundedRectangle (reset, 4.0f);
+            g.fillRect (reset);
 
             if (resetHovered)
             {
                 g.setColour (juce::Colours::white.withAlpha (0.4f));
-                g.drawRoundedRectangle (reset, 4.0f, 1.0f);
+                g.drawRect (reset, 1.0f);
             }
 
             g.setColour (juce::Colours::white.withAlpha (0.85f));
@@ -1170,12 +1167,12 @@ void AnalyzerComponent::drawLegend (juce::Graphics& g) const
         const auto colour  = (item == legendPre) ? preColour : postColour;
 
         g.setColour (juce::Colours::black.withAlpha (hovered ? 0.55f : 0.35f));
-        g.fillRoundedRectangle (box, 4.0f);
+        g.fillRect (box);
 
         if (hovered)
         {
             g.setColour (colour.withAlpha (0.6f));
-            g.drawRoundedRectangle (box, 4.0f, 1.0f);
+            g.drawRect (box, 1.0f);
         }
 
         // Sichtbar: gefuellter Punkt, ausgeblendet: nur Ring und gedimmter, durchgestrichener Text
@@ -1557,7 +1554,7 @@ void AnalyzerComponent::showContextMenu (const juce::MouseEvent& e, int band)
             juce::PopupMenu types;
             const auto names = bandTypeNames();
 
-            for (int t : { (int) typePeak, (int) typeLowShelf, (int) typeHighShelf })
+            for (int t = 0; t < (int) numTypes; ++t)
                 types.addItem (idTypeBase + t, names[t], true, s.type == t);
 
             menu.addSubMenu ("Typ", types);
@@ -1613,12 +1610,7 @@ void AnalyzerComponent::showContextMenu (const juce::MouseEvent& e, int band)
         else if (result == idZoomReset)    self.setZoomRange (minFreq, maxFreq);
         else if (result >= idTypeBase)
         {
-            if (auto* p = self.getParam (band, "type"))
-            {
-                p->beginChangeGesture();
-                setParamValue (p, (float) (result - idTypeBase));
-                p->endChangeGesture();
-            }
+            self.audioProcessor.setBandType (self.stage, band, result - idTypeBase);
         }
 
         self.repaint();

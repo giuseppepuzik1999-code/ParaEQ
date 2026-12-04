@@ -1,4 +1,5 @@
 #include "StageTabs.h"
+#include "ParaLookAndFeel.h"
 
 StageTabs::StageTabs()
 {
@@ -23,7 +24,7 @@ StageTabs::StageTabs()
     for (auto* b : { &nodeButton, &rangeButton })
     {
         b->setClickingTogglesState (false);
-        b->setColour (juce::TextButton::buttonOnColourId, juce::Colour (0xff3a6ea5));
+        b->setColour (juce::TextButton::buttonOnColourId, Theme::accentFill);
         addAndMakeVisible (*b);
     }
 
@@ -147,27 +148,17 @@ void StageTabs::paint (juce::Graphics& g)
         const bool on = processor->isStageOn (k);
         const auto colour = stageColour (k);
 
-        juce::Path tab;
-        tab.addRoundedRectangle (t.getX(), t.getY(), t.getWidth(), t.getHeight() + 4.0f, 6.0f);
+        // Eckiger Reiter, der ausgewaehlte hell mit farbiger Unterkante
+        g.setColour (selected ? Theme::panel : Theme::control.brighter (k == hoverTab ? 0.12f : 0.0f));
+        g.fillRect (t);
+        g.setColour (selected ? Theme::panelBorder : Theme::controlBorder.withAlpha (0.7f));
+        g.drawRect (t, 1.0f);
+        g.setColour (colour.withAlpha (on ? (selected ? 1.0f : 0.5f) : 0.2f));
+        g.fillRect (t.getX(), t.getBottom() - 2.0f, t.getWidth(), 2.0f);
 
-        g.saveState();
-        g.reduceClipRegion (t.toNearestInt());
-        g.setColour (selected ? juce::Colour (0xff2b3340) : juce::Colours::white.withAlpha (k == hoverTab ? 0.08f : 0.04f));
-        g.fillPath (tab);
-        g.setColour (colour.withAlpha (selected ? 0.95f : 0.35f));
-        g.strokePath (tab, juce::PathStrokeType (selected ? 1.5f : 1.0f));
-        g.restoreState();
-
-        // Farbstreifen oben
-        g.setColour (colour.withAlpha (on ? (selected ? 1.0f : 0.6f) : 0.2f));
-        g.fillRoundedRectangle (t.getX() + 8.0f, t.getY() + 1.0f, t.getWidth() - 16.0f, 3.0f, 1.5f);
-
-        // An/Aus-Punkt
+        // An/Aus: leuchtendes Kaestchen
         const auto pb = powerBounds (k).toFloat();
-        g.setColour (on ? colour : juce::Colours::transparentBlack);
-        g.fillEllipse (pb.reduced (2.0f));
-        g.setColour (on ? colour : juce::Colours::white.withAlpha (0.4f));
-        g.drawEllipse (pb.reduced (2.0f), 1.3f);
+        Theme::drawLed (g, juce::Rectangle<float> (11.0f, 11.0f).withCentre (pb.getCentre()), colour, on);
 
         // Name
         auto textArea = t.toNearestInt().withTrimmedLeft (26).withTrimmedRight (selected && count > 1 ? 22 : 6);

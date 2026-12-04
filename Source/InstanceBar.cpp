@@ -14,7 +14,7 @@ InstanceBar::InstanceBar (EQAudioProcessor& ownProcessor)
 
     overviewButton.setTooltip ("Alle Instanzen untereinander anzeigen: sortieren, ausblenden, Spektren vergleichen");
     overviewButton.setClickingTogglesState (true);
-    overviewButton.setColour (juce::TextButton::buttonOnColourId, juce::Colour (0xff3a6ea5));
+    overviewButton.setColour (juce::TextButton::buttonOnColourId, juce::Colour (0xff2a5d8a));
     overviewButton.onClick = [this]
     {
         if (onOverviewToggled)
@@ -86,9 +86,9 @@ void InstanceBar::paint (juce::Graphics& g)
     if (isForeign())
     {
         g.setColour (foreignColour.withAlpha (0.12f));
-        g.fillRoundedRectangle (getLocalBounds().toFloat(), 5.0f);
+        g.fillRect (getLocalBounds());
         g.setColour (foreignColour.withAlpha (0.7f));
-        g.drawRoundedRectangle (getLocalBounds().toFloat().reduced (0.5f), 5.0f, 1.0f);
+        g.drawRect (getLocalBounds(), 1);
     }
 
     // Spurfarbe aus der DAW als kleiner Punkt vor dem Namen (falls bekannt)

@@ -1,6 +1,7 @@
 #include "InstanceOverview.h"
 #include "StageTabs.h"
 #include "AnalyzerComponent.h"   // bandColour
+#include "ParaLookAndFeel.h"
 
 namespace
 {
@@ -119,6 +120,16 @@ namespace
     {
         return l.has_value() && l->sourceUid == uid && l->sourceStage == stage && l->sourceBand == band;
     }
+
+    // Wirkt das Band als Hoch-/Tiefpass? Feste Low/High-Cut-Slots und normale Baender mit
+    // Typ Low Cut / High Cut (im Range-Modus sind normale Baender immer Bereiche).
+    bool actsAsCut (const EQAudioProcessor& p, int stage, int slot)
+    {
+        if (isCutSlot (slot))
+            return true;
+
+        return slot >= 0 && ! p.isRangeMode (stage) && isCutType (p.getBandSettings (stage, slot).type);
+    }
 }
 
 float InstanceOverview::freqToX (float freq, float width)
@@ -194,6 +205,8 @@ public:
         endDrag();
         freqAtt.reset();
         qAtt.reset();
+
+        overview.rowDeleted (*this);
         currentTap().removeReader();
         processor.getCompareTap().removeReader();
     }
@@ -225,6 +238,7 @@ public:
         trackColour = registry.getTrackColour (processor);
         hidden = registry.isHidden (processor);
         visibleToggle.setToggleState (! hidden, juce::dontSendNotification);
+        visibleToggle.setColour (juce::ToggleButton::tickColourId, getAccent());
 
         if (hidden)
             selectBand (-1, -1);
@@ -235,7 +249,7 @@ public:
     // Mindesthoehe der Zeile (mit Regler-Feld hoeher), 0 = keine Vorgabe
     int getMinHeight() const
     {
-        return (selStage >= 0 && ! hidden) ? editorTop() + editorHeight + 8 : 0;
+        return 0;   // Regler des ausgewaehlten Bands liegen seit v0.14.0 im Feld unten
     }
 
     // Neue Daten holen (30x pro Sekunde, nur fuer sichtbare Zeilen)
@@ -314,7 +328,7 @@ public:
         // Rechtsklick auf ein Band und ziehen: Sidechain von diesem Band (Quelle) zu einem anderen (Ziel)
         if (e.mods.isPopupMenu())
         {
-            if (hit.slot >= 0 && ! isCutSlot (hit.slot))
+            if (hit.slot >= 0 && ! actsAsCut (processor, hit.stage, hit.slot))
             {
                 linkDragging = true;
                 linkHit = hit;
@@ -359,7 +373,7 @@ public:
         {
             dragOffset = handlePos (hit.stage, hit.slot, false).value_or (e.position) - e.position;
             dragFreq = ! (processor.isRangeMode (hit.stage) && ! isCutSlot (hit.slot));
-            dragGain = ! isCutSlot (hit.slot);
+            dragGain = ! actsAsCut (processor, hit.stage, hit.slot);
         }
 
         if (dragFreq)
@@ -441,7 +455,7 @@ public:
 
             const auto hit = r->findHit (holderPos - r->getPosition().toFloat());
 
-            if (hit.slot < 0 || isCutSlot (hit.slot))
+            if (hit.slot < 0 || actsAsCut (r->processor, hit.stage, hit.slot))
                 return false;
 
             row = r.get();
@@ -465,7 +479,7 @@ public:
 
         if (hit.slot < 0)
             setMouseCursor (juce::MouseCursor::NormalCursor);
-        else if (hit.edge || (isCutSlot (hit.slot)))
+        else if (hit.edge || actsAsCut (processor, hit.stage, hit.slot))
             setMouseCursor (juce::MouseCursor::LeftRightResizeCursor);
         else if (processor.isRangeMode (hit.stage))
             setMouseCursor (juce::MouseCursor::UpDownResizeCursor);
@@ -499,39 +513,21 @@ public:
         }
         else
         {
-            left.removeFromTop (4);
+            left.removeFromTop (22);   // Kurzinfo unter dem Namen
             auto buttons = left.removeFromTop (26);
-            buttons.removeFromLeft (26);
             upButton.setBounds (buttons.removeFromLeft (30));
             buttons.removeFromLeft (4);
             downButton.setBounds (buttons.removeFromLeft (30));
-            buttons.removeFromLeft (10);
-            openButton.setBounds (buttons.removeFromLeft (84));
-            buttons.removeFromLeft (6);
-            sidechainButton.setBounds (buttons.removeFromLeft (84));
+            buttons.removeFromLeft (8);
+            openButton.setBounds (buttons.removeFromLeft (110));
         }
 
-        sidechainButton.setVisible (! hidden);
-
-        // Regler-Feld: Titel mit "x", darunter Frequenz, Q und ggf. "Frequenz der Quelle"
-        const bool showEditor = selStage >= 0 && ! hidden;
-        freqKnob.setVisible (showEditor);
-        qKnob.setVisible (showEditor);
-        closeEditButton.setVisible (showEditor);
-
-        if (showEditor)
-        {
-            auto panel = editorBounds().reduced (4, 2);
-            auto title = panel.removeFromTop (18);
-            closeEditButton.setBounds (title.removeFromRight (20));
-            panel.removeFromTop (14);   // Beschriftung der Regler
-            freqKnob.setBounds (panel.removeFromLeft (70));
-            qKnob.setBounds (panel.removeFromLeft (70));
-            panel.removeFromLeft (6);
-            copyFreqButton.setBounds (panel.removeFromTop (26).withTrimmedTop (2));
-        }
-
-        updateEditorState();
+        // Sidechain wird per Rechtsklick-Ziehen verbunden, Regler liegen im Feld unten
+        sidechainButton.setVisible (false);
+        freqKnob.setVisible (false);
+        qKnob.setVisible (false);
+        closeEditButton.setVisible (false);
+        copyFreqButton.setVisible (false);
     }
 
     void paint (juce::Graphics& g) override
@@ -540,10 +536,14 @@ public:
         const auto accent = trackColour.value_or (own ? ownColour : juce::Colours::grey);
 
         // Hintergrund und Farbstreifen (Spurfarbe aus der DAW, falls bekannt)
-        g.setColour (juce::Colours::white.withAlpha (hidden ? 0.02f : 0.04f));
-        g.fillRoundedRectangle (bounds.toFloat().reduced (2.0f, 2.0f), 5.0f);
+        const auto box = bounds.reduced (0, 3);
+        const bool selectedRow = selStage >= 0;
+        g.setColour (hidden ? Theme::panel.darker (0.3f) : Theme::panel);
+        g.fillRect (box);
+        g.setColour (selectedRow ? Theme::panelBorder.brighter (0.3f) : Theme::panelBorder);
+        g.drawRect (box, 1);
         g.setColour (accent.withAlpha (hidden ? 0.35f : 0.9f));
-        g.fillRoundedRectangle (4.0f, 4.0f, 4.0f, (float) getHeight() - 8.0f, 2.0f);
+        g.fillRect (box.getX(), box.getY(), 3, box.getHeight());
 
         // Name
         auto nameArea = juce::Rectangle<int> (42, 4, listWidth - 50, 26);
@@ -590,11 +590,11 @@ public:
         if (dynamic > 0)
             info << ", " << dynamic << " dynamisch";
         if (own)
-            info << "\n(dieses Fenster)";
+            info << " (dieses Fenster)";
 
         g.setColour (juce::Colours::white.withAlpha (0.55f));
         g.setFont (juce::FontOptions (12.0f));
-        g.drawFittedText (info, juce::Rectangle<int> (42, 66, listWidth - 50, 34), juce::Justification::topLeft, 2);
+        g.drawFittedText (info, juce::Rectangle<int> (42, 28, listWidth - 50, 14), juce::Justification::topLeft, 1, 0.8f);
 
         // Auswahl des EQs: "Alle" oder ein einzelner EQ der Instanz
         if (numShownStages > 1)
@@ -606,17 +606,16 @@ public:
                 const auto c = i == 0 ? juce::Colours::white : stageColour (i - 1);
                 const bool off = i > 0 && ! processor.isStageOn (i - 1);
 
-                g.setColour (c.withAlpha (sel ? 0.3f : 0.06f));
-                g.fillRoundedRectangle (r, 4.0f);
+                g.setColour (sel ? c.withAlpha (0.22f).overlaidWith (juce::Colours::transparentBlack) : Theme::control);
+                g.fillRect (r);
                 g.setColour (c.withAlpha (sel ? 0.9f : 0.35f));
-                g.drawRoundedRectangle (r.reduced (0.5f), 4.0f, 1.0f);
+                g.drawRect (r.reduced (0.5f), 1.0f);
                 g.setColour (juce::Colours::white.withAlpha (off ? 0.35f : (sel ? 1.0f : 0.7f)));
                 g.setFont (juce::FontOptions (11.5f, sel ? juce::Font::bold : juce::Font::plain));
                 g.drawText (i == 0 ? juce::String ("Alle") : stageName (i - 1), r, juce::Justification::centred);
             }
         }
 
-        paintEditor (g);
         paintSpectrum (g, accent);
         paintHandles (g);
         paintSidechainInfo (g);
@@ -649,35 +648,9 @@ public:
         if (stage == selStage && slot == selSlot)
             return;
 
-        freqAtt.reset();
-        qAtt.reset();
         selStage = stage;
         selSlot = slot;
-
-        if (selStage >= 0)
-        {
-            auto attach = [this] (juce::Slider& knob, const char* suffix, std::unique_ptr<juce::SliderParameterAttachment>& att)
-            {
-                if (auto* p = bandParam (processor, selStage, selSlot, suffix))
-                {
-                    att = std::make_unique<juce::SliderParameterAttachment> (*p, knob, nullptr);
-                    knob.setDoubleClickReturnValue (true, p->convertFrom0to1 (p->getDefaultValue()));
-                }
-            };
-
-            attach (freqKnob, "freq", freqAtt);
-            attach (qKnob, "q", qAtt);
-
-            const auto c = stageColour (selStage);   // Farbe des EQs, zu dem das Band gehoert
-            for (auto* k : { &freqKnob, &qKnob })
-            {
-                k->setColour (juce::Slider::rotarySliderFillColourId, c);
-                k->setColour (juce::Slider::thumbColourId, c.brighter (0.3f));
-            }
-        }
-
-        resized();
-        overview.layoutRows();
+        overview.bandSelectionChanged (*this);   // Regler-Feld unten im Vergleich
         repaint();
     }
 
@@ -898,7 +871,7 @@ private:
 
         const auto s = processor.getBandSettings (stage, slot);
 
-        if (isCutSlot (slot))
+        if (actsAsCut (processor, stage, slot))
         {
             if (! s.on)
                 return std::nullopt;   // ausgeschaltete Cuts haben keinen Griff
@@ -1099,27 +1072,7 @@ private:
     }
 
     // Sichtbarkeit/Beschriftung im Regler-Feld (Sidechain kann sich jederzeit aendern)
-    void updateEditorState()
-    {
-        const bool showEditor = selStage >= 0 && ! hidden;
-        const auto link = showEditor ? selectedLink() : std::nullopt;
-        auto* src = link.has_value() ? linkSource (*link) : nullptr;
-
-        copyFreqButton.setVisible (link.has_value());
-        copyFreqButton.setEnabled (src != nullptr);
-
-        if (src != nullptr)
-        {
-            const float f = src->getBandSettings (link->sourceStage, link->sourceBand).freq;
-            copyFreqButton.setTooltip (juce::String::fromUTF8 ("Frequenz des Sidechain-Quell-Bands (")
-                                       + shortBandName (*src, link->sourceStage, link->sourceBand, true) + ", " + formatFreq (f)
-                                       + juce::String::fromUTF8 (") auf dieses Band \xc3\xbc" "bernehmen"));
-        }
-
-        // Q: bei Bereichen (Range-Modus) ohne Wirkung
-        const bool rangeBand = showEditor && processor.isRangeMode (selStage) && ! isCutSlot (selSlot);
-        qKnob.setEnabled (! rangeBand);
-    }
+    void updateEditorState() {}
 
     int editorTop() const { return numShownStages > 1 ? 126 : 104; }
 
@@ -1155,7 +1108,7 @@ private:
         t << slotName (selSlot);
         if (! isCutSlot (selSlot))
             t << juce::String::fromUTF8 (" \xc2\xb7 ") << (rangeBand ? juce::String ("Bereich") : types[s.type]);
-        if (! rangeBand && ! isCutSlot (selSlot))
+        if (! rangeBand && ! actsAsCut (processor, selStage, selSlot))
             t << juce::String::fromUTF8 (" \xc2\xb7 ") << juce::String (s.gain, 1) << " dB";
 
         g.setColour (c);
@@ -1167,7 +1120,7 @@ private:
         g.setColour (juce::Colours::white.withAlpha (0.7f));
         g.setFont (juce::FontOptions (11.0f));
         g.drawText (rangeBand ? "Frequenz (ab)" : "Frequenz", labels.removeFromLeft (70), juce::Justification::centred);
-        g.drawText (isCutSlot (selSlot) ? "Reso" : "Q", labels.removeFromLeft (70), juce::Justification::centred);
+        g.drawText (actsAsCut (processor, selStage, selSlot) ? "Reso" : "Q", labels.removeFromLeft (70), juce::Justification::centred);
 
         // Quelle der Sidechain unter dem Knopf
         if (const auto link = selectedLink())
@@ -1283,7 +1236,7 @@ private:
                 box = box.constrainedWithin (area);
 
                 g.setColour (juce::Colours::black.withAlpha (0.6f));
-                g.fillRoundedRectangle (box, 3.0f);
+                g.fillRect (box);
                 g.setColour (stageColour (selStage));
                 g.setFont (juce::FontOptions (11.0f, juce::Font::bold));
                 g.drawText (text, box, juce::Justification::centred);
@@ -1352,7 +1305,7 @@ private:
         auto box = juce::Rectangle<int> (area.getX(), area.getY(), 300, lineH * juce::jmin (maxLines, lines.size()) + 6);
 
         g.setColour (juce::Colours::black.withAlpha (0.55f));
-        g.fillRoundedRectangle (box.toFloat(), 4.0f);
+        g.fillRect (box.toFloat());
         g.setFont (juce::FontOptions (11.5f));
 
         for (int i = 0; i < lines.size() && i < maxLines; ++i)
@@ -1371,9 +1324,9 @@ private:
         if (hidden || numShownStages < 2)
             return {};
 
-        const int w = i == 0 ? 40 : 46;
-        const int x = 42 + (i == 0 ? 0 : 44 + (i - 1) * 50);
-        return { x, 100, w, 20 };
+        const int w = i == 0 ? 40 : 42;
+        const int x = 16 + (i == 0 ? 0 : 44 + (i - 1) * 46);
+        return { x, 80, w, 22 };
     }
 
     juce::Rectangle<int> spectrumArea() const
@@ -1501,8 +1454,8 @@ private:
     {
         const auto area = spectrumArea().toFloat();
 
-        g.setColour (juce::Colours::black.withAlpha (0.35f));
-        g.fillRoundedRectangle (area, 4.0f);
+        g.setColour (Theme::plot);
+        g.fillRect (area);
 
         // Raster: gleiche Frequenzen wie in der Kopfzeile
         g.setColour (juce::Colours::white.withAlpha (0.08f));
@@ -1741,7 +1694,7 @@ public:
                         auto box = juce::Rectangle<float> (260.0f, 18.0f).withPosition (t.translated (14.0f, -26.0f));
                         box = box.constrainedWithin (getLocalBounds().toFloat());
                         g.setColour (juce::Colours::black.withAlpha (0.75f));
-                        g.fillRoundedRectangle (box, 3.0f);
+                        g.fillRect (box);
                         g.setColour (sidechainColour);
                         g.setFont (juce::FontOptions (11.5f, juce::Font::bold));
                         g.drawText (text, box.reduced (6.0f, 0.0f), juce::Justification::centredLeft, true);
@@ -1784,20 +1737,22 @@ public:
             if (! r->isHiddenRow())
                 shown.push_back (r.get());
 
-        g.setColour (juce::Colours::white.withAlpha (0.04f));
-        g.fillRoundedRectangle (getLocalBounds().toFloat().withRight (area.getRight() + 8.0f).reduced (2.0f, 1.0f), 5.0f);
+        g.setColour (Theme::panel);
+        g.fillRect (getLocalBounds().withRight (juce::roundToInt (area.getRight()) + 8).reduced (0, 1));
+        g.setColour (Theme::panelBorder);
+        g.drawRect (getLocalBounds().withRight (juce::roundToInt (area.getRight()) + 8).reduced (0, 1), 1);
 
         g.setColour (juce::Colours::white);
         g.setFont (juce::FontOptions (14.0f, juce::Font::bold));
-        g.drawText ("Master", 42, 6, listWidth - 50, 20, juce::Justification::centredLeft);
+        g.drawText ("Master", 16, 6, listWidth - 24, 20, juce::Justification::centredLeft);
         g.setColour (juce::Colours::white.withAlpha (0.55f));
         g.setFont (juce::FontOptions (12.0f));
         g.drawFittedText (juce::String::fromUTF8 ("Summe aller eingeblendeten Instanzen (")
                               + juce::String ((int) shown.size()) + juce::String::fromUTF8 (")\nnur Anzeige \xc2\xb7 farbig = einzelne Instanzen"),
-                          juce::Rectangle<int> (42, 28, listWidth - 50, 34), juce::Justification::topLeft, 2);
+                          juce::Rectangle<int> (16, 28, listWidth - 24, 34), juce::Justification::topLeft, 2);
 
-        g.setColour (juce::Colours::black.withAlpha (0.35f));
-        g.fillRoundedRectangle (area, 4.0f);
+        g.setColour (Theme::plot);
+        g.fillRect (area);
 
         // Raster: Frequenzen wie in den Zeilen, dazu 0 / -30 / -60 dBFS
         auto yAt = [&] (float db) { return juce::jmap (juce::jlimit (specMinDb, topDb, db), specMinDb, topDb, area.getBottom(), area.getY()); };
@@ -1880,6 +1835,386 @@ private:
 };
 
 //==============================================================================
+// Feld unten im Vergleich: alle Regler des ausgewaehlten Bands (wie im Plugin-Fenster).
+// Die Regler setzen die Parameter der jeweiligen Instanz (mit Host-Benachrichtigung).
+class InstanceOverview::EditPanel : public juce::Component
+{
+public:
+    explicit EditPanel (InstanceOverview& o) : overview (o)
+    {
+        setComponentID ("overviewEditor");   // fuer die automatischen Tests
+
+        auto setupKnob = [this] (Knob& k, const char* name, bool dyn, bool bipolar)
+        {
+            k.slider.setSliderStyle (juce::Slider::RotaryHorizontalVerticalDrag);
+            k.slider.getProperties().set ("bipolar", bipolar);
+            if (dyn)
+                k.slider.setColour (juce::Slider::rotarySliderFillColourId, Theme::dynamics);
+            addAndMakeVisible (k.slider);
+            k.label.setText (name, juce::dontSendNotification);
+            k.label.setJustificationType (juce::Justification::centred);
+            k.label.setFont (juce::FontOptions (11.5f, juce::Font::bold));
+            k.label.setColour (juce::Label::textColourId, Theme::textDim);
+            addAndMakeVisible (k.label);
+        };
+
+        setupKnob (freq,    "FREQ",    false, false);
+        setupKnob (gain,    "GAIN",    false, true);
+        setupKnob (q,       "Q",       false, false);
+        setupKnob (slope,   "ORDER",   false, false);
+        setupKnob (thresh,  "THRESH",  true,  false);
+        setupKnob (range,   "RANGE",   true,  true);
+        setupKnob (attack,  "ATTACK",  true,  false);
+        setupKnob (release, "RELEASE", true,  false);
+
+        slope.slider.textFromValueFunction = [] (double v)
+        {
+            return juce::String (6 * slopeOrders[(size_t) juce::jlimit (0, numSlopes - 1, juce::roundToInt (v))]) + " dB/oct";
+        };
+
+        typeBox.addItemList (bandTypeNames(), 1);
+        typeBox.onChange = [this]
+        {
+            if (! syncing && processor != nullptr && ! isCutSlot (slot))
+                processor->setBandType (stage, slot, typeBox.getSelectedId() - 1);
+        };
+        typeBox.setTooltip ("Filtertyp");
+        enableWheelSelection (typeBox);
+        addAndMakeVisible (typeBox);
+
+        spectralButton.setButtonText ("Spectral");
+        spectralButton.setClickingTogglesState (true);
+        spectralButton.getProperties().set ("led", true);
+        spectralButton.setColour (juce::TextButton::buttonOnColourId, juce::Colour (0xffb99bff));
+        addAndMakeVisible (spectralButton);
+
+        openButton.setButtonText (juce::String::fromUTF8 ("\xc3\x96" "ffnen"));
+        openButton.setTooltip ("Diese Instanz im Fenster bearbeiten");
+        openButton.onClick = [this]
+        {
+            if (processor != nullptr && overview.onOpenInstance)
+            {
+                processor->editorStage.store (stage);
+                overview.onOpenInstance (*processor);
+            }
+        };
+        addAndMakeVisible (openButton);
+
+        copyFreqButton.setButtonText ("Freq. der Quelle");
+        copyFreqButton.setColour (juce::TextButton::textColourOffId, sidechainColour);
+        copyFreqButton.onClick = [this] { copySourceFreq(); };
+        addChildComponent (copyFreqButton);
+
+        closeButton.setButtonText (juce::String::fromUTF8 ("\xc3\x97"));
+        closeButton.setTooltip ("Auswahl aufheben");
+        closeButton.onClick = [this]
+        {
+            if (auto* r = row.getComponent())
+                r->selectBand (-1, -1);
+        };
+        addAndMakeVisible (closeButton);
+    }
+
+    ~EditPanel() override { detach(); }
+
+    Row* getRow() const { return row.getComponent(); }
+
+    void attach (Row& r, EQAudioProcessor& p, int stageIndex, int slotIndex)
+    {
+        detach();
+        row = &r;
+        processor = &p;
+        stage = stageIndex;
+        slot = slotIndex;
+
+        auto connect = [this] (Knob& k, const char* suffix)
+        {
+            if (auto* param = bandParam (*processor, stage, slot, suffix))
+            {
+                k.att = std::make_unique<juce::SliderParameterAttachment> (*param, k.slider, nullptr);
+                k.slider.setDoubleClickReturnValue (true, param->convertFrom0to1 (param->getDefaultValue()));
+            }
+        };
+
+        connect (freq, "freq");
+        connect (q, "q");
+        connect (slope, "slope");
+
+        if (! isCutSlot (slot))
+        {
+            connect (gain, "gain");
+            connect (thresh, "thresh");
+            connect (range, "range");
+            connect (attack, "attack");
+            connect (release, "release");
+
+            if (auto* param = bandParam (*processor, stage, slot, "spectral"))
+                spectralAtt = std::make_unique<juce::ButtonParameterAttachment> (*param, spectralButton, nullptr);
+        }
+
+        // Filter-Regler in der Farbe des EQs (wie die Punkte im Vergleich)
+        for (auto* k : { &freq, &gain, &q, &slope })
+            k->slider.setColour (juce::Slider::rotarySliderFillColourId, stageColour (stage));
+
+        update();
+        resized();
+        repaint();
+    }
+
+    void detach()
+    {
+        for (auto* k : { &freq, &gain, &q, &slope, &thresh, &range, &attack, &release })
+            k->att.reset();
+
+        spectralAtt.reset();
+        processor = nullptr;
+        row = nullptr;
+    }
+
+    // Sichtbarkeit und Beschriftungen nachziehen (Typ, Modus, Sidechain koennen sich jederzeit aendern)
+    void update()
+    {
+        if (processor == nullptr)
+            return;
+
+        const bool cut = isCutSlot (slot);
+        const bool rangeBand = processor->isRangeMode (stage) && ! cut;
+        const auto s = processor->getBandSettings (stage, slot);
+        const bool cutType = cut || (! rangeBand && isCutType (s.type));
+        const bool dynamic = ! cutType && hasDynamics (s);
+
+        typeBox.setVisible (! cut && ! rangeBand);
+        {
+            const juce::ScopedValueSetter<bool> svs (syncing, true);
+            if (typeBox.getSelectedId() != s.type + 1)
+                typeBox.setSelectedId (s.type + 1, juce::dontSendNotification);
+        }
+
+        for (auto* k : { &q, &slope })
+        {
+            k->slider.setVisible (! rangeBand);
+            k->label.setVisible (! rangeBand);
+        }
+
+        for (auto* k : { &gain, &thresh, &range, &attack, &release })
+        {
+            k->slider.setVisible (! cut);
+            k->label.setVisible (! cut);
+        }
+
+        spectralButton.setVisible (! cut);
+        gain.slider.setEnabled (! cutType);
+        thresh.slider.setEnabled (! cutType);
+        range.slider.setEnabled (! cutType);
+        spectralButton.setEnabled (! cutType);
+        attack.slider.setEnabled (dynamic);
+        release.slider.setEnabled (dynamic);
+        slope.slider.setEnabled (s.type != typePeak || cut);
+        q.label.setText (cutType ? "RESO" : "Q", juce::dontSendNotification);
+        freq.label.setText (rangeBand ? "AB" : "FREQ", juce::dontSendNotification);
+
+        // Sidechain-Quelle
+        juce::String text;
+        bool canCopy = false;
+
+        if (! cut)
+        {
+            if (const auto link = processor->getSidechainLink (stage, slot))
+            {
+                if (auto* src = InstanceRegistry::get().findByUid (link->sourceUid);
+                    src != nullptr && link->sourceStage < src->getNumStages() && src->isBandUsed (link->sourceStage, link->sourceBand))
+                {
+                    text << "SC " << juce::String::fromUTF8 ("\xe2\x97\x80 ") << shortBandName (*src, link->sourceStage, link->sourceBand, true)
+                         << "\n" << formatFreq (src->getBandSettings (link->sourceStage, link->sourceBand).freq)
+                         << juce::String::fromUTF8 (" \xe2\x86\x92 ") << formatFreq (s.freq);
+                    canCopy = true;
+                }
+                else
+                {
+                    text = "SC: Quelle nicht gefunden";
+                }
+
+            }
+        }
+
+        // Immer da (bei Low/High Cut nicht), aktiv nur mit erreichbarer Sidechain-Quelle
+        copyFreqButton.setVisible (! cut);
+        copyFreqButton.setEnabled (canCopy);
+        copyFreqButton.setTooltip (canCopy ? juce::String::fromUTF8 ("Frequenz des Sidechain-Quell-Bands auf dieses Band Ã¼" "bernehmen")
+                                           : juce::String ("Nur mit Sidechain: im Vergleich mit der rechten Maustaste von einem Band auf dieses ziehen"));
+
+        if (text != sidechainText)
+        {
+            sidechainText = text;
+            repaint();
+        }
+    }
+
+    void resized() override
+    {
+        auto area = getLocalBounds();
+        const int top = 40;
+        closeButton.setBounds (area.getRight() - 34, 8, 24, 22);
+
+        auto left = juce::Rectangle<int> (14, top, 150, area.getHeight() - top - 10);
+        typeBox.setBounds (left.removeFromTop (26));
+        left.removeFromTop (6);
+        openButton.setBounds (left.removeFromTop (26));
+        left.removeFromTop (6);
+        copyFreqButton.setBounds (left.removeFromTop (26));
+
+        // Filter: Freq, Gain, Q gross, Order kleiner; Dynamik: Thresh, Range gross, Attack, Release kleiner
+        const int split = 640;
+        const int cy = top + 82;
+        auto place = [cy] (Knob& k, int cx, int size)
+        {
+            auto cell = juce::Rectangle<int> (size, size + 16 + 20).withCentre ({ cx, cy + (110 - size) / 3 });
+            k.label.setBounds (cell.removeFromTop (16));
+            k.slider.setTextBoxStyle (juce::Slider::TextBoxBelow, false, size + 10, 20);
+            k.slider.setBounds (cell);
+        };
+
+        place (freq,  240, 100);
+        place (gain,  350, 100);
+        place (q,     460, 100);
+        place (slope, 565, 80);
+
+        place (thresh,  split + 70,  100);
+        place (range,   split + 180, 100);
+        place (attack,  split + 280, 80);
+        place (release, split + 370, 80);
+
+        spectralButton.setBounds (area.getRight() - 34 - 8 - 100, 8, 100, 22);
+        dividerX = split;
+    }
+
+    void paint (juce::Graphics& g) override
+    {
+        if (processor == nullptr)
+            return;
+
+        auto* r = row.getComponent();
+        const auto accent = r != nullptr ? r->getAccent() : Theme::accent;
+        Theme::drawPanel (g, getLocalBounds(), accent, {});
+
+        // Titel: Instanz > EQ > Band
+        auto title = juce::Rectangle<int> (14, 8, getWidth() - 200, 24);
+        g.setColour (accent);
+        g.fillRect (title.removeFromLeft (3).reduced (0, 2));
+        title.removeFromLeft (10);
+
+        auto part = [&g, &title] (const juce::String& text, juce::Colour c, float size)
+        {
+            const juce::FontOptions f (size, juce::Font::bold);
+            g.setFont (f);
+            g.setColour (c);
+            const int w = (int) std::ceil (juce::GlyphArrangement::getStringWidth (f, text)) + 2;
+            g.drawText (text, title.removeFromLeft (w), juce::Justification::centredLeft);
+        };
+
+        const auto sep = juce::String::fromUTF8 ("  \xe2\x80\xba  ");
+        part (InstanceRegistry::get().getDisplayName (*processor), Theme::text, 15.0f);
+        if (processor->getNumStages() > 1)
+        {
+            part (sep, Theme::textDim, 13.0f);
+            part (stageName (stage), stageColour (stage), 13.5f);
+        }
+        part (sep, Theme::textDim, 13.0f);
+        part (slotName (slot) == "B" + juce::String (slot + 1) ? "Band " + juce::String (slot + 1) : slotName (slot), stageColour (stage), 15.0f);
+
+        g.setColour (Theme::textDim);
+        g.setFont (juce::FontOptions (10.5f, juce::Font::bold));
+        g.drawText ("FILTER", 190, 40, 100, 14, juce::Justification::centredLeft);
+
+        if (! isCutSlot (slot))
+        {
+            g.drawText ("DYNAMIK", dividerX + 20, 40, 100, 14, juce::Justification::centredLeft);
+            g.setColour (Theme::panelBorder);
+            g.drawVerticalLine (dividerX, 40.0f, (float) getHeight() - 12.0f);
+        }
+
+        if (sidechainText.isNotEmpty())
+        {
+            g.setColour (sidechainColour);
+            g.setFont (juce::FontOptions (11.5f));
+            g.drawFittedText (sidechainText, juce::Rectangle<int> (14, copyFreqButton.getBottom() + 6, 160, 34), juce::Justification::topLeft, 2);
+        }
+    }
+
+    void copySourceFreq()
+    {
+        if (processor == nullptr || isCutSlot (slot))
+            return;
+
+        if (const auto link = processor->getSidechainLink (stage, slot))
+        {
+            if (auto* src = InstanceRegistry::get().findByUid (link->sourceUid);
+                src != nullptr && link->sourceStage < src->getNumStages())
+            {
+                if (auto* p = bandParam (*processor, stage, slot, "freq"))
+                {
+                    p->beginChangeGesture();
+                    setParam (p, src->getBandSettings (link->sourceStage, link->sourceBand).freq);
+                    p->endChangeGesture();
+                }
+            }
+        }
+    }
+
+    juce::TextButton copyFreqButton;   // "Freq. der Quelle" (oeffentlich fuer die Tests)
+
+private:
+    struct Knob
+    {
+        juce::Slider slider;
+        juce::Label label;
+        std::unique_ptr<juce::SliderParameterAttachment> att;
+    };
+
+    InstanceOverview& overview;
+    juce::Component::SafePointer<Row> row;
+    EQAudioProcessor* processor = nullptr;
+    int stage = 0, slot = 0;
+    bool syncing = false;
+    int dividerX = 640;
+    juce::String sidechainText;
+
+    Knob freq, gain, q, slope, thresh, range, attack, release;
+    juce::ComboBox typeBox;
+    juce::TextButton spectralButton, openButton, closeButton;
+    std::unique_ptr<juce::ButtonParameterAttachment> spectralAtt;
+};
+
+void InstanceOverview::rowDeleted (Row& r)
+{
+    if (editPanel != nullptr && editPanel->getRow() == &r)
+        editPanel->detach();
+}
+
+void InstanceOverview::bandSelectionChanged (Row& changed)
+{
+    if (editPanel == nullptr)
+        return;
+
+    if (changed.getSelectedStage() >= 0)
+    {
+        // Nur ein Band gleichzeitig: Auswahl in den anderen Zeilen aufheben
+        for (auto& r : rows)
+            if (r.get() != &changed && r->getSelectedStage() >= 0)
+                r->selectBand (-1, -1);
+
+        editPanel->attach (changed, changed.getProcessor(), changed.getSelectedStage(), changed.getSelectedSlot());
+    }
+    else if (editPanel->getRow() == &changed)
+    {
+        editPanel->detach();
+    }
+
+    resized();
+    repaint();
+}
+
+//==============================================================================
 InstanceOverview::InstanceOverview (EQAudioProcessor& ownProcessor)
     : own (ownProcessor)
 {
@@ -1903,6 +2238,9 @@ InstanceOverview::InstanceOverview (EQAudioProcessor& ownProcessor)
     masterRta = std::make_unique<MasterRta> (*this);
     addAndMakeVisible (*masterRta);
 
+    editPanel = std::make_unique<EditPanel> (*this);
+    addChildComponent (*editPanel);
+
     linkLayer = std::make_unique<LinkLayer> (*this);
     rowHolder.addAndMakeVisible (*linkLayer);
 
@@ -1918,6 +2256,7 @@ InstanceOverview::~InstanceOverview()
 {
     InstanceRegistry::get().removeListener (this);
     InstanceRegistry::get().removeChangeListener (this);
+    editPanel->detach();
     rows.clear();
     linkLayer.reset();
     masterRta.reset();
@@ -1934,6 +2273,7 @@ void InstanceOverview::visibilityChanged()
     else
     {
         stopTimer();
+        editPanel->detach();
         rows.clear();
     }
 }
@@ -1990,6 +2330,11 @@ void InstanceOverview::timerCallback()
     for (auto& r : rows)
         r->update (fft);
 
+    if (editPanel->getRow() != nullptr)
+        editPanel->update();
+    else if (editPanel->isVisible())
+        resized();   // Zeile mit dem ausgewaehlten Band ist weggefallen
+
     linkLayer->repaint();
 
     if (masterRta->isVisible())
@@ -2018,6 +2363,16 @@ void InstanceOverview::resized()
     {
         area.removeFromTop (4);
         masterRta->setBounds (area.removeFromTop (masterHeight));
+    }
+
+    // Feld mit den Reglern des ausgewaehlten Bands unten
+    const bool showEdit = editPanel->getRow() != nullptr;
+    editPanel->setVisible (showEdit);
+
+    if (showEdit)
+    {
+        editPanel->setBounds (area.removeFromBottom (editPanelHeight));
+        area.removeFromBottom (6);
     }
 
     area.removeFromTop (headerHeight - 28);
@@ -2054,7 +2409,7 @@ void InstanceOverview::layoutRows()
 
 void InstanceOverview::paint (juce::Graphics& g)
 {
-    g.fillAll (getLookAndFeel().findColour (juce::ResizableWindow::backgroundColourId));
+    g.fillAll (Theme::background);
 
     // Frequenzbeschriftung ueber den Spektren (gleiche Achse fuer alle Zeilen)
     const auto vp = viewport.getBounds();

@@ -298,6 +298,54 @@ public:
             expectWithinAbsoluteError (measureGainDb (proc, 100.0f), 0.0f, 0.5f);
         }
 
+        beginTest ("Jedes Band kann Low Cut (Hochpass) oder High Cut (Tiefpass) sein");
+        {
+            auto procOwner = std::make_unique<EQAudioProcessor>();   // auf dem Heap (Stack unter Windows nur 1 MB)
+            auto& proc = *procOwner;
+            setParam (proc, paramId (highCutSlot, "on"), 0.0f);
+
+            // Band 1: Peak mit schmalem Q und +12 dB -> Low Cut. Q wird auf "flach" zurueckgesetzt,
+            // Gain und Dynamik wirken bei Cuts nicht.
+            setParam (proc, paramId (0, "freq"), 1000.0f);
+            setParam (proc, paramId (0, "q"), 5.0f);
+            setParam (proc, paramId (0, "gain"), 12.0f);
+            setParam (proc, paramId (0, "range"), -12.0f);
+            proc.setBandType (0, 0, typeLowCut);
+
+            auto s = proc.getBandSettings (0, 0);
+            expectEquals (s.type, (int) typeLowCut);
+            expectWithinAbsoluteError (s.q, flatCutQ, 0.01f);
+            expect (! hasDynamics (s));
+            expectLessThan (measureGainDb (proc, 50.0f), -20.0f);
+            expectWithinAbsoluteError (measureGainDb (proc, 10000.0f), 0.0f, 0.5f);
+
+            // Band 2: High Cut 2 kHz, 24 dB/oct
+            setParam (proc, paramId (1, "freq"), 2000.0f);
+            setParam (proc, paramId (1, "slope"), 3.0f);
+            proc.setBandType (0, 1, typeHighCut);
+            expectLessThan (measureGainDb (proc, 15000.0f), -40.0f);
+
+            // Low Cut -> High Cut: Resonanz bleibt (beides Cuts); Cut -> Peak: Q wieder 1
+            setParam (proc, paramId (0, "q"), 2.0f);
+            proc.setBandType (0, 0, typeHighCut);
+            expectWithinAbsoluteError (proc.getBandSettings (0, 0).q, 2.0f, 0.01f);
+            proc.setBandType (0, 0, typePeak);
+            expectWithinAbsoluteError (proc.getBandSettings (0, 0).q, 1.0f, 0.01f);
+            expectWithinAbsoluteError (measureGainDb (proc, 1000.0f), 12.0f, 0.5f);   // Gain wirkt wieder
+
+            // Speichern/Laden behaelt den Typ
+            juce::MemoryBlock state;
+            proc.getStateInformation (state);
+            auto loadedOwner = std::make_unique<EQAudioProcessor>();
+            loadedOwner->setStateInformation (state.getData(), (int) state.getSize());
+            expectEquals (loadedOwner->getBandSettings (0, 1).type, (int) typeHighCut);
+
+            // Range-Modus: normale Baender sind Bereiche, der Cut-Typ wirkt dort nicht
+            proc.setRangeMode (0, true);
+            setParam (proc, paramId (0, "gain"), 0.0f);
+            expectWithinAbsoluteError (measureGainDb (proc, 15000.0f), 0.0f, 0.5f);
+        }
+
         beginTest ("Standard: 3 Baender, Low Cut und High Cut vorhanden");
         {
             auto procOwner = std::make_unique<EQAudioProcessor>();   // auf dem Heap (Stack unter Windows nur 1 MB)
@@ -609,16 +657,24 @@ public:
             auto m = proc.getBandMod (0, 0);
             expectEquals (m.lfo[(size_t) modFreq], 0);
             expectEquals (m.lfo[(size_t) modGain], 2);
-            expectWithinAbsoluteError (m.depth[(size_t) modGain], 0.25f, 0.001f);   // Starttiefe +25 %
+            expectWithinAbsoluteError (m.depth[(size_t) modGain], 0.5f, 0.001f);   // +-50 % bei Amount 100 %
             expect (m.uses (0) && m.uses (2) && ! m.uses (1));
             expect (! m.isAssigned (modQ));
 
-            // Tiefe bleibt beim Wechsel des LFOs erhalten
-            setParam (proc, modDepthId (0, 0, modGain), -60.0f);
+            // Wechsel des LFOs; die Staerke kommt vom Amount des LFOs
             proc.assignLfo (0, 0, modGain, 1);
             m = proc.getBandMod (0, 0);
             expectEquals (m.lfo[(size_t) modGain], 1);
-            expectWithinAbsoluteError (m.depth[(size_t) modGain], -0.6f, 0.001f);
+            setParam (proc, lfoParamId (1, "amount"), -40.0f);
+            m = proc.getBandMod (0, 0);
+            expectWithinAbsoluteError (m.depth[(size_t) modGain], -0.2f, 0.001f);   // 50 % * -40 %
+            expectWithinAbsoluteError (m.depth[(size_t) modFreq], 0.5f, 0.001f);    // LFO 1 unberuehrt
+
+            // Amount 0 = LFO aus: zugewiesen, bewegt aber nichts
+            setParam (proc, lfoParamId (1, "amount"), 0.0f);
+            m = proc.getBandMod (0, 0);
+            expect (m.isAssigned (modGain) && ! m.modulates (modGain));
+            expect (! proc.isLfoUsed (1));
 
             // Tiefe 0: bleibt zugewiesen (Knopf sichtbar), moduliert aber nicht
             setParam (proc, modDepthId (0, 0, modGain), 0.0f);
@@ -1464,19 +1520,27 @@ public:
                 expectWithinAbsoluteError (bass->getBandSettings (0, bassBand).freq, 240.0f, 8.0f);
                 expectWithinAbsoluteError (bass->getBandSettings (0, bassBand).gain, 0.0f, 0.5f);
 
-                // Band ist ausgewaehlt: zwei Regler (Frequenz, Q) sichtbar und mit der Instanz verbunden
-                bassRow = rowOf (*bass);
-                std::vector<juce::Component*> knobs;
-                findComponents (*bassRow, [] (juce::Component& c) { return dynamic_cast<juce::Slider*> (&c) != nullptr && c.isVisible(); }, knobs);
-                expectEquals ((int) knobs.size(), 2);
+                // Band ist ausgewaehlt: unten erscheint das Feld mit allen Reglern des Bands
+                // (Freq, Gain, Q, Order, Thresh, Range, Attack, Release), verbunden mit der Instanz
+                std::vector<juce::Component*> editors;
+                findComponents (overview, [] (juce::Component& c) { return c.getComponentID() == "overviewEditor" && c.isVisible(); }, editors);
+                expectEquals ((int) editors.size(), 1);
 
-                if (knobs.size() == 2)
+                std::vector<juce::Component*> knobs;
+                if (editors.size() == 1)
+                    findComponents (*editors[0], [] (juce::Component& c) { return dynamic_cast<juce::Slider*> (&c) != nullptr && c.isVisible(); }, knobs);
+                expectEquals ((int) knobs.size(), 8);
+
+                if (knobs.size() == 8)
                 {
                     std::sort (knobs.begin(), knobs.end(), [] (auto* a, auto* b) { return a->getX() < b->getX(); });
                     dynamic_cast<juce::Slider*> (knobs[0])->setValue (500.0, juce::sendNotificationSync);
                     expectWithinAbsoluteError (bass->getBandSettings (0, bassBand).freq, 500.0f, 1.0f);
-                    dynamic_cast<juce::Slider*> (knobs[1])->setValue (3.0, juce::sendNotificationSync);
+                    dynamic_cast<juce::Slider*> (knobs[1])->setValue (4.0, juce::sendNotificationSync);
+                    expectWithinAbsoluteError (bass->getBandSettings (0, bassBand).gain, 4.0f, 0.05f);
+                    dynamic_cast<juce::Slider*> (knobs[2])->setValue (3.0, juce::sendNotificationSync);
                     expectWithinAbsoluteError (bass->getBandSettings (0, bassBand).q, 3.0f, 0.02f);
+                    dynamic_cast<juce::Slider*> (knobs[1])->setValue (0.0, juce::sendNotificationSync);
                 }
 
                 // 2) Rechtsklick auf das Kick-Band und auf das Bass-Band ziehen = Sidechain (Kick -> Bass)
@@ -1506,7 +1570,7 @@ public:
                 // 3) Knopf "Frequenz der Quelle" uebernimmt 60 Hz vom Kick-Band
                 bassRow = rowOf (*bass);
                 std::vector<juce::Component*> buttons;
-                findComponents (*bassRow, [] (juce::Component& c)
+                findComponents (overview, [] (juce::Component& c)
                 {
                     auto* b = dynamic_cast<juce::TextButton*> (&c);
                     return b != nullptr && b->isVisible() && b->getButtonText().contains ("Quelle");
@@ -1585,7 +1649,7 @@ public:
                     for (auto* child : c.getChildren())
                     {
                         if (auto* s = dynamic_cast<juce::Slider*> (child); s != nullptr && s->isVisible()
-                                && s->getSliderStyle() == juce::Slider::LinearVertical)
+                                && s->getName() == "gain")
                             return s;
                         if (auto* found = findGain (*child))
                             return found;

@@ -2,10 +2,11 @@
 
 namespace
 {
-    constexpr int cutColumnWidth  = 112;   // Low Cut / High Cut
-    constexpr int bandColumnWidth = 124;   // normale Baender
-    constexpr int addColumnWidth  = 72;    // Knopf "+ Band"
-    constexpr int scrollBarSpace  = 10;
+    constexpr int analyzerTop = 72, analyzerHeight = 388;
+    constexpr int bandBarTop = 468, bandBarHeight = 32;
+
+    // Groessen der Regler (Feld inkl. Beschriftung oben und Wert unten)
+    constexpr int bigKnob = 124, midKnob = 106, smallKnob = 84;
 }
 
 EditorContent::EditorContent (EQAudioProcessor& p, int stageIndex)
@@ -13,34 +14,33 @@ EditorContent::EditorContent (EQAudioProcessor& p, int stageIndex)
 {
     addAndMakeVisible (analyzer);
     analyzer.onBandSelected = [this] (int band) { selectBand (band); };
-    analyzer.onBandsChanged = [this] { layoutBands(); };
+    analyzer.onBandsChanged = [this] { updateBands(); };
 
-    // Scrollbarer Bereich fuer die Baender
-    viewport.setViewedComponent (&strip, false);
-    viewport.setScrollBarsShown (false, true, false, false);
-    viewport.setScrollBarThickness (scrollBarSpace - 2);
-    addAndMakeVisible (viewport);
-    strip.onPaint = [this] (juce::Graphics& g)
-    {
-        for (int b = 0; b < maxBands; ++b)
-            if (usedState[(size_t) b])
-                paintColumn (g, b);
-    };
-    strip.addMouseListener (this, false);   // Klick auf eine freie Stelle einer Spalte
-
-    addButton.setButtonText ("+ Band");
-    addButton.setTooltip ("Neues Band hinzufuegen (oder Doppelklick in den Analyzer)");
-    addButton.onClick = [this] { addBandFromButton(); };
-    strip.addAndMakeVisible (addButton);
+    addAndMakeVisible (bandBar);
 
     for (int i = 0; i < numSlots; ++i)
         setupBand (i);
 
-    setupKnob (*this, outGain, outGainLabel, "Output");
+    // Sidechain-Quelle des Bands (gesetzt wird sie im Vergleich per Rechtsklick-Ziehen)
+    sidechainButton.onClick = [this] { showSidechainMenu(); };
+    addChildComponent (sidechainButton);
+
+    // Output oben rechts als Wertfeld: ziehen oder Mausrad, Doppelklick = 0 dB
+    outGain.setSliderStyle (juce::Slider::LinearBar);
+    outGain.setTextBoxStyle (juce::Slider::TextBoxBelow, false, 100, 26);
+    outGain.getProperties().set ("bipolar", true);
+    outGain.setColour (juce::Slider::trackColourId, Theme::accent);
+    outGain.setTooltip ("Ausgangspegel (Doppelklick = 0 dB)");
+    addAndMakeVisible (outGain);
     outGainAtt = std::make_unique<SliderAttachment> (audioProcessor.apvts, ParamIDs::outGain, outGain);
+    outGain.textFromValueFunction = [] (double v) { return "OUT  " + juce::String (v, 1) + " dB"; };
+    outGain.valueFromTextFunction = [] (const juce::String& t) { return t.retainCharacters ("-0123456789.").getDoubleValue(); };
+    outGain.setDoubleClickReturnValue (true, 0.0);
+    outGain.updateText();
 
     addAndMakeVisible (lfoPanel);
     lfoPanel.onModDrag = [this] (int lfo, const juce::MouseEvent& e, bool released) { handleModDrag (lfo, e, released); };
+    lfoPanel.onLfoShown = [this] { repaint (lfoArea); };
     addChildComponent (dragOverlay);
 
     rangeView = audioProcessor.isRangeMode (stage);
@@ -48,8 +48,8 @@ EditorContent::EditorContent (EQAudioProcessor& p, int stageIndex)
     analyzer.setSelectedBand (selectedBand);
 
     setSize (baseWidth, baseHeight);
-    layoutBands();
-    startTimerHz (30);   // fluessige Anzeige der LFO-Modulation an den Reglern
+    updateBands();
+    startTimerHz (30);   // fluessige Anzeige der LFO-Modulation und der Pegelanzeige
 }
 
 EditorContent::~EditorContent()
@@ -57,23 +57,30 @@ EditorContent::~EditorContent()
     stopTimer();
 }
 
+juce::String EditorContent::bandTitle (int slot) const
+{
+    if (slot == lowCutSlot)  return "Low Cut";
+    if (slot == highCutSlot) return "High Cut";
+    return (rangeView ? "Bereich " : "Band ") + juce::String (slot + 1);
+}
+
 void EditorContent::setupBand (int i)
 {
     auto& apvts = audioProcessor.apvts;
     auto& b = bands[(size_t) i];
     const bool cut = isCutSlot (i);
+    const auto colour = bandColour (i);
 
-    // Low Cut / High Cut liegen direkt in der Oberflaeche, die Baender im scrollbaren Bereich
-    juce::Component& parent = cut ? static_cast<juce::Component&> (*this) : strip;
+    b.onButton.setButtonText (bandTitle (i));
+    b.onButton.setColour (juce::ToggleButton::tickColourId, colour);
+    b.onButton.setColour (juce::ToggleButton::textColourId, colour);
+    b.onButton.getProperties().set ("fontSize", 17.0f);
+    b.onButton.setTooltip ("Band ein-/ausschalten");
+    addChildComponent (b.onButton);
 
-    b.onButton.setButtonText (i == lowCutSlot  ? "Low Cut"
-                            : i == highCutSlot ? "High Cut"
-                                               : "Band " + juce::String (i + 1));
-    parent.addAndMakeVisible (b.onButton);
-
-    setupKnob (parent, b.freq,  b.freqLabel,  "Freq");
-    setupKnob (parent, b.slope, b.slopeLabel, "Order");
-    setupKnob (parent, b.q,     b.qLabel,     cut ? "Reso" : "Q");
+    setupKnob (b.freq,  b.freqLabel,  "Freq", colour, false);
+    setupKnob (b.slope, b.slopeLabel, "Order", colour, false);
+    setupKnob (b.q,     b.qLabel,     cut ? "Reso" : "Q", colour, false);
 
     b.onAtt    = std::make_unique<ButtonAttachment> (apvts, paramId (stage, i, "on"),    b.onButton);
     b.slopeAtt = std::make_unique<SliderAttachment> (apvts, paramId (stage, i, "slope"), b.slope);
@@ -84,65 +91,53 @@ void EditorContent::setupBand (int i)
 
     if (! cut)
     {
-        b.removeButton.setButtonText (juce::String::fromUTF8 ("\xc3\x97"));   // Malzeichen
+        b.removeButton.setButtonText ("Entfernen");
         b.removeButton.setTooltip ("Band entfernen");
+        b.removeButton.setColour (juce::TextButton::textColourOffId, juce::Colour (0xffe08a8a));
         b.removeButton.onClick = [this, i] { analyzer.removeBand (i); };
-        strip.addAndMakeVisible (b.removeButton);
+        addChildComponent (b.removeButton);
 
-        // Typ: nur Peak und Shelves (Low/High Cut sind eigene Filter)
+        // Typ: Peak, Shelves, Low Cut (Hochpass) und High Cut (Tiefpass). Mausrad schaltet um.
         b.typeBox.onChange = [this, i]
         {
             if (syncingType)
                 return;
 
-            if (auto* param = audioProcessor.apvts.getParameter (paramId (stage, i, "type")))
-            {
-                param->beginChangeGesture();
-                param->setValueNotifyingHost (param->convertTo0to1 ((float) (bands[(size_t) i].typeBox.getSelectedId() - 1)));
-                param->endChangeGesture();
-            }
-
+            audioProcessor.setBandType (stage, i, bands[(size_t) i].typeBox.getSelectedId() - 1);
             updateBandEnablement (i);
         };
-        strip.addAndMakeVisible (b.typeBox);
+        b.typeBox.setTooltip ("Filtertyp");
+        enableWheelSelection (b.typeBox);
+        addChildComponent (b.typeBox);
         syncTypeBox (i);
 
         // Spectral-Modus: Dynamik pro Frequenz statt fuer das ganze Band
         b.spectralButton.setButtonText ("Spectral");
         b.spectralButton.setClickingTogglesState (true);
+        b.spectralButton.getProperties().set ("led", true);
         b.spectralButton.setTooltip ("Spectral: Nur die Frequenzen im Band, die den Threshold ueberschreiten, "
                                      "werden geregelt. Der Rest des Bands bleibt unberuehrt. "
                                      "Bringt ca. 43 ms Latenz (gleicht die DAW automatisch aus).");
-        b.spectralButton.setColour (juce::TextButton::buttonOnColourId, bandColour (i).withAlpha (0.75f));
-        b.spectralButton.setColour (juce::TextButton::textColourOnId, juce::Colours::black);
-        strip.addAndMakeVisible (b.spectralButton);
+        b.spectralButton.setColour (juce::TextButton::buttonOnColourId, juce::Colour (0xffb99bff));
+        addChildComponent (b.spectralButton);
         b.spectralAtt = std::make_unique<ButtonAttachment> (apvts, paramId (stage, i, "spectral"), b.spectralButton);
 
         // Range-Modus: weicher Uebergang (statt Typ-Auswahl)
         b.smoothButton.setButtonText ("Smooth");
         b.smoothButton.setClickingTogglesState (true);
+        b.smoothButton.getProperties().set ("led", true);
         b.smoothButton.setTooltip ("Smooth: weicher Uebergang zu den Nachbarbereichen (6 statt 24 dB/Oktave). "
                                    "Hilft, wenn benachbarte Bereiche sehr verschiedenen Gain haben.");
-        b.smoothButton.setColour (juce::TextButton::buttonOnColourId, bandColour (i).withAlpha (0.75f));
-        b.smoothButton.setColour (juce::TextButton::textColourOnId, juce::Colours::black);
-        strip.addChildComponent (b.smoothButton);
+        b.smoothButton.setColour (juce::TextButton::buttonOnColourId, colour);
+        addChildComponent (b.smoothButton);
         b.smoothAtt = std::make_unique<ButtonAttachment> (apvts, paramId (stage, i, "smooth"), b.smoothButton);
 
-        setupKnob (strip, b.gain,    b.gainLabel,    "Gain");
-        setupKnob (strip, b.thresh,  b.threshLabel,  "Thresh");
-        setupKnob (strip, b.range,   b.rangeLabel,   "Range");
-        setupKnob (strip, b.attack,  b.attackLabel,  "Att");
-        setupKnob (strip, b.release, b.releaseLabel, "Rel");
-
-        // Gain als schmaler, senkrechter Fader
-        b.gain.setSliderStyle (juce::Slider::LinearVertical);
-
-        // Attack/Release sind dem Threshold untergeordnet: kleiner und in gedaempfter Schrift
-        for (auto* l : { &b.attackLabel, &b.releaseLabel })
-        {
-            l->setFont (juce::FontOptions (11.0f));
-            l->setColour (juce::Label::textColourId, juce::Colours::white.withAlpha (0.6f));
-        }
+        setupKnob (b.gain,    b.gainLabel,    "Gain", colour, true);
+        b.gain.setName ("gain");   // fuer die automatischen Tests
+        setupKnob (b.thresh,  b.threshLabel,  "Thresh", Theme::dynamics, false);
+        setupKnob (b.range,   b.rangeLabel,   "Range", Theme::dynamics, true);
+        setupKnob (b.attack,  b.attackLabel,  "Attack", Theme::dynamics, false);
+        setupKnob (b.release, b.releaseLabel, "Release", Theme::dynamics, false);
 
         b.gainAtt    = std::make_unique<SliderAttachment> (apvts, paramId (stage, i, "gain"),    b.gain);
         b.threshAtt  = std::make_unique<SliderAttachment> (apvts, paramId (stage, i, "thresh"),  b.thresh);
@@ -156,11 +151,10 @@ void EditorContent::setupBand (int i)
         b.range.onValueChange = [this, i] { updateBandEnablement (i); };
     }
 
-    // Kurze Anzeige der Filterordnung, damit sie in den schmalen Textkasten passt
     b.slope.textFromValueFunction = [] (double v)
     {
         const int index = juce::jlimit (0, numSlopes - 1, juce::roundToInt (v));
-        return juce::String (6 * slopeOrders[(size_t) index]) + " dB";
+        return juce::String (6 * slopeOrders[(size_t) index]) + " dB/oct";
     };
     b.slope.updateText();
 
@@ -172,31 +166,31 @@ void EditorContent::setupBand (int i)
     b.slope.onValueChange = [this, i] { updateBandEnablement (i); };
     updateBandEnablement (i);
 
-    // LFO-Modulation: Ringe zeigen die Modulation an den Reglern, der kleine Knopf oben links
-    // stellt die Tiefe ein (erscheint, sobald ein LFO per Drag & Drop auf den Regler gelegt wird)
+    // LFO-Modulation: Ringe zeigen die Modulation an den Reglern (Zuweisung per Drag & Drop aus dem
+    // LFO-Feld, Staerke ueber den Amount des LFOs, Rechtsklick auf den Regler = entfernen)
     b.modRings = std::make_unique<ModRingOverlay> (audioProcessor, stage, i);
     b.modRings->sliders = { &b.freq, cut ? nullptr : &b.gain, &b.q, cut ? nullptr : &b.thresh, cut ? nullptr : &b.range };
-    parent.addAndMakeVisible (*b.modRings);
+    addChildComponent (*b.modRings);
 
-    static const char* targetNames[] { "Freq", "Gain", "Q", "Thresh", "Range" };
+    // Rechtsklick auf einen Regler (Menue fuer die LFO-Modulation)
+    for (auto* s : { &b.freq, &b.gain, &b.q, &b.thresh, &b.range })
+        s->addMouseListener (this, true);
+}
 
-    for (int t = 0; t < numModTargets; ++t)
-    {
-        if (! slotHasModTarget (i, t))
-            continue;
+void EditorContent::setupKnob (juce::Slider& slider, juce::Label& label, const juce::String& labelText, juce::Colour colour, bool bipolar)
+{
+    slider.setSliderStyle (juce::Slider::RotaryHorizontalVerticalDrag);
+    slider.setColour (juce::Slider::rotarySliderFillColourId, colour);
+    slider.getProperties().set ("bipolar", bipolar);
+    slider.setTextBoxStyle (juce::Slider::TextBoxBelow, false, 100, 20);
+    addChildComponent (slider);
 
-        const juce::String name = cut && t == modQ ? juce::String ("Reso") : juce::String (targetNames[t]);
-        auto knob = std::make_unique<ModDepthKnob> (audioProcessor, stage, i, t, name);
-        knob->setPopupDisplayEnabled (true, false, this);
-        parent.addChildComponent (*knob);
-        b.depthKnobs[(size_t) t] = std::move (knob);
-    }
-
-    for (juce::Component* c : std::initializer_list<juce::Component*> {
-             &b.onButton, &b.spectralButton, &b.smoothButton, &b.typeBox, &b.freq, &b.slope, &b.gain, &b.q, &b.thresh, &b.range,
-             &b.attack, &b.release, &b.freqLabel, &b.slopeLabel, &b.gainLabel, &b.qLabel, &b.threshLabel, &b.rangeLabel,
-             &b.attackLabel, &b.releaseLabel })
-        registerForSelection (*c, i);
+    label.setText (labelText.toUpperCase(), juce::dontSendNotification);
+    label.setJustificationType (juce::Justification::centred);
+    label.setFont (juce::FontOptions (11.5f, juce::Font::bold));
+    label.setColour (juce::Label::textColourId, Theme::textDim);
+    label.setInterceptsMouseClicks (false, false);
+    addChildComponent (label);
 }
 
 juce::Slider* EditorContent::getModTargetSlider (int slot, int target)
@@ -221,59 +215,66 @@ juce::Slider* EditorContent::getModTargetSlider (int slot, int target)
     }
 }
 
-void EditorContent::positionDepthKnobs (int slot)
+bool EditorContent::showModMenu (const juce::MouseEvent& e)
 {
-    auto& b = bands[(size_t) slot];
+    // Welcher Regler wurde angeklickt (auch Textkasten des Reglers)? Sichtbar ist nur das ausgewaehlte Band.
+    const int slot = selectedBand;
 
     for (int t = 0; t < numModTargets; ++t)
     {
-        auto* knob = b.depthKnobs[(size_t) t].get();
         auto* s = getModTargetSlider (slot, t);
 
-        if (knob == nullptr || s == nullptr)
+        if (s == nullptr || (e.eventComponent != s && ! s->isParentOf (e.eventComponent)))
             continue;
 
-        // Oben links am Regler (Drehregler: am Kreis, Fader: neben der Schiene)
-        const auto r = s->getBounds();
-        const int x = s->isRotary() ? r.getX() + 2 : r.getCentreX() - ModDepthKnob::size - 6;
-        knob->setBounds (x, r.getY(), ModDepthKnob::size, ModDepthKnob::size);
-        knob->toFront (false);
-    }
-}
+        const auto mod = audioProcessor.getBandMod (stage, slot);
+        const int lfo = mod.lfo[(size_t) t];
 
-void EditorContent::refreshDepthKnobs (int slot)
-{
-    const bool used = isCutSlot (slot) || usedState[(size_t) slot];
+        if (lfo < 0)
+            return false;
 
-    for (int t = 0; t < numModTargets; ++t)
-        if (auto* knob = bands[(size_t) slot].depthKnobs[(size_t) t].get())
+        static const char* names[] { "Freq", "Gain", "Q", "Thresh", "Range" };
+        const juce::String name = isCutSlot (slot) && t == modQ ? juce::String ("Reso") : juce::String (names[t]);
+
+        juce::PopupMenu menu;
+        menu.addSectionHeader (lfoName (lfo) + " > " + name);
+        menu.addItem (1, "Modulation entfernen");
+        menu.addSeparator();
+
+        for (int l = 0; l < numLfos; ++l)
+            menu.addItem (10 + l, "Auf " + lfoName (l) + " umstellen", l != lfo, l == lfo);
+
+        juce::Component::SafePointer<EditorContent> safe (this);
+        menu.showMenuAsync (juce::PopupMenu::Options().withTargetComponent (s), [safe, slot, t] (int result)
         {
-            auto* s = getModTargetSlider (slot, t);
-            knob->refresh (used && s != nullptr && s->isVisible());
-        }
+            if (safe == nullptr || result == 0)
+                return;
+
+            if (result == 1)
+                safe->audioProcessor.removeLfo (safe->stage, slot, t);
+            else if (result >= 10)
+                safe->audioProcessor.assignLfo (safe->stage, slot, t, result - 10);
+        });
+
+        return true;
+    }
+
+    return false;
 }
 
 EditorContent::ModTargetHit EditorContent::findModTarget (juce::Point<int> pos)
 {
-    const bool inStrip = viewport.getBounds().contains (pos);
+    const int slot = selectedBand;
 
-    for (int slot = 0; slot < numSlots; ++slot)
+    for (int t = 0; t < numModTargets; ++t)
     {
-        const bool cut = isCutSlot (slot);
+        auto* s = getModTargetSlider (slot, t);
 
-        if (! cut && (! usedState[(size_t) slot] || ! inStrip))
+        if (s == nullptr || ! s->isShowing())
             continue;
 
-        for (int t = 0; t < numModTargets; ++t)
-        {
-            auto* s = getModTargetSlider (slot, t);
-
-            if (s == nullptr || ! s->isShowing())
-                continue;
-
-            if (getLocalArea (s, s->getLocalBounds()).contains (pos))
-                return { slot, t, s };
-        }
+        if (s->getBounds().contains (pos))
+            return { slot, t, s };
     }
 
     return {};
@@ -289,20 +290,9 @@ void EditorContent::handleModDrag (int lfo, const juce::MouseEvent& e, bool rele
         dragOverlay.setVisible (false);
 
         if (hit.slot >= 0)
-        {
             audioProcessor.assignLfo (stage, hit.slot, hit.target, lfo);
-            selectBand (hit.slot);
-            refreshDepthKnobs (hit.slot);
-        }
 
         return;
-    }
-
-    // Am Rand des Bandbereichs weiterscrollen
-    if (viewport.getBounds().expanded (0, 40).contains (pos))
-    {
-        const auto vp = pos - viewport.getPosition();
-        viewport.autoScroll (vp.x, vp.y, 30, 10);
     }
 
     dragOverlay.lfo = lfo;
@@ -328,66 +318,46 @@ void EditorContent::DragOverlay::paint (juce::Graphics& g)
     auto& o = owner;
 
     // Alle moeglichen Ziele dezent markieren, das Ziel unter der Maus deutlich
-    g.saveState();
-    for (int slot = 0; slot < numSlots; ++slot)
+    for (int t = 0; t < numModTargets; ++t)
     {
-        if (! isCutSlot (slot) && ! o.usedState[(size_t) slot])
+        auto* s = o.getModTargetSlider (o.selectedBand, t);
+
+        if (s == nullptr || ! s->isShowing())
             continue;
 
-        for (int t = 0; t < numModTargets; ++t)
-        {
-            auto* s = o.getModTargetSlider (slot, t);
-
-            if (s == nullptr || ! s->isShowing())
-                continue;
-
-            auto area = o.getLocalArea (s, s->getLocalBounds());
-
-            if (! isCutSlot (slot))
-                area = area.getIntersection (o.viewport.getBounds());
-
-            if (area.isEmpty())
-                continue;
-
-            const bool isHit = slot == hit.slot && t == hit.target;
-            g.setColour (colour.withAlpha (isHit ? 0.22f : 0.06f));
-            g.fillRoundedRectangle (area.toFloat().reduced (1.0f), 6.0f);
-            g.setColour (colour.withAlpha (isHit ? 1.0f : 0.35f));
-            g.drawRoundedRectangle (area.toFloat().reduced (1.0f), 6.0f, isHit ? 2.0f : 1.0f);
-        }
+        const auto area = s->getBounds().toFloat().reduced (1.0f);
+        const bool isHit = o.selectedBand == hit.slot && t == hit.target;
+        g.setColour (colour.withAlpha (isHit ? 0.22f : 0.06f));
+        g.fillRect (area);
+        g.setColour (colour.withAlpha (isHit ? 1.0f : 0.35f));
+        g.drawRect (area, isHit ? 2.0f : 1.0f);
     }
-    g.restoreState();
 
-    // Am Mauszeiger: Kreis in LFO-Farbe mit Nummer
+    // Am Mauszeiger: Kaestchen in LFO-Farbe mit Nummer
     const auto m = mouse.toFloat();
+    const auto box = juce::Rectangle<float> (m.x - 9.0f, m.y - 9.0f, 18.0f, 18.0f);
     g.setColour (colour);
-    g.fillEllipse (m.x - 9.0f, m.y - 9.0f, 18.0f, 18.0f);
+    g.fillRect (box);
     g.setColour (juce::Colours::black);
     g.setFont (juce::FontOptions (11.0f, juce::Font::bold));
-    g.drawText (juce::String (lfo + 1), juce::Rectangle<float> (m.x - 9.0f, m.y - 9.0f, 18.0f, 18.0f), juce::Justification::centred);
+    g.drawText (juce::String (lfo + 1), box, juce::Justification::centred);
 }
 
 void EditorContent::syncTypeBox (int band)
 {
     // Auswahlliste an den Parameter anpassen (Preset, Automation, Rechtsklick-Menue im Analyzer).
-    // Ein Band kann nur noch aus alten Projekten ein Cut-Filter sein, dann steht dieser Typ zusaetzlich da.
+    // Jedes Band kann Peak, Shelf, Low Cut (Hochpass) oder High Cut (Tiefpass) sein.
     auto& box = bands[(size_t) band].typeBox;
     const int type = audioProcessor.getBandSettings (stage, band).type;
-    const bool needsCutItem = isCutType (type);
 
     juce::ScopedValueSetter<bool> svs (syncingType, true);
 
-    if (box.getNumItems() == 0 || (box.getNumItems() > 3) != needsCutItem
-        || (needsCutItem && box.getItemId (3) != type + 1))
+    if (box.getNumItems() == 0)
     {
         const auto names = bandTypeNames();
-        box.clear (juce::dontSendNotification);
 
-        for (int t : { (int) typePeak, (int) typeLowShelf, (int) typeHighShelf })
+        for (int t = 0; t < (int) numTypes; ++t)
             box.addItem (names[t], t + 1);
-
-        if (needsCutItem)
-            box.addItem (names[type], type + 1);
     }
 
     if (box.getSelectedId() != type + 1)
@@ -397,36 +367,11 @@ void EditorContent::syncTypeBox (int band)
     }
 }
 
-void EditorContent::registerForSelection (juce::Component& c, int band)
-{
-    c.getProperties().set ("band", band);
-    c.addMouseListener (this, true);
-}
-
 void EditorContent::mouseDown (const juce::MouseEvent& e)
 {
-    // Bedienelement eines Bands (auch verschachtelte Teile wie der Textkasten eines Reglers)
-    for (auto* c = e.eventComponent; c != nullptr && c != this; c = c->getParentComponent())
-    {
-        if (c->getProperties().contains ("band"))
-        {
-            selectBand ((int) c->getProperties()["band"]);
-            return;
-        }
-    }
-
-    // Klick auf eine freie Stelle einer Band-Spalte (Baender im scrollbaren Bereich, Cuts direkt hier)
-    const bool inStrip = (e.eventComponent == &strip);
-    const auto pos = e.getEventRelativeTo (inStrip ? static_cast<juce::Component*> (&strip) : this).getPosition();
-
-    for (int b = 0; b < numSlots; ++b)
-    {
-        if (isCutSlot (b) == inStrip || (! isCutSlot (b) && ! usedState[(size_t) b]))
-            continue;
-
-        if (columnBounds[(size_t) b].contains (pos))
-            selectBand (b);
-    }
+    // Rechtsklick auf einen Regler mit LFO: Menue zum Entfernen / Umstellen
+    if (e.mods.isPopupMenu())
+        showModMenu (e);
 }
 
 void EditorContent::selectBand (int band)
@@ -434,26 +379,26 @@ void EditorContent::selectBand (int band)
     if (! audioProcessor.isBandUsed (stage, band))
         return;
 
-    // Band im scrollbaren Bereich sichtbar machen
-    if (! isCutSlot (band))
-    {
-        const auto col = columnBounds[(size_t) band];
-        const int viewX = viewport.getViewPositionX();
-        const int viewW = viewport.getViewWidth();
-
-        if (col.getX() < viewX)
-            viewport.setViewPosition (col.getX(), 0);
-        else if (col.getRight() > viewX + viewW)
-            viewport.setViewPosition (col.getRight() - viewW, 0);
-    }
-
-    if (band == selectedBand)
+    if (band == selectedBand && bands[(size_t) band].onButton.isVisible())
         return;
 
     selectedBand = band;
     analyzer.setSelectedBand (band);   // ruft onBandSelected erneut auf, endet aber oben
-    repaint();
-    strip.repaint();
+    updatePanel();
+    bandBar.repaint();
+}
+
+void EditorContent::toggleBandOn (int slot)
+{
+    if (auto* param = audioProcessor.apvts.getParameter (paramId (stage, slot, "on")))
+    {
+        param->beginChangeGesture();
+        param->setValueNotifyingHost (param->getValue() > 0.5f ? 0.0f : 1.0f);
+        param->endChangeGesture();
+    }
+
+    bandBar.repaint();
+    analyzer.repaint();
 }
 
 void EditorContent::timerCallback()
@@ -472,23 +417,19 @@ void EditorContent::timerCallback()
     }
 
     if (changed || (rangeView && computeColumnOrder() != columnOrder))
-        layoutBands();
+        updateBands();
 
-    for (int b = 0; b < maxBands; ++b)
-        if (usedState[(size_t) b])
-            syncTypeBox (b);
+    if (! isCutSlot (selectedBand))
+        syncTypeBox (selectedBand);
 
     if (rangeView)
         updateRangeEdges();
 
-    for (int b = 0; b < numSlots; ++b)
-    {
-        if (! isCutSlot (b) && ! usedState[(size_t) b])
-            continue;
+    bands[(size_t) selectedBand].modRings->refresh();
+    updateSidechainButton();
 
-        refreshDepthKnobs (b);
-        bands[(size_t) b].modRings->refresh();
-    }
+    bandBar.repaint();
+    repaint (meterArea.expanded (4, 24));
 }
 
 std::array<int, maxBands> EditorContent::computeColumnOrder() const
@@ -524,22 +465,10 @@ void EditorContent::applyMode()
     for (int b = 0; b < maxBands; ++b)
     {
         auto& ui = bands[(size_t) b];
-        const bool used = usedState[(size_t) b];
-
-        ui.typeBox.setVisible (used && ! rangeView);
-        ui.smoothButton.setVisible (used && rangeView);
-
-        for (juce::Component* c : std::initializer_list<juce::Component*> { &ui.slope, &ui.slopeLabel, &ui.q, &ui.qLabel })
-            c->setVisible (used && ! rangeView);
-
-        ui.onButton.setButtonText ((rangeView ? "Bereich " : "Band ") + juce::String (b + 1));
-        ui.freqLabel.setText (rangeView ? "Ab" : "Freq", juce::dontSendNotification);
+        ui.onButton.setButtonText (bandTitle (b));
+        ui.freqLabel.setText (rangeView ? "AB" : "FREQ", juce::dontSendNotification);
         ui.freq.setEnabled (true);
     }
-
-    addButton.setButtonText (rangeView ? "+ Bereich" : "+ Band");
-    addButton.setTooltip (rangeView ? "Bereich teilen: neuer Bereich in der Mitte des breitesten (oder Doppelklick in den Analyzer)"
-                                    : "Neues Band hinzufuegen (oder Doppelklick in den Analyzer)");
 
     if (rangeView)
         updateRangeEdges();
@@ -555,7 +484,7 @@ void EditorContent::updateRangeEdges()
         // Der unterste Bereich reicht bis ganz unten, seine Grenze wirkt nicht
         const bool lowest = settings[(size_t) b].on && settings[(size_t) b].rangeLo <= 0.0f;
         bands[(size_t) b].freq.setEnabled (! lowest);
-        bands[(size_t) b].freqLabel.setText (lowest ? "ab 20 Hz" : "Ab", juce::dontSendNotification);
+        bands[(size_t) b].freqLabel.setText (lowest ? "AB 20 HZ" : "AB", juce::dontSendNotification);
     }
 }
 
@@ -609,248 +538,477 @@ void EditorContent::updateBandEnablement (int band)
 
     // Bei Cut-Filtern steuert der Q-Regler die Resonanz an der Grenzfrequenz.
     // Ein Cut mit 6 dB/oct (1. Ordnung) kann keine Resonanz haben.
-    b.qLabel.setText (cut ? "Reso" : "Q", juce::dontSendNotification);
+    b.qLabel.setText (cut ? "RESO" : "Q", juce::dontSendNotification);
     b.q.setEnabled (! (cut && slopeOrders[(size_t) slope] == 1));
 
-    repaint();
-    strip.repaint();
+    if (band == selectedBand)
+        repaint (dynamicsArea);
 }
 
-void EditorContent::setupKnob (juce::Component& parent, juce::Slider& slider, juce::Label& label, const juce::String& labelText)
+//==============================================================================
+void EditorContent::updateSidechainButton()
 {
-    slider.setSliderStyle (juce::Slider::RotaryHorizontalVerticalDrag);
-    slider.setTextBoxStyle (juce::Slider::TextBoxBelow, false, 80, 18);
-    parent.addAndMakeVisible (slider);
+    juce::String text;
+    const int slot = selectedBand;
 
-    label.setText (labelText, juce::dontSendNotification);
-    label.setJustificationType (juce::Justification::centred);
-    parent.addAndMakeVisible (label);
+    if (! isCutSlot (slot))
+    {
+        if (const auto link = audioProcessor.getSidechainLink (stage, slot))
+        {
+            text = "Sidechain:  ";
+
+            if (auto* src = InstanceRegistry::get().findByUid (link->sourceUid))
+            {
+                text << InstanceRegistry::get().getDisplayName (*src) << juce::String::fromUTF8 (" \xc2\xb7 ");
+
+                if (src->getNumStages() > 1)
+                    text << "EQ " << (link->sourceStage + 1) << juce::String::fromUTF8 (" \xc2\xb7 ");
+
+                text << "Band " << (link->sourceBand + 1);
+            }
+            else
+            {
+                text << "Quelle nicht gefunden";
+            }
+        }
+        else
+        {
+            text = "Sidechain: keine";
+        }
+    }
+
+    if (text != sidechainText)
+    {
+        sidechainText = text;
+        sidechainButton.setButtonText (text);
+        const bool linked = text.isNotEmpty() && ! text.endsWith ("keine");
+        sidechainButton.setColour (juce::TextButton::textColourOffId, linked ? Theme::dynamics : Theme::textDim);
+        sidechainButton.setTooltip (linked ? "Klick: Sidechain trennen"
+                                           : "Sidechain verbinden: im Vergleich mit der rechten Maustaste vom Quell-Band auf dieses Band ziehen");
+    }
 }
 
-void EditorContent::paintColumn (juce::Graphics& g, int i) const
+void EditorContent::showSidechainMenu()
 {
-    const auto& b = bands[(size_t) i];
-    const auto col = columnBounds[(size_t) i].toFloat();
-    const auto colour = bandColour (i);
-    const bool selected = (i == selectedBand);
+    const int slot = selectedBand;
 
-    // Ausgewaehltes Band: farbig hinterlegt und umrandet, sonst nur ein Farbstreifen oben
-    if (selected)
-    {
-        g.setColour (colour.withAlpha (0.10f));
-        g.fillRoundedRectangle (col, 6.0f);
-        g.setColour (colour.withAlpha (0.9f));
-        g.drawRoundedRectangle (col.reduced (0.75f), 6.0f, 1.5f);
-    }
-    else if (isCutSlot (i))
-    {
-        g.setColour (juce::Colours::white.withAlpha (0.03f));
-        g.fillRoundedRectangle (col, 6.0f);
-    }
-
-    g.setColour (colour.withAlpha (selected ? 1.0f : 0.5f));
-    g.fillRoundedRectangle (col.getX() + 6.0f, col.getY() + 1.0f, col.getWidth() - 12.0f, 3.0f, 1.5f);
-
-    if (isCutSlot (i))
+    if (isCutSlot (slot) || ! audioProcessor.getSidechainLink (stage, slot).has_value())
         return;
 
-    // Verbindungslinie von Thresh zu Attack/Release: zeigt, dass beide zur Pegelerkennung gehoeren
-    const auto t  = b.thresh.getBounds().toFloat();
-    const auto a  = b.attackLabel.getBounds().toFloat();
-    const auto r  = b.releaseLabel.getBounds().toFloat();
-    const float x = t.getX() + 6.0f;
-    const float y = a.getCentreY();
+    juce::PopupMenu menu;
+    menu.addItem (1, "Sidechain trennen");
 
-    g.setColour (juce::Colours::white.withAlpha (b.attack.isEnabled() ? 0.35f : 0.15f));
-    g.drawLine (x, t.getBottom() - 2.0f, x, y, 1.0f);
-    g.drawLine (x, y, a.getCentreX() - 12.0f, y, 1.0f);
-    g.drawLine (a.getCentreX() + 12.0f, y, r.getCentreX() - 12.0f, y, 1.0f);
+    juce::Component::SafePointer<EditorContent> safe (this);
+    menu.showMenuAsync (juce::PopupMenu::Options().withTargetComponent (sidechainButton), [safe, slot] (int result)
+    {
+        if (safe != nullptr && result == 1)
+            safe->audioProcessor.setSidechainLink (safe->stage, slot, std::nullopt);
+    });
 }
 
-void EditorContent::paint (juce::Graphics& g)
+//==============================================================================
+std::vector<EditorContent::BandBar::Chip> EditorContent::BandBar::chips() const
 {
-    g.fillAll (getLookAndFeel().findColour (juce::ResizableWindow::backgroundColourId));
+    std::vector<Chip> result;
+    auto& o = owner;
+    constexpr int gap = 6, cutW = 104, addW = 84;
+    const int w = getWidth(), h = getHeight();
 
-    g.setColour (juce::Colours::white);
-    g.setFont (juce::FontOptions (20.0f, juce::Font::bold));
-    g.drawText ("ParaEQ", getLocalBounds().removeFromTop (40), juce::Justification::centred);
+    result.push_back ({ lowCutSlot, { 0, 0, cutW, h } });
 
-    paintColumn (g, lowCutSlot);
-    paintColumn (g, highCutSlot);
-}
+    std::vector<int> used;
+    for (int b : o.columnOrder)
+        if (o.usedState[(size_t) b])
+            used.push_back (b);
 
-void EditorContent::layoutColumn (int i, juce::Rectangle<int> colArea)
-{
-    auto& b = bands[(size_t) i];
-    columnBounds[(size_t) i] = colArea;
+    const bool canAdd = (int) used.size() < maxBands;
+    const int avail = w - 2 * (cutW + gap) - (canAdd ? addW + gap : 0);
+    const int chipW = used.empty() ? 0 : juce::jmin (150, (avail - gap * ((int) used.size() - 1)) / (int) used.size());
+    int x = cutW + gap;
 
-    auto layoutCell = [] (juce::Rectangle<int> cell, juce::Label& label, juce::Slider& slider)
+    for (int b : used)
     {
-        label.setBounds (cell.removeFromTop (16));
-        slider.setTextBoxStyle (juce::Slider::TextBoxBelow, false, juce::jmin (80, cell.getWidth() - 2), 18);
-        slider.setBounds (cell);
-    };
-
-    auto layoutSmallCell = [] (juce::Rectangle<int> cell, juce::Label& label, juce::Slider& slider)
-    {
-        label.setBounds (cell.removeFromTop (14));
-        slider.setTextBoxStyle (juce::Slider::TextBoxBelow, false, juce::jmin (60, cell.getWidth() - 2), 16);
-        slider.setBounds (cell);
-    };
-
-    auto col = colArea.reduced (4, 6);
-
-    if (isCutSlot (i))
-    {
-        // Low Cut / High Cut: an/aus, darunter Freq, Order, Reso untereinander
-        b.onButton.setBounds (col.removeFromTop (24));
-        col.removeFromTop (30);   // auf Hoehe der Freq-Regler der Baender
-
-        layoutCell (col.removeFromTop (96), b.freqLabel, b.freq);
-        col.removeFromTop (8);
-        layoutCell (col.removeFromTop (96), b.slopeLabel, b.slope);
-        col.removeFromTop (8);
-        layoutCell (col.removeFromTop (96), b.qLabel, b.q);
-        b.modRings->setBounds (colArea);
-        b.modRings->toFront (false);
-        positionDepthKnobs (i);
-        return;
+        result.push_back ({ b, { x, 0, chipW, h } });
+        x += chipW + gap;
     }
 
-    // Band-Spalte:
-    //   Band an/aus + Entfernen, Typ
-    //   Freq | Order
-    //   Gain-Fader | Q
-    //   Thresh | Range
-    //   darunter kleiner und dem Threshold untergeordnet: Attack | Release
-    auto header = col.removeFromTop (24);
-    b.removeButton.setBounds (header.removeFromRight (22));
-    header.removeFromRight (2);
-    b.onButton.setBounds (header);
-    col.removeFromTop (2);
-    b.typeBox.setBounds (col.removeFromTop (24));
-    b.smoothButton.setBounds (b.typeBox.getBounds().reduced (8, 1));
-    col.removeFromTop (4);
+    if (canAdd)
+        result.push_back ({ -1, { x, 0, addW, h } });
 
-    auto subRow = col.removeFromBottom (80);
-    col.removeFromBottom (6);   // Platz fuer die Verbindungslinie von Thresh
-
-    auto row = col.removeFromTop (96);
-    layoutCell (row.removeFromLeft (row.getWidth() / 2), b.freqLabel, b.freq);
-    layoutCell (row, b.slopeLabel, b.slope);
-
-    auto dynRow = col.removeFromBottom (96);
-
-    // Umschalter fuer den Spectral-Modus direkt ueber Thresh/Range
-    col.removeFromBottom (4);
-    b.spectralButton.setBounds (col.removeFromBottom (20).reduced (14, 0));
-    col.removeFromBottom (4);
-
-    // Gain-Fader nimmt die ganze restliche Hoehe ein, Q steht daneben
-    row = col;
-    layoutCell (row.removeFromLeft (row.getWidth() / 2), b.gainLabel, b.gain);
-    layoutCell (row.removeFromTop (96), b.qLabel, b.q);
-
-    layoutCell (dynRow.removeFromLeft (dynRow.getWidth() / 2), b.threshLabel, b.thresh);
-    layoutCell (dynRow, b.rangeLabel, b.range);
-
-    subRow.removeFromLeft (8);   // leicht eingerueckt
-    layoutSmallCell (subRow.removeFromLeft (subRow.getWidth() / 2), b.attackLabel, b.attack);
-    layoutSmallCell (subRow, b.releaseLabel, b.release);
-
-    b.modRings->setBounds (colArea);
-    b.modRings->toFront (false);
-    positionDepthKnobs (i);
+    result.push_back ({ highCutSlot, { w - cutW, 0, cutW, h } });
+    return result;
 }
 
-void EditorContent::layoutBands()
+void EditorContent::BandBar::paint (juce::Graphics& g)
 {
-    // Nur die benutzten Baender bekommen eine Spalte, dahinter der Knopf "+ Band"
-    const int height = juce::jmax (0, viewport.getHeight() - scrollBarSpace);
-    int x = 0;
+    auto& o = owner;
+    static const juce::StringArray typeNames { "Peak", "Low Shelf", "High Shelf", "Low Cut", "High Cut" };
 
-    // Range-Modus: Spalten in der Reihenfolge der Bereiche (tief -> hoch)
-    columnOrder = computeColumnOrder();
-
-    for (int b : columnOrder)
+    for (const auto& chip : chips())
     {
-        const bool used = audioProcessor.isBandUsed (stage, b);
-        usedState[(size_t) b] = used;
+        const auto r = chip.bounds.toFloat().reduced (0.5f);
+        const bool isHover = hover == chip.slot;
 
-        auto& ui = bands[(size_t) b];
+        if (chip.slot < 0)
+        {
+            g.setColour (Theme::control.brighter (isHover ? 0.15f : 0.0f));
+            g.fillRect (r);
+            g.setColour (Theme::controlBorder);
+            g.drawRect (r, 1.0f);
+            g.setColour (Theme::text);
+            g.setFont (juce::FontOptions (13.0f));
+            g.drawText (o.rangeView ? "+ Bereich" : "+ Band", chip.bounds, juce::Justification::centred);
+            continue;
+        }
 
-        for (juce::Component* c : std::initializer_list<juce::Component*> {
-                 &ui.onButton, &ui.removeButton, &ui.spectralButton, &ui.smoothButton, &ui.typeBox, &ui.freq, &ui.slope, &ui.gain, &ui.q, &ui.thresh,
-                 &ui.range, &ui.attack, &ui.release, &ui.freqLabel, &ui.slopeLabel, &ui.gainLabel, &ui.qLabel,
-                 &ui.threshLabel, &ui.rangeLabel, &ui.attackLabel, &ui.releaseLabel, ui.modRings.get() })
-            c->setVisible (used);
+        const int slot = chip.slot;
+        const auto colour = bandColour (slot);
+        const bool selected = slot == o.selectedBand;
+        const bool on = o.audioProcessor.apvts.getRawParameterValue (paramId (o.stage, slot, "on"))->load() > 0.5f;
+        const auto s = o.audioProcessor.getBandSettings (o.stage, slot);
 
-        refreshDepthKnobs (b);
+        g.setColour (selected ? colour.withAlpha (0.14f).overlaidWith (juce::Colours::transparentBlack) : Theme::control.brighter (isHover ? 0.12f : 0.0f));
+        g.fillRect (r);
+        g.setColour (selected ? colour : Theme::controlBorder);
+        g.drawRect (r, selected ? 1.5f : 1.0f);
 
-        if (! used)
+        // Leuchtendes Kaestchen: Klick schaltet das Band ein/aus
+        const auto led = ledArea (chip.bounds).toFloat();
+        Theme::drawLed (g, juce::Rectangle<float> (10.0f, 10.0f).withCentre (led.getCentre()), colour, on);
+
+        auto text = chip.bounds.withTrimmedLeft (led.getWidth() > 0 ? (int) led.getWidth() : 0).withTrimmedRight (6);
+        g.setFont (juce::FontOptions (13.0f, juce::Font::bold));
+        g.setColour (on ? colour : colour.withAlpha (0.5f));
+
+        if (isCutSlot (slot))
+        {
+            const juce::String freq = s.freq >= 1000.0f ? juce::String (s.freq / 1000.0f, 1) + " kHz" : juce::String (juce::roundToInt (s.freq)) + " Hz";
+            g.drawText (slotLabel (slot), text.removeFromLeft (26), juce::Justification::centredLeft);
+            g.setFont (juce::FontOptions (12.5f));
+            g.setColour (Theme::text.withAlpha (on ? 0.9f : 0.45f));
+            g.drawText (freq, text, juce::Justification::centredLeft);
+            continue;
+        }
+
+        const juce::String number = juce::String (slot + 1);
+        g.drawText (number, text.removeFromLeft (number.length() > 1 ? 20 : 12), juce::Justification::centredLeft);
+        text.removeFromLeft (6);
+
+        if (text.getWidth() < 24)
             continue;
 
-        layoutColumn (b, { x, 0, bandColumnWidth, height });
-        syncTypeBox (b);
-        x += bandColumnWidth;
+        juce::String info = o.rangeView ? juce::String ("Bereich") : typeNames[s.type];
+
+        if (hasDynamics (s))
+            info << (s.externalKey ? "  SC" : "") << (s.spectral ? "  SPEC" : "  DYN");
+
+        g.setFont (juce::FontOptions (12.5f));
+        g.setColour (Theme::text.withAlpha (on ? 0.9f : 0.45f));
+        g.drawFittedText (info, text, juce::Justification::centredLeft, 1, 0.8f);
     }
+}
+
+void EditorContent::BandBar::mouseDown (const juce::MouseEvent& e)
+{
+    auto& o = owner;
+
+    for (const auto& chip : chips())
+    {
+        if (! chip.bounds.contains (e.getPosition()))
+            continue;
+
+        if (chip.slot < 0)
+        {
+            o.addBandFromButton();
+            return;
+        }
+
+        if (e.mods.isPopupMenu() && ! isCutSlot (chip.slot))
+        {
+            juce::PopupMenu menu;
+            menu.addSectionHeader (o.bandTitle (chip.slot));
+            menu.addItem (1, "Ein / Aus");
+            menu.addItem (2, o.rangeView ? "Bereich entfernen" : "Band entfernen");
+            const int slot = chip.slot;
+            juce::Component::SafePointer<EditorContent> safe (&o);
+            menu.showMenuAsync (juce::PopupMenu::Options().withTargetComponent (this), [safe, slot] (int result)
+            {
+                if (safe == nullptr)
+                    return;
+
+                if (result == 1) safe->toggleBandOn (slot);
+                if (result == 2) safe->analyzer.removeBand (slot);
+            });
+            return;
+        }
+
+        if (ledArea (chip.bounds).contains (e.getPosition()))
+            o.toggleBandOn (chip.slot);
+
+        o.selectBand (chip.slot);
+        return;
+    }
+}
+
+void EditorContent::BandBar::mouseMove (const juce::MouseEvent& e)
+{
+    int h = -2;
+
+    for (const auto& chip : chips())
+        if (chip.bounds.contains (e.getPosition()))
+            h = chip.slot;
+
+    if (h != hover)
+    {
+        hover = h;
+        setTooltip (h == -2 ? juce::String()
+                    : h < 0 ? juce::String ("Neues Band hinzufuegen (oder Doppelklick in den Analyzer)")
+                            : juce::String ("Klick = Band auswaehlen, Kaestchen = ein/aus, Rechtsklick = Menue"));
+        repaint();
+    }
+}
+
+void EditorContent::BandBar::mouseExit (const juce::MouseEvent&)
+{
+    hover = -2;
+    repaint();
+}
+
+//==============================================================================
+void EditorContent::paint (juce::Graphics& g)
+{
+    g.fillAll (Theme::background);
+
+    // Titel
+    {
+        juce::GlyphArrangement ga;
+        const juce::FontOptions font (20.0f, juce::Font::bold);
+        g.setFont (font);
+        const juce::String para ("P A R A "), eq ("E Q");
+        const float w1 = juce::GlyphArrangement::getStringWidth (font, para);
+        const float w2 = juce::GlyphArrangement::getStringWidth (font, eq);
+        const float x = ((float) getWidth() - w1 - w2) * 0.5f;
+        g.setColour (Theme::text);
+        g.drawText (para, juce::Rectangle<float> (x, 8.0f, w1 + 2.0f, 26.0f), juce::Justification::centredLeft);
+        g.setColour (Theme::accent);
+        g.drawText (eq, juce::Rectangle<float> (x + w1, 8.0f, w2 + 2.0f, 26.0f), juce::Justification::centredLeft);
+    }
+
+    const int slot = selectedBand;
+    const bool cut = isCutSlot (slot);
+
+    Theme::drawPanel (g, filterArea, bandColour (slot), "FILTER");
+    Theme::drawPanel (g, dynamicsArea, Theme::dynamics, "DYNAMIK");
+    Theme::drawPanel (g, lfoArea, lfoColour (juce::jlimit (0, numLfos - 1, audioProcessor.editorLfo.load())), {});
+
+    if (cut)
+    {
+        g.setColour (Theme::textDim);
+        g.setFont (juce::FontOptions (13.0f));
+        g.drawFittedText ("Low Cut und High Cut haben keine Dynamik.\nFuer Dynamik ein normales Band waehlen.",
+                          dynamicsArea.reduced (30, 0), juce::Justification::centred, 3);
+        return;
+    }
+
+    if (! usedState[(size_t) slot])
+        return;
+
+    // Pegelanzeige: GR = momentane Gain-Aenderung der Dynamik, Pegel = erkannter Pegel mit Threshold-Strich
+    const auto s = audioProcessor.getBandSettings (stage, slot);
+    const bool dynamic = hasDynamics (s);
+    const auto grBar = juce::Rectangle<int> (meterArea.getX(), meterArea.getY(), 16, meterArea.getHeight());
+    const auto lvBar = juce::Rectangle<int> (meterArea.getRight() - 16, meterArea.getY(), 16, meterArea.getHeight());
+
+    for (auto bar : { grBar, lvBar })
+    {
+        g.setColour (juce::Colour (0xff08090b));
+        g.fillRect (bar);
+        g.setColour (Theme::panelBorder);
+        g.drawRect (bar, 1);
+    }
+
+    g.setColour (Theme::textDim);
+    g.setFont (juce::FontOptions (10.5f));
+    g.drawText ("GR", grBar.withY (grBar.getBottom() + 4).withHeight (14).expanded (8, 0), juce::Justification::centred);
+    g.drawText ("Pegel", lvBar.withY (lvBar.getBottom() + 4).withHeight (14).expanded (12, 0), juce::Justification::centred);
+
+    const auto inner = [] (juce::Rectangle<int> bar) { return bar.reduced (3).toFloat(); };
+
+    // Gain-Aenderung: von der Mitte (0 dB) nach oben (Anhebung) oder unten (Absenkung), Skala +-18 dB
+    const float gr = dynamic ? audioProcessor.getDynamicGainDb (stage, slot) : 0.0f;
+    {
+        const auto r = inner (grBar);
+        const float mid = r.getCentreY();
+        const float y = mid - juce::jlimit (-1.0f, 1.0f, gr / 18.0f) * r.getHeight() * 0.5f;
+        g.setColour (Theme::dynamics);
+        g.fillRect (juce::Rectangle<float>::leftTopRightBottom (r.getX(), juce::jmin (mid, y), r.getRight(), juce::jmax (mid, y)));
+        g.setColour (Theme::textDim.withAlpha (0.6f));
+        g.drawHorizontalLine (juce::roundToInt (mid), r.getX() - 2.0f, r.getRight() + 2.0f);
+    }
+
+    // Erkannter Pegel (-60..0 dBFS) mit Threshold
+    {
+        const auto r = inner (lvBar);
+        auto yOf = [&r] (float db) { return r.getBottom() - juce::jlimit (0.0f, 1.0f, (db + 60.0f) / 60.0f) * r.getHeight(); };
+        const float level = audioProcessor.getDetectedLevelDb (stage, slot);
+        g.setColour (Theme::accent.withAlpha (0.85f));
+        g.fillRect (juce::Rectangle<float>::leftTopRightBottom (r.getX(), yOf (level), r.getRight(), r.getBottom()));
+        g.setColour (Theme::dynamics);
+        g.fillRect (juce::Rectangle<float> (r.getX() - 4.0f, yOf (s.thresh) - 1.0f, r.getWidth() + 8.0f, 2.0f));
+    }
+
+    g.setColour (dynamic ? Theme::dynamics : Theme::textDim);
+    g.setFont (juce::FontOptions (12.0f, juce::Font::bold));
+    g.drawText (dynamic ? juce::String (gr, 1) : juce::String ("--"), grBar.withY (grBar.getY() - 20).withHeight (16).expanded (12, 0),
+                juce::Justification::centred);
+}
+
+void EditorContent::layoutSelected (int slot)
+{
+    auto& b = bands[(size_t) slot];
+    const bool cut = isCutSlot (slot);
+
+    // Feld: Beschriftung oben, Regler, Wert unten
+    auto place = [] (juce::Slider& slider, juce::Label& label, juce::Point<int> centre, int size, float valueFont)
+    {
+        const int textH = size >= midKnob ? 22 : 18;
+        auto cell = juce::Rectangle<int> (size, size + 16 + textH).withCentre (centre);
+        label.setBounds (cell.removeFromTop (16));
+        slider.getProperties().set ("valueFontSize", valueFont);
+        slider.setTextBoxStyle (juce::Slider::TextBoxBelow, false, size, textH);
+        slider.setBounds (cell);
+    };
+
+    // ---- Kopf des Filter-Felds: Band an/aus, Typ (bzw. Smooth), Entfernen ----
+    const int headY = filterArea.getY() + 30;
+    b.onButton.setBounds (filterArea.getX() + 14, headY, 150, 28);
+
+    if (! cut)
+    {
+        b.typeBox.setBounds (filterArea.getX() + 172, headY + 1, 160, 26);
+        b.smoothButton.setBounds (b.typeBox.getBounds());
+        b.removeButton.setBounds (filterArea.getRight() - 14 - 96, headY + 1, 96, 26);
+    }
+
+    // ---- Filter: drei grosse Regler, Order klein darunter ----
+    const int row1 = filterArea.getY() + 144;
+    const int colX[] { filterArea.getX() + 82, filterArea.getX() + 235, filterArea.getX() + 388 };
+
+    if (cut)
+    {
+        place (b.freq,  b.freqLabel,  { colX[0], row1 }, bigKnob, 15.0f);
+        place (b.slope, b.slopeLabel, { colX[1], row1 }, bigKnob, 15.0f);
+        place (b.q,     b.qLabel,     { colX[2], row1 }, bigKnob, 15.0f);
+    }
+    else
+    {
+        place (b.freq, b.freqLabel, { colX[0], row1 }, bigKnob, 15.0f);
+        place (b.gain, b.gainLabel, { colX[1], row1 }, bigKnob, 15.0f);
+        place (b.q,    b.qLabel,    { colX[2], row1 }, bigKnob, 15.0f);
+        place (b.slope, b.slopeLabel, { colX[0], filterArea.getY() + 300 }, smallKnob - 6, 12.5f);
+
+        // ---- Dynamik ----
+        const int dx = dynamicsArea.getX();
+        const int dy = dynamicsArea.getY();
+        b.spectralButton.setBounds (dx + 14, headY + 1, 96, 26);
+        place (b.thresh,  b.threshLabel,  { dx + 75,  dy + 146 }, midKnob, 14.0f);
+        place (b.range,   b.rangeLabel,   { dx + 205, dy + 146 }, midKnob, 14.0f);
+        place (b.attack,  b.attackLabel,  { dx + 75,  dy + 296 }, smallKnob - 4, 12.5f);
+        place (b.release, b.releaseLabel, { dx + 205, dy + 296 }, smallKnob - 4, 12.5f);
+        sidechainButton.setBounds (dx + 118, headY + 1, dynamicsArea.getWidth() - 132, 26);
+    }
+
+    b.modRings->setBounds (getLocalBounds());
+    b.modRings->toFront (false);
+}
+
+void EditorContent::updatePanel()
+{
+    const int sel = selectedBand;
+
+    for (int slot = 0; slot < numSlots; ++slot)
+    {
+        auto& ui = bands[(size_t) slot];
+        const bool cut = isCutSlot (slot);
+        const bool shown = slot == sel && (cut || usedState[(size_t) slot]);
+        const bool node = ! rangeView;
+
+        ui.onButton.setVisible (shown);
+        ui.modRings->setVisible (shown);
+
+        for (juce::Component* c : std::initializer_list<juce::Component*> { &ui.freq, &ui.freqLabel })
+            c->setVisible (shown);
+
+        // Q und Ordnung: nicht bei Bereichen im Range-Modus
+        for (juce::Component* c : std::initializer_list<juce::Component*> { &ui.q, &ui.qLabel, &ui.slope, &ui.slopeLabel })
+            c->setVisible (shown && (cut || node));
+
+        if (! cut)
+        {
+            ui.typeBox.setVisible (shown && node);
+            ui.smoothButton.setVisible (shown && ! node);
+            ui.removeButton.setVisible (shown);
+
+            for (juce::Component* c : std::initializer_list<juce::Component*> {
+                     &ui.gain, &ui.gainLabel, &ui.spectralButton, &ui.thresh, &ui.threshLabel, &ui.range, &ui.rangeLabel,
+                     &ui.attack, &ui.attackLabel, &ui.release, &ui.releaseLabel })
+                c->setVisible (shown);
+        }
+
+        if (shown)
+            layoutSelected (slot);
+    }
+
+    sidechainButton.setVisible (! isCutSlot (sel) && usedState[(size_t) sel]);
+    sidechainText = {};
+    updateSidechainButton();
+    dragOverlay.toFront (false);
+    repaint();
+}
+
+void EditorContent::updateBands()
+{
+    columnOrder = computeColumnOrder();
+
+    for (int b = 0; b < maxBands; ++b)
+        usedState[(size_t) b] = audioProcessor.isBandUsed (stage, b);
 
     applyMode();
 
-    const bool canAdd = audioProcessor.getNumUsedBands (stage) < maxBands;
-    addButton.setVisible (canAdd);
-
-    if (canAdd)
-    {
-        addButton.setBounds (x + 8, 6, addColumnWidth - 16, 50);
-        x += addColumnWidth;
-    }
-
-    strip.setSize (juce::jmax (x, viewport.getWidth()), height);
-
     // Ausgewaehltes Band wurde entfernt (z. B. durch Undo oder ein Preset): anderes waehlen
-    if (! audioProcessor.isBandUsed (stage, selectedBand))
+    if (! isCutSlot (selectedBand) && ! usedState[(size_t) selectedBand])
     {
         int next = lowCutSlot;
 
-        for (int b = maxBands - 1; b >= 0; --b)
+        for (int b : columnOrder)
             if (usedState[(size_t) b])
+            {
                 next = b;
+                break;
+            }
 
-        selectBand (next);
+        selectedBand = next;
+        analyzer.setSelectedBand (next);
     }
 
-    strip.repaint();
+    for (int b = 0; b < maxBands; ++b)
+        if (usedState[(size_t) b])
+            syncTypeBox (b);
+
+    updatePanel();
+    bandBar.repaint();
 }
 
 void EditorContent::resized()
 {
-    auto area = getLocalBounds().reduced (10);
-    area.removeFromTop (30 + tabsHeight);   // Instanzen-Leiste + EQ-Reiter
-
-    analyzer.setBounds (area.removeFromTop (282));
-    area.removeFromTop (8);
-
-    // Rechte Spalte: Output Gain (die RTA-Kurven werden ueber die Legende im Analyzer geschaltet)
-    auto rightPanel = area.removeFromRight (120).reduced (8, 4);
-
-    rightPanel.removeFromTop (54);   // auf Hoehe der Freq-Regler
-    outGainLabel.setBounds (rightPanel.removeFromTop (18));
-    outGain.setBounds (rightPanel.removeFromTop (110));
-
-    // LFOs darunter
-    rightPanel.removeFromTop (10);
-    lfoPanel.setBounds (rightPanel.withWidth (rightPanel.getWidth() + 8).translated (-4, 0)
-                                  .withHeight (juce::jmin (rightPanel.getHeight(), 276)));
-
-    // Feste Filter links und rechts, dazwischen die Baender
-    layoutColumn (lowCutSlot,  area.removeFromLeft (cutColumnWidth).reduced (2, 0));
-    layoutColumn (highCutSlot, area.removeFromRight (cutColumnWidth).reduced (2, 0));
-
-    viewport.setBounds (area.reduced (2, 0));
-    layoutBands();
+    analyzer.setBounds (12, analyzerTop, baseWidth - 24, analyzerHeight);
+    bandBar.setBounds (12, bandBarTop, baseWidth - 24, bandBarHeight);
+    outGain.setBounds (baseWidth - 12 - 116, 8, 116, 28);
+    lfoPanel.setBounds (lfoArea.reduced (1).withTrimmedTop (2));
+    updatePanel();
 }
 
+//==============================================================================
 //==============================================================================
 EQAudioProcessorEditor::EQAudioProcessorEditor (EQAudioProcessor& p)
     : AudioProcessorEditor (&p), audioProcessor (p), instanceBar (p), overview (p)
@@ -890,6 +1048,21 @@ EQAudioProcessorEditor::EQAudioProcessorEditor (EQAudioProcessor& p)
 EQAudioProcessorEditor::~EQAudioProcessorEditor()
 {
     InstanceRegistry::get().removeListener (this);
+
+    // Letztes offenes Fenster: Standard-Aussehen wieder freigeben, bevor es geloescht wird
+    content.reset();
+
+    if (--openEditors == 0 && &juce::LookAndFeel::getDefaultLookAndFeel() == &*lookAndFeel)
+        juce::LookAndFeel::setDefaultLookAndFeel (nullptr);
+}
+
+int EQAudioProcessorEditor::openEditors = 0;
+
+bool EQAudioProcessorEditor::installLookAndFeel()
+{
+    ++openEditors;   // nur Message-Thread
+    juce::LookAndFeel::setDefaultLookAndFeel (&*lookAndFeel);
+    return true;
 }
 
 void EQAudioProcessorEditor::showInstance (EQAudioProcessor& target)
@@ -962,7 +1135,7 @@ void EQAudioProcessorEditor::resized()
 
     // Instanzen-Leiste links neben dem Titel, wird genauso skaliert
     instanceBar.setTransform (juce::AffineTransform::scale (scale));
-    instanceBar.setBounds (10, 6, EditorContent::baseWidth - 20, 30);
+    instanceBar.setBounds (10, 6, EditorContent::baseWidth - 20 - 124, 30);   // rechts daneben: Output
 
     stageTabs.setTransform (juce::AffineTransform::scale (scale));
     stageTabs.setBounds (10, EditorContent::tabsTop, EditorContent::baseWidth - 20, EditorContent::tabsHeight);
