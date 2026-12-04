@@ -609,16 +609,24 @@ public:
             auto m = proc.getBandMod (0, 0);
             expectEquals (m.lfo[(size_t) modFreq], 0);
             expectEquals (m.lfo[(size_t) modGain], 2);
-            expectWithinAbsoluteError (m.depth[(size_t) modGain], 0.25f, 0.001f);   // Starttiefe +25 %
+            expectWithinAbsoluteError (m.depth[(size_t) modGain], 0.5f, 0.001f);   // +-50 % bei Amount 100 %
             expect (m.uses (0) && m.uses (2) && ! m.uses (1));
             expect (! m.isAssigned (modQ));
 
-            // Tiefe bleibt beim Wechsel des LFOs erhalten
-            setParam (proc, modDepthId (0, 0, modGain), -60.0f);
+            // Wechsel des LFOs; die Staerke kommt vom Amount des LFOs
             proc.assignLfo (0, 0, modGain, 1);
             m = proc.getBandMod (0, 0);
             expectEquals (m.lfo[(size_t) modGain], 1);
-            expectWithinAbsoluteError (m.depth[(size_t) modGain], -0.6f, 0.001f);
+            setParam (proc, lfoParamId (1, "amount"), -40.0f);
+            m = proc.getBandMod (0, 0);
+            expectWithinAbsoluteError (m.depth[(size_t) modGain], -0.2f, 0.001f);   // 50 % * -40 %
+            expectWithinAbsoluteError (m.depth[(size_t) modFreq], 0.5f, 0.001f);    // LFO 1 unberuehrt
+
+            // Amount 0 = LFO aus: zugewiesen, bewegt aber nichts
+            setParam (proc, lfoParamId (1, "amount"), 0.0f);
+            m = proc.getBandMod (0, 0);
+            expect (m.isAssigned (modGain) && ! m.modulates (modGain));
+            expect (! proc.isLfoUsed (1));
 
             // Tiefe 0: bleibt zugewiesen (Knopf sichtbar), moduliert aber nicht
             setParam (proc, modDepthId (0, 0, modGain), 0.0f);

@@ -47,7 +47,6 @@ private:
         juce::TextButton spectralButton;   // Spectral-Modus der Dynamik an/aus
         juce::TextButton smoothButton;     // Range-Modus: weicher Uebergang zu den Nachbarbereichen
         std::unique_ptr<ModRingOverlay> modRings;   // Ringe um modulierte Regler
-        std::array<std::unique_ptr<ModDepthKnob>, numModTargets> depthKnobs;   // Tiefe pro Regler (oben links)
         juce::ComboBox typeBox;
         juce::Slider freq, slope, gain, q, thresh, range, attack, release;   // gain = Fader, slope = Filterordnung
         juce::Label freqLabel, slopeLabel, gainLabel, qLabel, threshLabel, rangeLabel, attackLabel, releaseLabel;
@@ -84,8 +83,7 @@ private:
     juce::Slider* getModTargetSlider (int slot, int target);
     ModTargetHit findModTarget (juce::Point<int>);
     void handleModDrag (int lfo, const juce::MouseEvent&, bool released);
-    void positionDepthKnobs (int slot);
-    void refreshDepthKnobs (int slot);
+    bool showModMenu (const juce::MouseEvent&);   // Rechtsklick auf einen modulierten Regler
 
     // Durchsichtige Ebene ueber allem, solange ein LFO gezogen wird
     struct DragOverlay : public juce::Component

@@ -172,25 +172,11 @@ void EditorContent::setupBand (int i)
     b.slope.onValueChange = [this, i] { updateBandEnablement (i); };
     updateBandEnablement (i);
 
-    // LFO-Modulation: Ringe zeigen die Modulation an den Reglern, der kleine Knopf oben links
-    // stellt die Tiefe ein (erscheint, sobald ein LFO per Drag & Drop auf den Regler gelegt wird)
+    // LFO-Modulation: Ringe zeigen die Modulation an den Reglern (Zuweisung per Drag & Drop aus dem
+    // LFO-Fenster, Staerke ueber den Amount des LFOs, Rechtsklick auf den Regler = entfernen)
     b.modRings = std::make_unique<ModRingOverlay> (audioProcessor, stage, i);
     b.modRings->sliders = { &b.freq, cut ? nullptr : &b.gain, &b.q, cut ? nullptr : &b.thresh, cut ? nullptr : &b.range };
     parent.addAndMakeVisible (*b.modRings);
-
-    static const char* targetNames[] { "Freq", "Gain", "Q", "Thresh", "Range" };
-
-    for (int t = 0; t < numModTargets; ++t)
-    {
-        if (! slotHasModTarget (i, t))
-            continue;
-
-        const juce::String name = cut && t == modQ ? juce::String ("Reso") : juce::String (targetNames[t]);
-        auto knob = std::make_unique<ModDepthKnob> (audioProcessor, stage, i, t, name);
-        knob->setPopupDisplayEnabled (true, false, this);
-        parent.addChildComponent (*knob);
-        b.depthKnobs[(size_t) t] = std::move (knob);
-    }
 
     for (juce::Component* c : std::initializer_list<juce::Component*> {
              &b.onButton, &b.spectralButton, &b.smoothButton, &b.typeBox, &b.freq, &b.slope, &b.gain, &b.q, &b.thresh, &b.range,
@@ -221,36 +207,55 @@ juce::Slider* EditorContent::getModTargetSlider (int slot, int target)
     }
 }
 
-void EditorContent::positionDepthKnobs (int slot)
+bool EditorContent::showModMenu (const juce::MouseEvent& e)
 {
-    auto& b = bands[(size_t) slot];
-
-    for (int t = 0; t < numModTargets; ++t)
+    // Welcher Regler wurde angeklickt (auch Textkasten des Reglers)?
+    for (int slot = 0; slot < numSlots; ++slot)
     {
-        auto* knob = b.depthKnobs[(size_t) t].get();
-        auto* s = getModTargetSlider (slot, t);
-
-        if (knob == nullptr || s == nullptr)
+        if (! isCutSlot (slot) && ! usedState[(size_t) slot])
             continue;
 
-        // Oben links am Regler (Drehregler: am Kreis, Fader: neben der Schiene)
-        const auto r = s->getBounds();
-        const int x = s->isRotary() ? r.getX() + 2 : r.getCentreX() - ModDepthKnob::size - 6;
-        knob->setBounds (x, r.getY(), ModDepthKnob::size, ModDepthKnob::size);
-        knob->toFront (false);
-    }
-}
-
-void EditorContent::refreshDepthKnobs (int slot)
-{
-    const bool used = isCutSlot (slot) || usedState[(size_t) slot];
-
-    for (int t = 0; t < numModTargets; ++t)
-        if (auto* knob = bands[(size_t) slot].depthKnobs[(size_t) t].get())
+        for (int t = 0; t < numModTargets; ++t)
         {
             auto* s = getModTargetSlider (slot, t);
-            knob->refresh (used && s != nullptr && s->isVisible());
+
+            if (s == nullptr || (e.eventComponent != s && ! s->isParentOf (e.eventComponent)))
+                continue;
+
+            const auto mod = audioProcessor.getBandMod (stage, slot);
+            const int lfo = mod.lfo[(size_t) t];
+
+            if (lfo < 0)
+                return false;
+
+            static const char* names[] { "Freq", "Gain", "Q", "Thresh", "Range" };
+            const juce::String name = isCutSlot (slot) && t == modQ ? juce::String ("Reso") : juce::String (names[t]);
+
+            juce::PopupMenu menu;
+            menu.addSectionHeader (lfoName (lfo) + " > " + name);
+            menu.addItem (1, "Modulation entfernen");
+            menu.addSeparator();
+
+            for (int l = 0; l < numLfos; ++l)
+                menu.addItem (10 + l, "Auf " + lfoName (l) + " umstellen", l != lfo, l == lfo);
+
+            juce::Component::SafePointer<EditorContent> safe (this);
+            menu.showMenuAsync (juce::PopupMenu::Options().withTargetComponent (s), [safe, slot, t] (int result)
+            {
+                if (safe == nullptr || result == 0)
+                    return;
+
+                if (result == 1)
+                    safe->audioProcessor.removeLfo (safe->stage, slot, t);
+                else if (result >= 10)
+                    safe->audioProcessor.assignLfo (safe->stage, slot, t, result - 10);
+            });
+
+            return true;
         }
+    }
+
+    return false;
 }
 
 EditorContent::ModTargetHit EditorContent::findModTarget (juce::Point<int> pos)
@@ -292,7 +297,6 @@ void EditorContent::handleModDrag (int lfo, const juce::MouseEvent& e, bool rele
         {
             audioProcessor.assignLfo (stage, hit.slot, hit.target, lfo);
             selectBand (hit.slot);
-            refreshDepthKnobs (hit.slot);
         }
 
         return;
@@ -405,6 +409,10 @@ void EditorContent::registerForSelection (juce::Component& c, int band)
 
 void EditorContent::mouseDown (const juce::MouseEvent& e)
 {
+    // Rechtsklick auf einen Regler mit LFO: Menue zum Entfernen / Umstellen
+    if (e.mods.isPopupMenu() && showModMenu (e))
+        return;
+
     // Bedienelement eines Bands (auch verschachtelte Teile wie der Textkasten eines Reglers)
     for (auto* c = e.eventComponent; c != nullptr && c != this; c = c->getParentComponent())
     {
@@ -486,7 +494,6 @@ void EditorContent::timerCallback()
         if (! isCutSlot (b) && ! usedState[(size_t) b])
             continue;
 
-        refreshDepthKnobs (b);
         bands[(size_t) b].modRings->refresh();
     }
 }
@@ -713,7 +720,6 @@ void EditorContent::layoutColumn (int i, juce::Rectangle<int> colArea)
         layoutCell (col.removeFromTop (96), b.qLabel, b.q);
         b.modRings->setBounds (colArea);
         b.modRings->toFront (false);
-        positionDepthKnobs (i);
         return;
     }
 
@@ -760,7 +766,6 @@ void EditorContent::layoutColumn (int i, juce::Rectangle<int> colArea)
 
     b.modRings->setBounds (colArea);
     b.modRings->toFront (false);
-    positionDepthKnobs (i);
 }
 
 void EditorContent::layoutBands()
@@ -784,8 +789,6 @@ void EditorContent::layoutBands()
                  &ui.range, &ui.attack, &ui.release, &ui.freqLabel, &ui.slopeLabel, &ui.gainLabel, &ui.qLabel,
                  &ui.threshLabel, &ui.rangeLabel, &ui.attackLabel, &ui.releaseLabel, ui.modRings.get() })
             c->setVisible (used);
-
-        refreshDepthKnobs (b);
 
         if (! used)
             continue;

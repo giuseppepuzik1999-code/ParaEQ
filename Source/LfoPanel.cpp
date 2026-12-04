@@ -38,18 +38,22 @@ LfoPanel::LfoPanel (EQAudioProcessor& p) : processor (p)
     hzButton.onClick   = [this] { setSync (false); };
     syncButton.onClick = [this] { setSync (true); };
 
-    for (auto* s : { &rate, &division })
+    for (auto* s : { &rate, &division, &amount })
     {
         s->setSliderStyle (juce::Slider::RotaryHorizontalVerticalDrag);
-        s->setTextBoxStyle (juce::Slider::TextBoxBelow, false, 70, 16);
+        s->setTextBoxStyle (juce::Slider::TextBoxBelow, false, 54, 16);
         addChildComponent (*s);
     }
+
+    amount.setVisible (true);
+    amount.setTooltip ("Amount: wie stark dieser LFO alle Regler bewegt, denen er zugewiesen ist. "
+                       "0 = aus, negativ = gegenlaeufig. Doppelklick = 100 %");
 
     phase.setSliderStyle (juce::Slider::LinearHorizontal);
     phase.setTextBoxStyle (juce::Slider::TextBoxRight, false, 38, 16);
     addAndMakeVisible (phase);
 
-    for (auto* l : { &rateLabel, &phaseLabel })
+    for (auto* l : { &rateLabel, &phaseLabel, &amountLabel })
     {
         l->setJustificationType (juce::Justification::centred);
         l->setFont (juce::FontOptions (12.0f));
@@ -57,6 +61,7 @@ LfoPanel::LfoPanel (EQAudioProcessor& p) : processor (p)
     }
 
     phaseLabel.setText ("Phase", juce::dontSendNotification);
+    amountLabel.setText ("Amount", juce::dontSendNotification);
     phaseLabel.setJustificationType (juce::Justification::centredLeft);
 
     showLfo (juce::jlimit (0, numLfos - 1, processor.editorLfo.load()));
@@ -86,18 +91,20 @@ void LfoPanel::showLfo (int lfo)
     rateAtt.reset();
     divAtt.reset();
     phaseAtt.reset();
+    amountAtt.reset();
 
     shapeAtt =std::make_unique<juce::AudioProcessorValueTreeState::ComboBoxAttachment> (apvts, lfoParamId (current, "shape"), shapeBox);
     rateAtt  = std::make_unique<SA> (apvts, lfoParamId (current, "rate"),  rate);
     divAtt   = std::make_unique<SA> (apvts, lfoParamId (current, "div"),   division);
     phaseAtt = std::make_unique<SA> (apvts, lfoParamId (current, "phase"), phase);
+    amountAtt = std::make_unique<SA> (apvts, lfoParamId (current, "amount"), amount);
 
     // Doppelklick: Standardwert
-    for (auto [slider, suffix] : { std::pair { &rate, "rate" }, std::pair { &division, "div" }, std::pair { &phase, "phase" } })
+    for (auto [slider, suffix] : { std::pair { &rate, "rate" }, std::pair { &division, "div" }, std::pair { &phase, "phase" }, std::pair { &amount, "amount" } })
         if (auto* param = apvts.getParameter (lfoParamId (current, suffix)))
             slider->setDoubleClickReturnValue (true, param->convertFrom0to1 (param->getDefaultValue()));
 
-    for (auto* s : { &rate, &division })
+    for (auto* s : { &rate, &division, &amount })
         s->setColour (juce::Slider::rotarySliderFillColourId, lfoColour (current));
 
     updateSyncView();
@@ -178,11 +185,17 @@ void LfoPanel::resized()
     hzButton.setConnectedEdges (juce::Button::ConnectedOnRight);
     syncButton.setConnectedEdges (juce::Button::ConnectedOnLeft);
 
+    // Rate (bzw. Notenwert) und Amount nebeneinander
     area.removeFromTop (2);
-    rateLabel.setBounds (area.removeFromTop (14));
-    const auto knob = area.removeFromTop (72);
+    auto labels = area.removeFromTop (14);
+    auto knobs = area.removeFromTop (72);
+    const int half = knobs.getWidth() / 2;
+    rateLabel.setBounds (labels.removeFromLeft (half));
+    amountLabel.setBounds (labels);
+    const auto knob = knobs.removeFromLeft (half);
     rate.setBounds (knob);
     division.setBounds (knob);
+    amount.setBounds (knobs);
 
     area.removeFromTop (2);
     phaseLabel.setBounds (area.removeFromTop (14));
@@ -286,123 +299,6 @@ void LfoPanel::DragHandle::mouseUp (const juce::MouseEvent& e)
 
     dragging = false;
     repaint();
-}
-
-//==============================================================================
-ModDepthKnob::ModDepthKnob (EQAudioProcessor& p, int stageIndex, int slotIndex, int targetIndex, const juce::String& name)
-    : processor (p), stage (stageIndex), slot (slotIndex), target (targetIndex), targetName (name)
-{
-    setSliderStyle (juce::Slider::RotaryVerticalDrag);
-    setTextBoxStyle (juce::Slider::NoTextBox, true, 0, 0);
-    setMouseDragSensitivity (160);
-    setVelocityBasedMode (false);
-    setDoubleClickReturnValue (true, 0.0);
-    setMouseCursor (juce::MouseCursor::UpDownResizeCursor);
-    attachment = std::make_unique<juce::AudioProcessorValueTreeState::SliderAttachment> (
-        processor.apvts, modDepthId (stage, slot, target), *this);
-    setVisible (false);
-}
-
-ModDepthKnob::~ModDepthKnob() = default;
-
-void ModDepthKnob::refresh (bool sliderVisible)
-{
-    const auto mod = processor.getBandMod (stage, slot);
-    const int now = mod.lfo[(size_t) target];
-    const bool show = sliderVisible && now >= 0;
-
-    if (show != isVisible())
-        setVisible (show);
-
-    if (now != lfo)
-    {
-        lfo = now;
-        repaint();
-    }
-}
-
-void ModDepthKnob::paint (juce::Graphics& g)
-{
-    if (lfo < 0)
-        return;
-
-    const auto colour = lfoColour (lfo);
-    auto r = getLocalBounds().toFloat().reduced (1.0f);
-    const auto c = r.getCentre();
-    const float radius = r.getWidth() * 0.5f;
-    const float depth = (float) getValue() / 100.0f;
-
-    g.setColour (juce::Colour (0xff15181d));
-    g.fillEllipse (r);
-    g.setColour (colour.withAlpha (isMouseOverOrDragging() ? 1.0f : 0.7f));
-    g.drawEllipse (r, 1.0f);
-
-    // Tiefe als Bogen von oben (0) nach rechts (+) bzw. links (-)
-    if (std::abs (depth) > 0.0005f)
-    {
-        const float span = juce::MathConstants<float>::pi * 0.8f;
-        juce::Path arc;
-        arc.addCentredArc (c.x, c.y, radius - 2.5f, radius - 2.5f, 0.0f, 0.0f, depth * span, true);
-        g.setColour (colour);
-        g.strokePath (arc, juce::PathStrokeType (2.2f, juce::PathStrokeType::curved, juce::PathStrokeType::rounded));
-    }
-
-    // Mittelpunkt in LFO-Farbe
-    g.setColour (colour);
-    g.fillEllipse (c.x - 1.5f, c.y - 1.5f, 3.0f, 3.0f);
-}
-
-void ModDepthKnob::mouseDown (const juce::MouseEvent& e)
-{
-    if (e.mods.isPopupMenu())
-    {
-        showMenu();
-        return;
-    }
-
-    juce::Slider::mouseDown (e);
-}
-
-juce::String ModDepthKnob::getTooltip()
-{
-    if (lfo < 0)
-        return {};
-
-    return lfoName (lfo) + " > " + targetName + ": " + getTextFromValue (getValue())
-         + "\nZiehen = Tiefe, Doppelklick = 0, Rechtsklick = Entfernen";
-}
-
-void ModDepthKnob::showMenu()
-{
-    juce::PopupMenu menu;
-    menu.addSectionHeader (lfoName (lfo) + " > " + targetName);
-    menu.addItem (1, "Modulation entfernen");
-    menu.addItem (2, "Tiefe umkehren", std::abs (getValue()) > 0.05);
-    menu.addItem (3, "Tiefe auf 0");
-    menu.addSeparator();
-
-    for (int l = 0; l < numLfos; ++l)
-        menu.addItem (10 + l, "Auf " + lfoName (l) + " umstellen", l != lfo, l == lfo);
-
-    juce::Component::SafePointer<ModDepthKnob> safe (this);
-    menu.showMenuAsync (juce::PopupMenu::Options().withTargetComponent (this), [safe] (int result)
-    {
-        if (safe == nullptr || result == 0)
-            return;
-
-        auto& self = *safe;
-
-        if (result == 1)
-            self.processor.removeLfo (self.stage, self.slot, self.target);
-        else if (result == 2)
-            self.setValue (-self.getValue(), juce::sendNotificationSync);
-        else if (result == 3)
-            self.setValue (0.0, juce::sendNotificationSync);
-        else if (result >= 10)
-            self.processor.assignLfo (self.stage, self.slot, self.target, result - 10);
-
-        self.refresh (true);
-    });
 }
 
 //==============================================================================

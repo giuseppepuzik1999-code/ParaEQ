@@ -506,6 +506,7 @@ EQAudioProcessor::EQAudioProcessor()
         lp.sync  = apvts.getRawParameterValue (lfoParamId (l, "sync"));
         lp.div   = apvts.getRawParameterValue (lfoParamId (l, "div"));
         lp.phase = apvts.getRawParameterValue (lfoParamId (l, "phase"));
+        lp.amount = apvts.getRawParameterValue (lfoParamId (l, "amount"));
     }
 
     InstanceRegistry::get().add (*this);   // fuer das Instanzen-Menue
@@ -729,6 +730,21 @@ juce::AudioProcessorValueTreeState::ParameterLayout EQAudioProcessor::createLayo
             AudioParameterFloatAttributes()
                 .withLabel (juce::String::fromUTF8 ("\xc2\xb0"))
                 .withStringFromValueFunction ([] (float v, int) { return String (roundToInt (v)) + juce::String::fromUTF8 ("\xc2\xb0"); })));
+
+        // Amount: Staerke des LFOs auf allen Reglern, denen er zugewiesen ist (0 = aus, negativ = gegenlaeufig).
+        // Standard 100 %, damit Projekte von vor v0.14 (Tiefe pro Regler) gleich klingen.
+        layout.add (std::make_unique<AudioParameterFloat> (
+            ParameterID { lfoParamId (l, "amount"), 1 }, name + " Amount",
+            NormalisableRange<float> (-100.0f, 100.0f, 0.1f), 100.0f,
+            AudioParameterFloatAttributes()
+                .withLabel ("%")
+                .withStringFromValueFunction ([] (float v, int)
+                {
+                    if (std::abs (v) < 0.05f)
+                        return String ("Aus");
+
+                    return (v > 0.0f ? "+" : "") + String (roundToInt (v)) + " %";
+                })));
     }
 
     return layout;
@@ -1359,7 +1375,7 @@ BandMod EQAudioProcessor::readBandMod (const Stage& st, int slot) const
             lfo = std::abs (depth) > 0.0005f ? bandLfo : -1;   // keine eigene Quelle: alte Bandquelle
 
         m.lfo[(size_t) t] = lfo;
-        m.depth[(size_t) t] = lfo >= 0 ? depth : 0.0f;
+        m.depth[(size_t) t] = lfo >= 0 ? depth * lfoParams[(size_t) lfo].amount->load (std::memory_order_relaxed) * 0.01f : 0.0f;
     }
 
     return m;
@@ -1412,9 +1428,7 @@ void EQAudioProcessor::assignLfo (int stage, int slot, int target, int lfo)
         return;
 
     setParamWithGesture (apvts, modTargetSourceId (stage, slot, target), (float) (lfo + 1));
-
-    if (std::abs (apvts.getRawParameterValue (modDepthId (stage, slot, target))->load()) < 0.05f)
-        setParamWithGesture (apvts, modDepthId (stage, slot, target), 25.0f);
+    setParamWithGesture (apvts, modDepthId (stage, slot, target), assignedDepth);
 }
 
 void EQAudioProcessor::removeLfo (int stage, int slot, int target)
