@@ -7,7 +7,8 @@
 
 // LFO-Bereich rechts im Fenster: Reiter "1 2 3 4", Anzeige der Wellenform mit laufendem Punkt,
 // Form, Umschalter Hz / Sync (Tempo der DAW), Geschwindigkeit bzw. Notenwert und Phase.
-// Die LFOs gehoeren zur ganzen Instanz (alle EQs), die Baender waehlen sie im ModPanel aus.
+// Die LFOs gehoeren zur ganzen Instanz (alle EQs). Zugewiesen werden sie per Drag & Drop:
+// den Griff oben rechts auf einen Regler ziehen (onModDrag meldet die Bewegung an die Oberflaeche).
 class LfoPanel : public juce::Component,
                  private juce::Timer
 {
@@ -20,7 +21,20 @@ public:
 
     void showLfo (int lfo);
 
+    // Ziehen am Griff: e = Mausereignis (vom Griff), released = losgelassen (dann zuweisen)
+    std::function<void (int lfo, const juce::MouseEvent& e, bool released)> onModDrag;
+
 private:
+    struct DragHandle : public juce::Component, public juce::SettableTooltipClient
+    {
+        explicit DragHandle (LfoPanel& o) : owner (o) { setMouseCursor (juce::MouseCursor::DraggingHandCursor); }
+        void paint (juce::Graphics&) override;
+        void mouseDrag (const juce::MouseEvent&) override;
+        void mouseUp (const juce::MouseEvent&) override;
+        LfoPanel& owner;
+        bool dragging = false;
+    };
+
     struct WaveDisplay : public juce::Component
     {
         explicit WaveDisplay (LfoPanel& o) : owner (o) {}
@@ -37,6 +51,7 @@ private:
 
     std::array<juce::TextButton, numLfos> tabs;
     WaveDisplay wave { *this };
+    DragHandle dragHandle { *this };
     juce::ComboBox shapeBox;
     juce::TextButton hzButton, syncButton;
     juce::Slider rate, division, phase;
@@ -49,38 +64,34 @@ private:
 };
 
 //==============================================================================
-// Kleines Fenster (ueber dem Bandbereich) zum Zuweisen eines LFOs an ein Band:
-// Quelle (Aus / LFO 1..4) und Tiefe pro Ziel (Freq, Gain, Q, Thresh, Range).
-class ModPanel : public juce::Component
+// Kleiner Knopf oben links an einem modulierten Regler (wie in Serum): zeigt den LFO in seiner
+// Farbe und stellt die Tiefe ein (bipolar -100 .. +100 % des Reglerwegs).
+//   Ziehen = Tiefe, Doppelklick = 0, Rechtsklick = Menue (Entfernen, Umkehren, anderer LFO)
+class ModDepthKnob : public juce::Slider
 {
 public:
-    ModPanel (EQAudioProcessor&, int stage, int slot, bool rangeMode);
-    ~ModPanel() override;
+    ModDepthKnob (EQAudioProcessor&, int stage, int slot, int target, const juce::String& targetName);
+    ~ModDepthKnob() override;
+
+    static constexpr int size = 15;
+
+    // Sichtbarkeit und Farbe an die Zuweisung anpassen (Timer der Oberflaeche)
+    void refresh (bool sliderVisible);
 
     void paint (juce::Graphics&) override;
-    void resized() override;
-
-    int getSlot() const { return slot; }
-    std::function<void()> onClose;
-
-    static constexpr int panelWidth = 270;
-    int getPreferredHeight() const;
+    void mouseDown (const juce::MouseEvent&) override;
+    juce::String getTooltip() override;
 
 private:
+    void showMenu();
+
     EQAudioProcessor& processor;
-    const int stage, slot;
+    const int stage, slot, target;
+    const juce::String targetName;
+    int lfo = -1;
+    std::unique_ptr<juce::AudioProcessorValueTreeState::SliderAttachment> attachment;
 
-    juce::Label title;
-    juce::TextButton closeButton;
-    juce::ComboBox sourceBox;
-    std::array<juce::Label, numModTargets> labels;
-    std::array<juce::Slider, numModTargets> depths;
-    std::vector<int> targets;   // Ziele, die es bei diesem Band gibt
-
-    std::unique_ptr<juce::AudioProcessorValueTreeState::ComboBoxAttachment> sourceAtt;
-    std::array<std::unique_ptr<juce::AudioProcessorValueTreeState::SliderAttachment>, numModTargets> depthAtts;
-
-    JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR (ModPanel)
+    JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR (ModDepthKnob)
 };
 
 //==============================================================================

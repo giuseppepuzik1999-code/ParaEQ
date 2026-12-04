@@ -267,34 +267,59 @@ inline bool slotHasModTarget (int slot, int target)
     return target == modFreq || target == modQ || slot < maxBands;
 }
 
-// Parameter-IDs der Modulation eines Bands: b1_lfo (Quelle: Aus, LFO 1..4),
-// b1_lfo_freq, b1_lfo_gain, ... (Tiefe in Prozent des Reglerwegs, -100 .. +100)
-inline juce::String modSourceId (int stage, int slot)              { return paramId (stage, slot, "lfo"); }
-inline juce::String modDepthId (int stage, int slot, int target)   { return paramId (stage, slot, juce::String ("lfo_") + modTargetSuffix (target)); }
+// Parameter-IDs der Modulation eines Bands:
+//   b1_lfo_freq, b1_lfo_gain, ...           Tiefe in Prozent des Reglerwegs (-100 .. +100)
+//   b1_lfo_freq_src, b1_lfo_gain_src, ...   LFO pro Regler (Aus, LFO 1..4), seit v0.13 per Drag & Drop
+//   b1_lfo                                  alte Quelle fuer das ganze Band (bis v0.12). Gilt noch fuer
+//                                           Regler ohne eigene Quelle, damit alte Projekte gleich klingen.
+inline juce::String modSourceId (int stage, int slot)                    { return paramId (stage, slot, "lfo"); }
+inline juce::String modDepthId (int stage, int slot, int target)         { return paramId (stage, slot, juce::String ("lfo_") + modTargetSuffix (target)); }
+inline juce::String modTargetSourceId (int stage, int slot, int target)  { return modDepthId (stage, slot, target) + "_src"; }
 
 // Wertebereich der Ziel-Parameter (gleich fuer alle Baender und EQs). Die Modulation
 // arbeitet auf dem Reglerweg (0..1), dadurch wirkt sie z. B. bei Freq in Oktaven.
 const juce::NormalisableRange<float>& modTargetRange (int target);
 
-// Modulation eines Bands: LFO (-1 = keiner) und Tiefe pro Ziel (-1 .. +1 = +-100 % Reglerweg)
+// Modulation eines Bands: LFO pro Ziel (-1 = keiner zugewiesen) und Tiefe pro Ziel
+// (-1 .. +1 = +-100 % Reglerweg)
 struct BandMod
 {
-    int lfo = -1;
+    std::array<int, numModTargets> lfo { -1, -1, -1, -1, -1 };
     std::array<float, numModTargets> depth {};
+
+    // Ziel hat einen LFO zugewiesen (auch mit Tiefe 0, dann zeigt der Regler den Tiefen-Knopf)
+    bool isAssigned (int target) const  { return lfo[(size_t) target] >= 0; }
+
+    bool modulates (int target) const   { return isAssigned (target) && std::abs (depth[(size_t) target]) > 0.0005f; }
 
     bool isActive() const
     {
-        if (lfo < 0)
-            return false;
-
-        for (float d : depth)
-            if (std::abs (d) > 0.0005f)
+        for (int t = 0; t < numModTargets; ++t)
+            if (modulates (t))
                 return true;
 
         return false;
     }
 
-    bool modulates (int target) const   { return lfo >= 0 && std::abs (depth[(size_t) target]) > 0.0005f; }
+    // Benutzt dieses Band den LFO (mit Tiefe != 0)?
+    bool uses (int l) const
+    {
+        for (int t = 0; t < numModTargets; ++t)
+            if (lfo[(size_t) t] == l && modulates (t))
+                return true;
+
+        return false;
+    }
+
+    // Erster wirksamer LFO (fuer Farben), -1 = keiner
+    int firstLfo() const
+    {
+        for (int t = 0; t < numModTargets; ++t)
+            if (modulates (t))
+                return lfo[(size_t) t];
+
+        return -1;
+    }
 };
 
 struct BandSettings
@@ -320,7 +345,7 @@ struct BandSettings
     bool smooth = false, smoothLo = false, smoothHi = false;
 
     // Sidechain: das Band reagiert auf den Pegel eines anderen Bands (auch aus einer anderen
-    // Instanz) statt auf den eigenen. Dann immer ohne Spectral-Modus.
+    // Instanz) statt auf den eigenen. Im Spectral-Modus pro Frequenz (Spektrum des Quell-Bands).
     bool externalKey = false;
 
     bool operator== (const BandSettings& o) const
@@ -363,21 +388,25 @@ inline float dynamicGainForLevel (const BandSettings& s, float levelDb)
 
 //==============================================================================
 // Normierte Koeffizienten einer Filterstufe (a0 = 1). Stufen 1. Ordnung haben b2 = a2 = 0.
+// In double: Bei tiefen Frequenzen (besonders bei 96/192 kHz) weichen float-Koeffizienten
+// merklich von der gewuenschten Kurve ab (z. B. Low Shelf 60 Hz bei 192 kHz um 0,4 dB).
 struct StageCoeffs
 {
-    float b0 = 1.0f, b1 = 0.0f, b2 = 0.0f, a1 = 0.0f, a2 = 0.0f;
+    double b0 = 1.0, b1 = 0.0, b2 = 0.0, a1 = 0.0, a2 = 0.0;
 
     // Formate wie bei juce::dsp::IIR::ArrayCoefficients: { b0, b1, b2, a0, a1, a2 } bzw. { b0, b1, a0, a1 }
-    static StageCoeffs fromArray (const std::array<float, 6>& c)
+    template <typename T>
+    static StageCoeffs fromArray (const std::array<T, 6>& c)
     {
-        const float n = 1.0f / c[3];
+        const double n = 1.0 / (double) c[3];
         return { c[0] * n, c[1] * n, c[2] * n, c[4] * n, c[5] * n };
     }
 
-    static StageCoeffs fromArray (const std::array<float, 4>& c)
+    template <typename T>
+    static StageCoeffs fromArray (const std::array<T, 4>& c)
     {
-        const float n = 1.0f / c[2];
-        return { c[0] * n, c[1] * n, 0.0f, c[3] * n, 0.0f };
+        const double n = 1.0 / (double) c[2];
+        return { c[0] * n, c[1] * n, 0.0, c[3] * n, 0.0 };
     }
 
     double getMagnitudeForFrequency (double frequency, double sampleRate) const
@@ -450,19 +479,24 @@ void assignRangeBounds (std::array<BandSettings, numSlots>& settings);
 void applyModulation (std::array<BandSettings, numSlots>& settings, const std::array<BandMod, numSlots>& mods,
                       const std::array<float, numLfos>& lfoValues);
 
-// Biquad in Transposed Direct Form II
+// Biquad in Transposed Direct Form II.
+// Der Zustand wird in double gerechnet: Bei tiefen Frequenzen liegen die Pole sehr nah an 1,
+// dann verstaerkt die Rueckkopplung die Rundungsfehler von float stark. Mit float-Zustand
+// sperrte z. B. ein Low Cut 30 Hz / 96 dB/Okt bei 15 Hz nur ca. 78 dB (48 kHz) bzw. 52 dB
+// (192 kHz) statt der angezeigten 96 dB.
 struct Biquad
 {
-    float z1 = 0.0f, z2 = 0.0f;
+    double z1 = 0.0, z2 = 0.0;
 
-    void reset() noexcept { z1 = z2 = 0.0f; }
+    void reset() noexcept { z1 = z2 = 0.0; }
 
-    inline float process (float x, const StageCoeffs& c) noexcept
+    inline float process (float input, const StageCoeffs& c) noexcept
     {
-        const float y = c.b0 * x + z1;
+        const double x = input;
+        const double y = c.b0 * x + z1;
         z1 = c.b1 * x - c.a1 * y + z2;
         z2 = c.b2 * x - c.a2 * y;
-        return y;
+        return (float) y;
     }
 };
 
@@ -612,8 +646,16 @@ public:
     float getLfoValue (int lfo) const;
     float getLfoPhase (int lfo) const;
 
+    // Position des LFOs in Perioden seit Start (fuer die Anzeige der Zufallsformen)
+    double getLfoCycles (int lfo) const;
+
     // Wird der LFO von irgendeinem Band (in irgendeinem EQ) benutzt?
     bool isLfoUsed (int lfo) const;
+
+    // Drag & Drop (Message-Thread): LFO auf einen Regler legen (Tiefe startet bei +25 %, wenn sie 0 war)
+    // bzw. die Zuweisung wieder entfernen (Quelle aus, Tiefe 0)
+    void assignLfo (int stage, int slot, int target, int lfo);
+    void removeLfo (int stage, int slot, int target);
 
     // Wie getStageSettings, aber mit der momentanen Modulation (fuer Kurve und Punkte im Analyzer).
     // Liefert true, wenn mindestens ein Band moduliert wird.
@@ -686,7 +728,7 @@ private:
 
         // LFO-Modulation: Quelle (0 = aus, 1.. = LFO) und Tiefe pro Ziel (nullptr = gibt es nicht)
         std::atomic<float>* lfo = nullptr;
-        std::array<std::atomic<float>*, numModTargets> depth {};
+        std::array<std::atomic<float>*, numModTargets> depth {}, source {};
     };
 
     struct LfoParams
@@ -697,6 +739,9 @@ private:
         std::atomic<float>* div   = nullptr;
         std::atomic<float>* phase = nullptr;
     };
+
+    // Sidechain im Spectral-Modus: Quell-Signal wird in Abschnitten dieser Laenge uebergeben
+    static constexpr int extAudioChunk = 1024;
 
     // Alles, was ein einzelner EQ zum Rechnen braucht
     struct Stage
@@ -740,8 +785,14 @@ private:
         std::array<int, maxBands> extStaleSamples {};
         std::array<std::array<float, (size_t) SidechainKey::ringSize>, maxBands> extPeaks {};
 
+        // Sidechain im Spectral-Modus (Ziel): Signal der Quelle fuer den aktuellen Abschnitt
+        std::array<std::array<float, (size_t) extAudioChunk>, maxBands> extAudio {};
+        std::array<bool, maxBands> extAudioValid {};
+        std::array<juce::uint32, maxBands> extAudioEnd {}, extAudioLastSeen {}, extAudioStale {};
+
         // Sidechain als Quelle: dieses Band wird gerade von einem Ziel gelesen
-        std::array<bool, maxBands> publishKey {};
+        // (publishAudio: auch das Signal selbst, fuer Spectral-Ziele)
+        std::array<bool, maxBands> publishKey {}, publishAudio {};
 
         // LFO-Modulation: Zuordnung pro Band (pro Block gelesen), modulierte Einstellungen
         // (pro Abschnitt neu) und die Einstellungen, mit denen die Filter zuletzt gerechnet wurden
@@ -763,6 +814,9 @@ private:
     static void migrateStateV1 (juce::XmlElement& xml);
     void addMissingParameters (juce::XmlElement& xml) const;
     void readSidechainKeys (Stage&, int numSamples);
+    bool usesSpectralKey (const Stage&, int band) const;
+    void readSpectralKeys (Stage&, int numSamples);
+    void fillSpectralKeys (Stage&, int numSamples, int offset, int num, std::array<const float*, numSlots>& keys);
     void moveSidechainLink (int fromStage, int toStage);   // to = Kopie von from (from bleibt)
     BandMod readBandMod (const Stage&, int slot) const;
     void updateLfos (int numSamples);
@@ -775,6 +829,7 @@ private:
     std::array<float, numLfos> lfoSmoothed {};
     std::array<std::vector<float>, numLfos> lfoSub;
     std::array<std::atomic<float>, numLfos> lfoValueDisplay {}, lfoPhaseDisplay {};
+    std::array<std::atomic<double>, numLfos> lfoCycleDisplay {};
 
     // Sidechain-Verbindungen dieser Instanz als Ziel (nur Message-Thread, geschuetzt durch linkLock)
     mutable juce::CriticalSection linkLock;

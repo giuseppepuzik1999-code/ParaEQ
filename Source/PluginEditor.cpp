@@ -40,6 +40,8 @@ EditorContent::EditorContent (EQAudioProcessor& p, int stageIndex)
     outGainAtt = std::make_unique<SliderAttachment> (audioProcessor.apvts, ParamIDs::outGain, outGain);
 
     addAndMakeVisible (lfoPanel);
+    lfoPanel.onModDrag = [this] (int lfo, const juce::MouseEvent& e, bool released) { handleModDrag (lfo, e, released); };
+    addChildComponent (dragOverlay);
 
     rangeView = audioProcessor.isRangeMode (stage);
     selectedBand = audioProcessor.isBandUsed (stage, 0) ? 0 : lowCutSlot;
@@ -53,7 +55,6 @@ EditorContent::EditorContent (EQAudioProcessor& p, int stageIndex)
 EditorContent::~EditorContent()
 {
     stopTimer();
-    modPanel.reset();
 }
 
 void EditorContent::setupBand (int i)
@@ -171,85 +172,199 @@ void EditorContent::setupBand (int i)
     b.slope.onValueChange = [this, i] { updateBandEnablement (i); };
     updateBandEnablement (i);
 
-    // LFO-Modulation: Knopf oeffnet die Zuweisung, Ringe zeigen die Modulation an den Reglern
-    b.lfoButton.setButtonText ("LFO");
-    b.lfoButton.setTooltip ("LFO-Modulation: einen LFO auf dieses Band legen und Freq, Gain, Q, Threshold "
-                            "oder Range damit bewegen");
-    b.lfoButton.onClick = [this, i] { toggleModPanel (i); };
-    parent.addAndMakeVisible (b.lfoButton);
-
+    // LFO-Modulation: Ringe zeigen die Modulation an den Reglern, der kleine Knopf oben links
+    // stellt die Tiefe ein (erscheint, sobald ein LFO per Drag & Drop auf den Regler gelegt wird)
     b.modRings = std::make_unique<ModRingOverlay> (audioProcessor, stage, i);
     b.modRings->sliders = { &b.freq, cut ? nullptr : &b.gain, &b.q, cut ? nullptr : &b.thresh, cut ? nullptr : &b.range };
     parent.addAndMakeVisible (*b.modRings);
-    updateLfoButton (i);
+
+    static const char* targetNames[] { "Freq", "Gain", "Q", "Thresh", "Range" };
+
+    for (int t = 0; t < numModTargets; ++t)
+    {
+        if (! slotHasModTarget (i, t))
+            continue;
+
+        const juce::String name = cut && t == modQ ? juce::String ("Reso") : juce::String (targetNames[t]);
+        auto knob = std::make_unique<ModDepthKnob> (audioProcessor, stage, i, t, name);
+        knob->setPopupDisplayEnabled (true, false, this);
+        parent.addChildComponent (*knob);
+        b.depthKnobs[(size_t) t] = std::move (knob);
+    }
 
     for (juce::Component* c : std::initializer_list<juce::Component*> {
              &b.onButton, &b.spectralButton, &b.smoothButton, &b.typeBox, &b.freq, &b.slope, &b.gain, &b.q, &b.thresh, &b.range,
              &b.attack, &b.release, &b.freqLabel, &b.slopeLabel, &b.gainLabel, &b.qLabel, &b.threshLabel, &b.rangeLabel,
-             &b.attackLabel, &b.releaseLabel, &b.lfoButton })
+             &b.attackLabel, &b.releaseLabel })
         registerForSelection (*c, i);
 }
 
-void EditorContent::updateLfoButton (int slot)
+juce::Slider* EditorContent::getModTargetSlider (int slot, int target)
 {
-    auto& button = bands[(size_t) slot].lfoButton;
-    const auto mod = audioProcessor.getBandMod (stage, slot);
-    const bool open = modPanel != nullptr && modPanel->getSlot() == slot;
-    const auto text = mod.isActive() ? lfoName (mod.lfo) : juce::String ("LFO");
+    auto& b = bands[(size_t) slot];
 
-    if (button.getButtonText() != text)
-        button.setButtonText (text);
+    if (! slotHasModTarget (slot, target))
+        return nullptr;
 
-    const auto colour = mod.isActive() ? lfoColour (mod.lfo) : juce::Colours::white.withAlpha (0.7f);
-    button.setColour (juce::TextButton::textColourOffId, colour);
-    button.setColour (juce::TextButton::buttonColourId, open ? colour.withAlpha (0.3f)
-                                                              : getLookAndFeel().findColour (juce::TextButton::buttonColourId));
-}
+    // Range-Modus: kein Q bei den Bereichen
+    if (rangeView && ! isCutSlot (slot) && target == modQ)
+        return nullptr;
 
-void EditorContent::toggleModPanel (int slot)
-{
-    const bool same = modPanel != nullptr && modPanel->getSlot() == slot;
-    closeModPanel();
-
-    if (same)
-        return;
-
-    selectBand (slot);
-    modPanel = std::make_unique<ModPanel> (audioProcessor, stage, slot, rangeView && ! isCutSlot (slot));
-    // SafePointer ausserhalb des Lambdas anlegen (MSVC kann "this" im inneren Init-Capture nicht umwandeln)
-    juce::Component::SafePointer<EditorContent> safe (this);
-    modPanel->onClose = [safe]
+    switch (target)
     {
-        juce::MessageManager::callAsync ([safe] { if (safe != nullptr) safe->closeModPanel(); });
-    };
-    addAndMakeVisible (*modPanel);
-    positionModPanel();
-    updateLfoButton (slot);
+        case modFreq:   return &b.freq;
+        case modGain:   return &b.gain;
+        case modQ:      return &b.q;
+        case modThresh: return &b.thresh;
+        case modRange:  return &b.range;
+        default:        return nullptr;
+    }
 }
 
-void EditorContent::closeModPanel()
+void EditorContent::positionDepthKnobs (int slot)
 {
-    if (modPanel == nullptr)
-        return;
+    auto& b = bands[(size_t) slot];
 
-    const int slot = modPanel->getSlot();
-    modPanel.reset();
-    updateLfoButton (slot);
+    for (int t = 0; t < numModTargets; ++t)
+    {
+        auto* knob = b.depthKnobs[(size_t) t].get();
+        auto* s = getModTargetSlider (slot, t);
+
+        if (knob == nullptr || s == nullptr)
+            continue;
+
+        // Oben links am Regler (Drehregler: am Kreis, Fader: neben der Schiene)
+        const auto r = s->getBounds();
+        const int x = s->isRotary() ? r.getX() + 2 : r.getCentreX() - ModDepthKnob::size - 6;
+        knob->setBounds (x, r.getY(), ModDepthKnob::size, ModDepthKnob::size);
+        knob->toFront (false);
+    }
 }
 
-void EditorContent::positionModPanel()
+void EditorContent::refreshDepthKnobs (int slot)
 {
-    if (modPanel == nullptr)
+    const bool used = isCutSlot (slot) || usedState[(size_t) slot];
+
+    for (int t = 0; t < numModTargets; ++t)
+        if (auto* knob = bands[(size_t) slot].depthKnobs[(size_t) t].get())
+        {
+            auto* s = getModTargetSlider (slot, t);
+            knob->refresh (used && s != nullptr && s->isVisible());
+        }
+}
+
+EditorContent::ModTargetHit EditorContent::findModTarget (juce::Point<int> pos)
+{
+    const bool inStrip = viewport.getBounds().contains (pos);
+
+    for (int slot = 0; slot < numSlots; ++slot)
+    {
+        const bool cut = isCutSlot (slot);
+
+        if (! cut && (! usedState[(size_t) slot] || ! inStrip))
+            continue;
+
+        for (int t = 0; t < numModTargets; ++t)
+        {
+            auto* s = getModTargetSlider (slot, t);
+
+            if (s == nullptr || ! s->isShowing())
+                continue;
+
+            if (getLocalArea (s, s->getLocalBounds()).contains (pos))
+                return { slot, t, s };
+        }
+    }
+
+    return {};
+}
+
+void EditorContent::handleModDrag (int lfo, const juce::MouseEvent& e, bool released)
+{
+    const auto pos = e.getEventRelativeTo (this).getPosition();
+
+    if (released)
+    {
+        const auto hit = findModTarget (pos);
+        dragOverlay.setVisible (false);
+
+        if (hit.slot >= 0)
+        {
+            audioProcessor.assignLfo (stage, hit.slot, hit.target, lfo);
+            selectBand (hit.slot);
+            refreshDepthKnobs (hit.slot);
+        }
+
+        return;
+    }
+
+    // Am Rand des Bandbereichs weiterscrollen
+    if (viewport.getBounds().expanded (0, 40).contains (pos))
+    {
+        const auto vp = pos - viewport.getPosition();
+        viewport.autoScroll (vp.x, vp.y, 30, 10);
+    }
+
+    dragOverlay.lfo = lfo;
+    dragOverlay.mouse = pos;
+    dragOverlay.hit = findModTarget (pos);
+
+    if (! dragOverlay.isVisible())
+    {
+        dragOverlay.setBounds (getLocalBounds());
+        dragOverlay.setVisible (true);
+    }
+
+    dragOverlay.toFront (false);
+    dragOverlay.repaint();
+}
+
+void EditorContent::DragOverlay::paint (juce::Graphics& g)
+{
+    if (lfo < 0)
         return;
 
-    // Ueber dem LFO-Knopf des Bands (liegt im Bandbereich, der Analyzer bleibt frei)
-    auto& button = bands[(size_t) modPanel->getSlot()].lfoButton;
-    const auto b = getLocalArea (&button, button.getLocalBounds());
-    const int w = ModPanel::panelWidth, h = modPanel->getPreferredHeight();
-    const int x = juce::jlimit (10, getWidth() - w - 10, b.getCentreX() - w / 2);
-    const int y = juce::jlimit (analyzer.getBottom() + 4, getHeight() - h - 4, b.getY() - h - 6);
-    modPanel->setBounds (x, y, w, h);
-    modPanel->toFront (false);
+    const auto colour = lfoColour (lfo);
+    auto& o = owner;
+
+    // Alle moeglichen Ziele dezent markieren, das Ziel unter der Maus deutlich
+    g.saveState();
+    for (int slot = 0; slot < numSlots; ++slot)
+    {
+        if (! isCutSlot (slot) && ! o.usedState[(size_t) slot])
+            continue;
+
+        for (int t = 0; t < numModTargets; ++t)
+        {
+            auto* s = o.getModTargetSlider (slot, t);
+
+            if (s == nullptr || ! s->isShowing())
+                continue;
+
+            auto area = o.getLocalArea (s, s->getLocalBounds());
+
+            if (! isCutSlot (slot))
+                area = area.getIntersection (o.viewport.getBounds());
+
+            if (area.isEmpty())
+                continue;
+
+            const bool isHit = slot == hit.slot && t == hit.target;
+            g.setColour (colour.withAlpha (isHit ? 0.22f : 0.06f));
+            g.fillRoundedRectangle (area.toFloat().reduced (1.0f), 6.0f);
+            g.setColour (colour.withAlpha (isHit ? 1.0f : 0.35f));
+            g.drawRoundedRectangle (area.toFloat().reduced (1.0f), 6.0f, isHit ? 2.0f : 1.0f);
+        }
+    }
+    g.restoreState();
+
+    // Am Mauszeiger: Kreis in LFO-Farbe mit Nummer
+    const auto m = mouse.toFloat();
+    g.setColour (colour);
+    g.fillEllipse (m.x - 9.0f, m.y - 9.0f, 18.0f, 18.0f);
+    g.setColour (juce::Colours::black);
+    g.setFont (juce::FontOptions (11.0f, juce::Font::bold));
+    g.drawText (juce::String (lfo + 1), juce::Rectangle<float> (m.x - 9.0f, m.y - 9.0f, 18.0f, 18.0f), juce::Justification::centred);
 }
 
 void EditorContent::syncTypeBox (int band)
@@ -371,13 +486,9 @@ void EditorContent::timerCallback()
         if (! isCutSlot (b) && ! usedState[(size_t) b])
             continue;
 
-        updateLfoButton (b);
+        refreshDepthKnobs (b);
         bands[(size_t) b].modRings->refresh();
     }
-
-    // Band mit offenem LFO-Fenster wurde entfernt
-    if (modPanel != nullptr && ! audioProcessor.isBandUsed (stage, modPanel->getSlot()))
-        closeModPanel();
 }
 
 std::array<int, maxBands> EditorContent::computeColumnOrder() const
@@ -600,10 +711,9 @@ void EditorContent::layoutColumn (int i, juce::Rectangle<int> colArea)
         layoutCell (col.removeFromTop (96), b.slopeLabel, b.slope);
         col.removeFromTop (8);
         layoutCell (col.removeFromTop (96), b.qLabel, b.q);
-        col.removeFromTop (10);
-        b.lfoButton.setBounds (col.removeFromTop (22).reduced (14, 0));
         b.modRings->setBounds (colArea);
         b.modRings->toFront (false);
+        positionDepthKnobs (i);
         return;
     }
 
@@ -633,13 +743,7 @@ void EditorContent::layoutColumn (int i, juce::Rectangle<int> colArea)
 
     // Umschalter fuer den Spectral-Modus direkt ueber Thresh/Range
     col.removeFromBottom (4);
-    {
-        // Spectral und LFO nebeneinander
-        auto buttonRow = col.removeFromBottom (20).reduced (6, 0);
-        b.lfoButton.setBounds (buttonRow.removeFromRight (46));
-        buttonRow.removeFromRight (4);
-        b.spectralButton.setBounds (buttonRow);
-    }
+    b.spectralButton.setBounds (col.removeFromBottom (20).reduced (14, 0));
     col.removeFromBottom (4);
 
     // Gain-Fader nimmt die ganze restliche Hoehe ein, Q steht daneben
@@ -656,6 +760,7 @@ void EditorContent::layoutColumn (int i, juce::Rectangle<int> colArea)
 
     b.modRings->setBounds (colArea);
     b.modRings->toFront (false);
+    positionDepthKnobs (i);
 }
 
 void EditorContent::layoutBands()
@@ -677,8 +782,10 @@ void EditorContent::layoutBands()
         for (juce::Component* c : std::initializer_list<juce::Component*> {
                  &ui.onButton, &ui.removeButton, &ui.spectralButton, &ui.smoothButton, &ui.typeBox, &ui.freq, &ui.slope, &ui.gain, &ui.q, &ui.thresh,
                  &ui.range, &ui.attack, &ui.release, &ui.freqLabel, &ui.slopeLabel, &ui.gainLabel, &ui.qLabel,
-                 &ui.threshLabel, &ui.rangeLabel, &ui.attackLabel, &ui.releaseLabel, &ui.lfoButton, ui.modRings.get() })
+                 &ui.threshLabel, &ui.rangeLabel, &ui.attackLabel, &ui.releaseLabel, ui.modRings.get() })
             c->setVisible (used);
+
+        refreshDepthKnobs (b);
 
         if (! used)
             continue;
@@ -714,7 +821,6 @@ void EditorContent::layoutBands()
     }
 
     strip.repaint();
-    positionModPanel();
 }
 
 void EditorContent::resized()

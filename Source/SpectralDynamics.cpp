@@ -47,7 +47,10 @@ void SpectralDynamics::prepare (double newSampleRate, int maxChannels)
     fftBuf.assign ((size_t) numChannels, std::vector<float> ((size_t) fftSize * 2, 0.0f));
 
     binLevelDb.assign     ((size_t) numBins, -100.0f);
+    keyLevelDb.assign     ((size_t) numBins, -100.0f);
+    keyFft.assign         ((size_t) fftSize * 2, 0.0f);
     gainDb.assign         ((size_t) numBins, 0.0f);
+    dilatedGainDb.assign  ((size_t) numBins, 0.0f);
     smoothedGainDb.assign ((size_t) numBins, 0.0f);
     gainLin.assign        ((size_t) numBins, 1.0f);
 
@@ -55,6 +58,7 @@ void SpectralDynamics::prepare (double newSampleRate, int maxChannels)
     {
         b.weight.assign   ((size_t) numBins, 0.0f);
         b.envelope.assign ((size_t) numBins, 0.0f);
+        b.keyIn.assign    ((size_t) fftSize, 0.0f);   // nur bei Sidechain benutzt
         b.active = false;
         b.settings.freq = -1.0f;   // erzwingt Neuberechnung beim naechsten setBand
         b.firstBin = 0;
@@ -79,7 +83,10 @@ void SpectralDynamics::reset()
     readPos = 0;
 
     for (auto& b : bands)
+    {
         std::fill (b.envelope.begin(), b.envelope.end(), 0.0f);
+        std::fill (b.keyIn.begin(), b.keyIn.end(), 0.0f);
+    }
 
     if (displayGainDb != nullptr)
         for (int k = 0; k < maxDisplayBins; ++k)
@@ -122,6 +129,13 @@ void SpectralDynamics::setBand (int index, const BandSettings& s, bool active)
 
     if (! b.active)
         std::fill (b.envelope.begin(), b.envelope.end(), 0.0f);
+
+    // Sidechain an/aus: Erkennung startet neu (anderes Signal)
+    if (! b.active || b.settings.externalKey != s.externalKey)
+    {
+        std::fill (b.envelope.begin(), b.envelope.end(), 0.0f);
+        std::fill (b.keyIn.begin(), b.keyIn.end(), 0.0f);
+    }
 
     b.active   = true;
     b.settings = s;
@@ -175,12 +189,19 @@ void SpectralDynamics::setBand (int index, const BandSettings& s, bool active)
     b.detectWeight = 0.5f * maxWeight;
 }
 
-void SpectralDynamics::process (float* const* channels, int numCh, int numSamples)
+void SpectralDynamics::process (float* const* channels, int numCh, int numSamples, const float* const* keys)
 {
     numCh = juce::jmin (numCh, numChannels);
 
     if (numCh <= 0 || fft == nullptr)
         return;
+
+    // Baender, die ihren Pegel am Signal einer Sidechain-Quelle erkennen
+    numKeyBands = 0;
+
+    for (int bi = 0; bi < numSlots; ++bi)
+        if (bands[(size_t) bi].active && bands[(size_t) bi].settings.externalKey)
+            keyBands[(size_t) numKeyBands++] = bi;
 
     for (int i = 0; i < numSamples; ++i)
     {
@@ -188,6 +209,13 @@ void SpectralDynamics::process (float* const* channels, int numCh, int numSample
         {
             inBuf[(size_t) ch][(size_t) fillPos] = channels[ch][i];
             channels[ch][i] = outBuf[(size_t) ch][(size_t) readPos];
+        }
+
+        for (int n = 0; n < numKeyBands; ++n)
+        {
+            const int bi = keyBands[(size_t) n];
+            const float* key = keys != nullptr ? keys[bi] : nullptr;
+            bands[(size_t) bi].keyIn[(size_t) fillPos] = key != nullptr ? key[i] : 0.0f;
         }
 
         ++fillPos;
@@ -244,6 +272,27 @@ void SpectralDynamics::processFrame()
         anyActive = true;
         float strongest = 0.0f, loudest = -100.0f;
 
+        // Sidechain: Pegel pro Bin aus dem Spektrum des Quell-Signals statt aus dem eigenen
+        const bool external = b.settings.externalKey;
+
+        if (external)
+        {
+            for (int n = 0; n < fftSize; ++n)
+                keyFft[(size_t) n] = b.keyIn[(size_t) n] * window[(size_t) n];
+
+            std::fill (keyFft.begin() + fftSize, keyFft.end(), 0.0f);
+            fft->performRealOnlyForwardTransform (keyFft.data(), true);
+
+            for (int k = b.firstBin; k <= b.lastBin; ++k)
+            {
+                const float re = keyFft[(size_t) (2 * k)];
+                const float im = keyFft[(size_t) (2 * k + 1)];
+                keyLevelDb[(size_t) k] = juce::Decibels::gainToDecibels (std::sqrt (re * re + im * im) * levelNorm, -100.0f);
+            }
+        }
+
+        const auto& level = external ? keyLevelDb : binLevelDb;
+
         for (int k = b.firstBin; k <= b.lastBin; ++k)
         {
             const float w = b.weight[(size_t) k];
@@ -252,7 +301,7 @@ void SpectralDynamics::processFrame()
                 continue;
 
             // Huellkurve auf dem linearen Pegel, wie bei der normalen Dynamik
-            const float x = juce::Decibels::decibelsToGain (binLevelDb[(size_t) k], -100.0f);
+            const float x = juce::Decibels::decibelsToGain (level[(size_t) k], -100.0f);
             float& env = b.envelope[(size_t) k];
             env = x + (x > env ? b.attackCoeff : b.releaseCoeff) * (env - x);
 
@@ -271,14 +320,30 @@ void SpectralDynamics::processFrame()
         bandLevelDisplay[(size_t) bi].store (loudest, std::memory_order_relaxed);
     }
 
-    // 4) Leicht ueber Nachbar-Bins glaetten (weniger "Zwitschern"), dann anwenden
+    // 4) Gain auf die Nachbar-Bins ausdehnen, dann leicht glaetten (weniger "Zwitschern")
+    //    und anwenden. Ein Ton verteilt sich wegen des Fensters immer auf mehrere Bins
+    //    (Hauptkeule +-2 Bins). Ohne Ausdehnen bekamen die Nachbar-Bins weniger Gain-Aenderung
+    //    als der lauteste Bin (dort ist der Pegel niedriger bzw. das Band-Gewicht kleiner), der
+    //    Ton wurde nur teilweise geregelt: bei 1 kHz ca. 9 statt 12 dB, bei 40 Hz nur ca. 6 dB,
+    //    weil schmale Baender im Bass kaum breiter als ein Bin sind.
     if (anyActive)
     {
         for (int k = 0; k < numBins; ++k)
         {
-            const float l = gainDb[(size_t) juce::jmax (0, k - 1)];
-            const float r = gainDb[(size_t) juce::jmin (numBins - 1, k + 1)];
-            smoothedGainDb[(size_t) k] = 0.25f * l + 0.5f * gainDb[(size_t) k] + 0.25f * r;
+            float strongest = gainDb[(size_t) k];
+
+            for (int n : { k - 1, k + 1 })
+                if (n >= 0 && n < numBins && std::abs (gainDb[(size_t) n]) > std::abs (strongest))
+                    strongest = gainDb[(size_t) n];
+
+            dilatedGainDb[(size_t) k] = strongest;
+        }
+
+        for (int k = 0; k < numBins; ++k)
+        {
+            const float l = dilatedGainDb[(size_t) juce::jmax (0, k - 1)];
+            const float r = dilatedGainDb[(size_t) juce::jmin (numBins - 1, k + 1)];
+            smoothedGainDb[(size_t) k] = 0.25f * l + 0.5f * dilatedGainDb[(size_t) k] + 0.25f * r;
             gainLin[(size_t) k] = juce::Decibels::decibelsToGain (smoothedGainDb[(size_t) k]);
         }
 
@@ -318,6 +383,12 @@ void SpectralDynamics::processFrame()
 
         // Eingangsfenster ebenfalls um einen Hop weiterschieben
         auto& in = inBuf[(size_t) ch];
+        std::copy (in.begin() + hopSize, in.end(), in.begin());
+    }
+
+    for (int n = 0; n < numKeyBands; ++n)
+    {
+        auto& in = bands[(size_t) keyBands[(size_t) n]].keyIn;
         std::copy (in.begin() + hopSize, in.end(), in.begin());
     }
 

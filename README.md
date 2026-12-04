@@ -5,7 +5,7 @@ gebaut mit JUCE 8.
 
 ![ParaEQ](docs/screenshot.png)
 
-**Was er kann (Version 0.12.0):**
+**Was er kann (Version 0.13.0):**
 
 - **Mehrere EQs in Reihe** (bis zu 4) in einer Plugin-Instanz: Reiter oben über dem Analyzer
   („EQ 1“, „EQ 2“ …). Klick auf einen Reiter zeigt diesen EQ, „+ EQ“ hängt einen neuen an (startet
@@ -38,7 +38,10 @@ gebaut mit JUCE 8.
 - **Spectral-Modus** pro Band (Knopf „Spectral“ über Thresh/Range): Statt das ganze Band zu
   regeln, werden nur die einzelnen Frequenzen im Band abgesenkt (oder angehoben), die den
   Threshold überschreiten. Der Rest des Bands bleibt unberührt. Gut für wandernde
-  Resonanzen. Bringt ca. 43 ms Latenz, die FL Studio automatisch ausgleicht
+  Resonanzen. Bringt ca. 43 ms Latenz, die FL Studio automatisch ausgleicht. Grenze im Bass:
+  Das Spektrum ist in ca. 23-Hz-Schritte aufgeteilt (bei 44,1/48 kHz), unter ca. 100 Hz ist
+  Spectral deshalb ungenauer (ein lauter Ton wird etwa 10 statt 12 dB abgesenkt, sehr nahe
+  Nachbartöne werden etwas mitgeregelt)
 - Analyzer mit Pre/Post-Anzeige (Klick auf die Legende), Log/Lin-Frequenzachse
 - **Zoom im Analyzer**: Knopf „Zoom“ unten links im Analyzer schaltet ihn ein/aus. Ist er an,
   zoomt das Mausrad (über einer freien Stelle) in die Frequenzachse, Ziehen verschiebt den
@@ -67,7 +70,9 @@ gebaut mit JUCE 8.
   Verbindung erscheint als orange Linie, das Band zeigt „SC“ und wird im Projekt gespeichert.
   Grenzen: rechnet die DAW die Kick-Spur nach der Bass-Spur, kommt der Pegel einen Audio-Puffer
   später an (bei 512 Samples ca. 11 ms). Gebridgte Instanzen bzw. eigene Prozesse gehen nicht.
-  Ein Band mit Sidechain läuft ohne Spectral-Modus.
+  Mit **Spectral** reagiert das Band pro Frequenz auf die Quelle: Nur die Frequenzen, die im
+  Quell-Band gerade laut sind, werden abgesenkt (z. B. nur der Grundton der Kick im Bass), das
+  Band zeigt dann „SC SPEC“.
   Schneller geht es direkt im Spektrum: **Rechtsklick auf ein Band halten und auf ein Band einer
   anderen Instanz (oder eines anderen EQs) ziehen**. Gezogen wird von der Quelle zum Ziel, also von
   der Kick zum Bass. Die orange Linie zeigt mit wandernden Pfeilen, in welche Richtung das Signal
@@ -81,13 +86,27 @@ gebaut mit JUCE 8.
 
   ![Vergleich bearbeiten](docs/screenshot_vergleich_bearbeiten.png)
 
+- **Vergleich: Farben, Sidechain-Linien, Master-RTA**: Punkte und Bereiche im Vergleich haben die
+  Farbe ihres EQs (wie die Reiter „EQ 1“, „EQ 2“ …). Eine Sidechain-Linie erscheint nur, wenn
+  mindestens einer der beiden beteiligten EQs angezeigt wird (Instanz eingeblendet und der EQ über
+  „Alle“ bzw. seinen Knopf gewählt). Ist nur ein Ende zu sehen, ist die Linie blass und das andere
+  Ende ein gestrichelter Ring. Oben zeigt ein kleiner **Master-RTA** die Summe aller eingeblendeten
+  Instanzen (weiß) und jede Instanz dünn in ihrer Farbe – nur zum Ansehen, abschaltbar mit dem
+  Häkchen „Master-RTA“.
+
+  ![Vergleich mit Master-RTA](docs/screenshot_vergleich_master.png)
+
 - **LFO-Modulation**: 4 LFOs pro Instanz (rechts unter „Output“, Reiter „1 2 3 4“). Wellenformen
   Sinus, Dreieck, Säge auf/ab, Rechteck, Sample & Hold, Zufall weich. Geschwindigkeit wahlweise
   **frei in Hz** (0,02–30 Hz) oder mit **„Sync“ im Tempo der DAW** (8 Takte bis 1/64, auch
   punktiert „.“ und Triolen „T“; läuft die DAW, sitzt der LFO fest im Taktraster). „Phase“
-  verschiebt den Startpunkt. Auf ein Band legen: Knopf **„LFO“** in der Band-Spalte (neben
-  „Spectral“, bei Low/High Cut unter „Reso“) → LFO wählen und pro Ziel die Tiefe einstellen:
-  Freq, Gain, Q, Thresh, Range (Low/High Cut: Freq, Reso). Die Tiefe ist in % des Reglerwegs,
+  verschiebt den Startpunkt. **Zuweisen per Drag & Drop** (wie in Serum): den kleinen Griff
+  oben rechts im LFO-Fenster (Pfeilkreuz mit LFO-Nummer) auf einen Regler ziehen – Freq, Gain,
+  Q, Thresh, Range (Low/High Cut: Freq, Reso). Beim Ziehen leuchten alle möglichen Ziele auf.
+  Danach sitzt oben links am Regler ein kleiner Knopf in der LFO-Farbe: **hoch/runter ziehen =
+  Tiefe** (bipolar, startet bei +25 %), Doppelklick = 0, **Rechtsklick = Menü** (Modulation
+  entfernen, Tiefe umkehren, auf anderen LFO umstellen). Jeder Regler kann einen eigenen LFO
+  haben, auch innerhalb eines Bands. Die Tiefe ist in % des Reglerwegs,
   negativ = gegenläufig. Die Regler selbst bleiben stehen (Automation bleibt unberührt), um
   jeden modulierten Regler läuft ein farbiger Ring mit dem Bereich und der momentanen Position;
   im Analyzer bewegt sich die Kurve mit (eingestellte Kurve gestrichelt) und ein Ring in der
@@ -95,6 +114,8 @@ gebaut mit JUCE 8.
   die Kurven mit der Modulation.
 
   ![LFO-Modulation](docs/screenshot_lfo.png)
+
+  ![LFO per Drag & Drop](docs/screenshot_lfo_dragdrop.png)
 
 ---
 
