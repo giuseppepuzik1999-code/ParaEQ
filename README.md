@@ -30,7 +30,8 @@ gebaut mit JUCE 8.
   Stelle im Analyzer oder Rechtsklick → „Band hier hinzufügen“. Entfernen mit dem „×“ oben in
   der Band-Spalte oder Rechtsklick auf den Punkt → „Band entfernen“. Start: 3 Bänder
   (Low Shelf 100 Hz, Peak 1 kHz, High Shelf 8 kHz). Viele Bänder: Bandbereich seitlich scrollen
-- Bandtypen: Peak, Low Shelf, High Shelf, Filter-Ordnung (Steilheit) per Drehregler
+- Bandtypen: Peak, Low Shelf, High Shelf, Low Cut (Hochpass), High Cut (Tiefpass), Filter-Ordnung (Steilheit) per Drehregler.
+  Jedes Band kann ein Hoch- oder Tiefpass sein (Typ-Auswahl oder Rechtsklick > Typ), zusätzlich zu den festen Low/High-Cut-Filtern.
 - **Low Cut und High Cut** sind feste, eigene Filter (ganz links/rechts, Punkte „LC“/„HC“),
   Voreinstellung 20 Hz / 20 kHz. Alte Projekte laden weiter und klingen gleich: ein Band, das dort
   Low Cut oder High Cut war, wird automatisch zum festen Filter

@@ -298,6 +298,54 @@ public:
             expectWithinAbsoluteError (measureGainDb (proc, 100.0f), 0.0f, 0.5f);
         }
 
+        beginTest ("Jedes Band kann Low Cut (Hochpass) oder High Cut (Tiefpass) sein");
+        {
+            auto procOwner = std::make_unique<EQAudioProcessor>();   // auf dem Heap (Stack unter Windows nur 1 MB)
+            auto& proc = *procOwner;
+            setParam (proc, paramId (highCutSlot, "on"), 0.0f);
+
+            // Band 1: Peak mit schmalem Q und +12 dB -> Low Cut. Q wird auf "flach" zurueckgesetzt,
+            // Gain und Dynamik wirken bei Cuts nicht.
+            setParam (proc, paramId (0, "freq"), 1000.0f);
+            setParam (proc, paramId (0, "q"), 5.0f);
+            setParam (proc, paramId (0, "gain"), 12.0f);
+            setParam (proc, paramId (0, "range"), -12.0f);
+            proc.setBandType (0, 0, typeLowCut);
+
+            auto s = proc.getBandSettings (0, 0);
+            expectEquals (s.type, (int) typeLowCut);
+            expectWithinAbsoluteError (s.q, flatCutQ, 0.01f);
+            expect (! hasDynamics (s));
+            expectLessThan (measureGainDb (proc, 50.0f), -20.0f);
+            expectWithinAbsoluteError (measureGainDb (proc, 10000.0f), 0.0f, 0.5f);
+
+            // Band 2: High Cut 2 kHz, 24 dB/oct
+            setParam (proc, paramId (1, "freq"), 2000.0f);
+            setParam (proc, paramId (1, "slope"), 3.0f);
+            proc.setBandType (0, 1, typeHighCut);
+            expectLessThan (measureGainDb (proc, 15000.0f), -40.0f);
+
+            // Low Cut -> High Cut: Resonanz bleibt (beides Cuts); Cut -> Peak: Q wieder 1
+            setParam (proc, paramId (0, "q"), 2.0f);
+            proc.setBandType (0, 0, typeHighCut);
+            expectWithinAbsoluteError (proc.getBandSettings (0, 0).q, 2.0f, 0.01f);
+            proc.setBandType (0, 0, typePeak);
+            expectWithinAbsoluteError (proc.getBandSettings (0, 0).q, 1.0f, 0.01f);
+            expectWithinAbsoluteError (measureGainDb (proc, 1000.0f), 12.0f, 0.5f);   // Gain wirkt wieder
+
+            // Speichern/Laden behaelt den Typ
+            juce::MemoryBlock state;
+            proc.getStateInformation (state);
+            auto loadedOwner = std::make_unique<EQAudioProcessor>();
+            loadedOwner->setStateInformation (state.getData(), (int) state.getSize());
+            expectEquals (loadedOwner->getBandSettings (0, 1).type, (int) typeHighCut);
+
+            // Range-Modus: normale Baender sind Bereiche, der Cut-Typ wirkt dort nicht
+            proc.setRangeMode (0, true);
+            setParam (proc, paramId (0, "gain"), 0.0f);
+            expectWithinAbsoluteError (measureGainDb (proc, 15000.0f), 0.0f, 0.5f);
+        }
+
         beginTest ("Standard: 3 Baender, Low Cut und High Cut vorhanden");
         {
             auto procOwner = std::make_unique<EQAudioProcessor>();   // auf dem Heap (Stack unter Windows nur 1 MB)
