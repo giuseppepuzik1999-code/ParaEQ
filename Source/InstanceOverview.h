@@ -11,6 +11,7 @@
 //  - Instanzen aus- und wieder einblenden (Haekchen)
 //  - die Spektren (RTA nach dem EQ) und EQ-Kurven aller sichtbaren Instanzen untereinander,
 //    mit gleicher Frequenzachse, damit man sie direkt vergleichen kann
+//  - kleiner Master-RTA oben: Summe aller eingeblendeten Instanzen (nur Anzeige, abschaltbar)
 //  - "Oeffnen" zeigt die Instanz im aktuellen Fenster zum Bearbeiten
 class InstanceOverview : public juce::Component,
                          private juce::ChangeListener,
@@ -34,6 +35,7 @@ public:
 
     class Row;
     class LinkLayer;
+    class MasterRta;
 
 private:
     void changeListenerCallback (juce::ChangeBroadcaster*) override;
@@ -48,11 +50,15 @@ private:
 
     juce::TextButton sortButton { "Nach Name sortieren" };
     juce::TextButton showAllButton { "Alle einblenden" };
+    juce::ToggleButton masterToggle { "Master-RTA" };
+    juce::Rectangle<int> hintArea;
+    static constexpr int masterHeight = 92;
 
     juce::Viewport viewport;
     juce::Component rowHolder;
     std::vector<std::unique_ptr<Row>> rows;
     std::unique_ptr<LinkLayer> linkLayer;
+    std::unique_ptr<MasterRta> masterRta;   // kleiner Master-RTA (nur Anzeige)
 
     juce::dsp::FFT fft { 13 };   // 8192 Samples, wie der Haupt-Analyzer
 

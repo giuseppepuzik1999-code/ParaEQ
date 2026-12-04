@@ -23,9 +23,9 @@ namespace
 
     // Sidechain-Linie mit Signalrichtung: duenne Linie, darauf kleine Pfeile (Chevrons), die
     // langsam von der Quelle zum Ziel wandern, und eine Pfeilspitze am Ziel
-    void drawFlowPath (juce::Graphics& g, const juce::Path& path, juce::Colour colour, bool active)
+    void drawFlowPath (juce::Graphics& g, const juce::Path& path, juce::Colour colour, bool active, float fade = 1.0f)
     {
-        g.setColour (colour.withAlpha (active ? 0.6f : 0.35f));
+        g.setColour (colour.withAlpha ((active ? 0.6f : 0.35f) * fade));
         g.strokePath (path, juce::PathStrokeType (1.4f));
 
         const float length = path.getLength();
@@ -52,7 +52,7 @@ namespace
             g.strokePath (c, juce::PathStrokeType (thickness, juce::PathStrokeType::curved, juce::PathStrokeType::rounded));
         };
 
-        g.setColour (colour.withAlpha (active ? 1.0f : 0.75f));
+        g.setColour (colour.withAlpha ((active ? 1.0f : 0.75f) * fade));
 
         for (float d = phase + 10.0f; d < length - 16.0f; d += spacing)
             chevron (d, 4.0f, 1.8f);
@@ -176,7 +176,9 @@ public:
         addChildComponent (closeEditButton);
 
         currentTap().addReader();
+        processor.getCompareTap().addReader();   // Ausgang fuer den Master-RTA
         spectrumDb.fill (specMinDb);
+        outputDb.fill (specMinDb);
         eqDb.fill (0.0f);
         for (auto& c : stageDb)
             c.fill (0.0f);
@@ -193,6 +195,7 @@ public:
         freqAtt.reset();
         qAtt.reset();
         currentTap().removeReader();
+        processor.getCompareTap().removeReader();
     }
 
     // Welcher EQ in dieser Zeile gezeigt wird: -1 = alle zusammen (Ausgang des Plugins)
@@ -210,6 +213,10 @@ public:
 
     EQAudioProcessor& getProcessor() const { return processor; }
     bool isHiddenRow() const { return hidden; }
+
+    // Fuer den Master-RTA: Spektrum am Ausgang der Instanz (dBFS je Bildpunkt) und ihre Farbe
+    const std::array<float, (size_t) numPoints>& getOutputSpectrum() const { return outputDb; }
+    juce::Colour getAccent() const { return trackColour.value_or (own ? ownColour : juce::Colours::grey); }
 
     void refresh()
     {
@@ -259,7 +266,14 @@ public:
             selectBand (-1, -1);
 
         updateEditorState();
-        updateSpectrum (fft);
+        updateSpectrum (fft, currentTap(), lastWritten, spectrumDb);
+
+        // Ausgang des Plugins fuer den Master-RTA (bei "Alle" ist das schon das Zeilen-Spektrum)
+        if (viewStage < 0)
+            outputDb = spectrumDb;
+        else
+            updateSpectrum (fft, processor.getCompareTap(), lastWrittenOutput, outputDb);
+
         updateEqCurve();
         repaint (spectrumArea());
     }
@@ -614,6 +628,19 @@ public:
         return handlePos (stage, band, true);
     }
 
+    // Wird das Band in dieser Zeile gerade gezeigt? (Zeile eingeblendet und sein EQ ausgewaehlt bzw. "Alle")
+    bool isBandShown (int stage) const
+    {
+        return ! hidden && stageVisible (stage);
+    }
+
+    // Wo das Band laege, auch wenn es gerade nicht gezeigt wird (ausgeblendete Zeile: im schmalen
+    // Streifen bei seiner Frequenz). Fuer Sidechain-Linien, deren anderes Ende sichtbar ist.
+    std::optional<juce::Point<float>> linkPoint (int stage, int band) const
+    {
+        return handlePos (stage, band, true, true);
+    }
+
     //--------------------------------------------------------------------------
     // Band zum Bearbeiten auswaehlen (-1 = keins): Regler mit den Parametern der Instanz verbinden.
     // Die Regler setzen die Parameter wie das Plugin-Fenster der Instanz (mit Host-Benachrichtigung).
@@ -641,7 +668,7 @@ public:
             attach (freqKnob, "freq", freqAtt);
             attach (qKnob, "q", qAtt);
 
-            const auto c = bandColour (selSlot);
+            const auto c = stageColour (selStage);   // Farbe des EQs, zu dem das Band gehoert
             for (auto* k : { &freqKnob, &qKnob })
             {
                 k->setColour (juce::Slider::rotarySliderFillColourId, c);
@@ -863,9 +890,9 @@ private:
 
     // Griff eines Bands im Spektrum: Punkt (Node-Modus, Cuts auf der 0-dB-Linie) bzw. Mitte des
     // Bereichs (Range-Modus). withDynamics: momentane Gain-Aenderung der Dynamik dazu.
-    std::optional<juce::Point<float>> handlePos (int stage, int slot, bool withDynamics) const
+    std::optional<juce::Point<float>> handlePos (int stage, int slot, bool withDynamics, bool evenIfHidden = false) const
     {
-        if (hidden || stage < 0 || stage >= processor.getNumStages() || slot < 0 || slot >= numSlots
+        if ((hidden && ! evenIfHidden) || stage < 0 || stage >= processor.getNumStages() || slot < 0 || slot >= numSlots
             || ! processor.isBandUsed (stage, slot))
             return std::nullopt;
 
@@ -1107,7 +1134,7 @@ private:
             return;
 
         const auto panel = editorBounds();
-        const auto c = bandColour (selSlot);
+        const auto c = stageColour (selStage);
 
         g.setColour (juce::Colours::black.withAlpha (0.3f));
         g.fillRoundedRectangle (panel.toFloat(), 5.0f);
@@ -1186,7 +1213,7 @@ private:
             {
                 for (const auto& r : getRanges (k))
                 {
-                    const auto c = bandColour (r.slot);
+                    const auto c = stageColour (k);   // alle Griffe in der Farbe ihres EQs
                     const bool sel = (k == selStage && r.slot == selSlot);
                     const float x0 = xAtFreq (r.lo), x1 = xAtFreq (r.hi);
 
@@ -1229,7 +1256,7 @@ private:
                     continue;
 
                 const auto s = processor.getBandSettings (k, slot);
-                const auto c = bandColour (slot);
+                const auto c = stageColour (k);
                 const bool sel = (k == selStage && slot == selSlot);
                 const bool act = isActive (k, slot, false);
                 const float r = sel ? 6.5f : (act ? 5.5f : 4.5f);
@@ -1257,7 +1284,7 @@ private:
 
                 g.setColour (juce::Colours::black.withAlpha (0.6f));
                 g.fillRoundedRectangle (box, 3.0f);
-                g.setColour (bandColour (selSlot));
+                g.setColour (stageColour (selStage));
                 g.setFont (juce::FontOptions (11.0f, juce::Font::bold));
                 g.drawText (text, box, juce::Justification::centred);
             }
@@ -1354,17 +1381,17 @@ private:
         return getLocalBounds().withTrimmedLeft (listWidth).withTrimmedRight (10).reduced (0, 6);
     }
 
-    void updateSpectrum (juce::dsp::FFT& fft)
+    void updateSpectrum (juce::dsp::FFT& fft, SpectrumTap& tap, juce::uint32& lastW,
+                         std::array<float, (size_t) numPoints>& dest)
     {
-        auto& tap = currentTap();
         const auto written = tap.getSamplesWritten();
-        const bool gotNew = written != lastWritten;
-        lastWritten = written;
+        const bool gotNew = written != lastW;
+        lastW = written;
 
         if (! gotNew)
         {
             // Kein Audio (DAW gestoppt): Spektrum langsam abklingen lassen
-            for (auto& v : spectrumDb)
+            for (auto& v : dest)
                 v = juce::jmax (specMinDb, v - 1.5f);
             return;
         }
@@ -1397,7 +1424,7 @@ private:
                 m = juce::jmax (m, fftData[(size_t) b]);
 
             const float db = juce::jlimit (specMinDb, specMaxDb + 12.0f, juce::Decibels::gainToDecibels (m * scale, specMinDb));
-            auto& s = spectrumDb[(size_t) i];
+            auto& s = dest[(size_t) i];
             s += (db - s) * (db > s ? 0.5f : 0.15f);   // schneller Anstieg, langsamer Abfall
         }
     }
@@ -1557,6 +1584,8 @@ private:
     std::array<float, (size_t) SpectrumTap::size> samples {};
     std::array<float, (size_t) SpectrumTap::size * 2> fftData {};
     std::array<float, (size_t) numPoints> spectrumDb {};
+    std::array<float, (size_t) numPoints> outputDb {};   // Ausgang des Plugins (Master-RTA)
+    juce::uint32 lastWrittenOutput = 0;
     std::array<float, (size_t) numPoints> eqDb {};
     std::array<std::array<float, (size_t) numPoints>, maxEqStages> stageDb {};
     juce::uint32 lastWritten = 0;
@@ -1614,19 +1643,30 @@ public:
                         continue;
 
                     auto* sourceRow = findRow (registry.findByUid (link->sourceUid));
-                    const auto pt = targetRow->bandPoint (k, b);
 
-                    if (sourceRow == nullptr || ! pt.has_value())
+                    if (sourceRow == nullptr)
                         continue;
 
-                    const auto ps = sourceRow->bandPoint (link->sourceStage, link->sourceBand);
+                    // Linie nur, wenn mindestens einer der beiden beteiligten EQs angezeigt wird
+                    // (Zeile eingeblendet und der EQ ausgewaehlt bzw. "Alle"). Ist nur einer zu sehen,
+                    // fuehrt die Linie blass zur Stelle des anderen Bands (hohler, gestrichelter Ring).
+                    const bool shownS = sourceRow->isBandShown (link->sourceStage);
+                    const bool shownT = targetRow->isBandShown (k);
 
-                    if (! ps.has_value())
+                    if (! shownS && ! shownT)
+                        continue;
+
+                    const auto ps = sourceRow->linkPoint (link->sourceStage, link->sourceBand);
+                    const auto pt = targetRow->linkPoint (k, b);
+
+                    if (! ps.has_value() || ! pt.has_value())
                         continue;
 
                     const auto a = *ps + sourceRow->getPosition().toFloat();
                     const auto t = *pt + targetRow->getPosition().toFloat();
                     const bool active = std::abs (target.getDynamicGainDb (k, b)) > 0.1f;
+                    const bool partial = ! (shownS && shownT);
+                    const float fade = partial ? 0.45f : 1.0f;
 
                     // Bogen nach rechts, damit er sich von der Kurve abhebt
                     juce::Path path;
@@ -1634,12 +1674,30 @@ public:
                     const float bulge = juce::jlimit (30.0f, 120.0f, std::abs (t.y - a.y) * 0.3f);
                     path.cubicTo (a.translated (bulge, (t.y - a.y) * 0.25f), t.translated (bulge, (a.y - t.y) * 0.25f), t);
 
-                    drawFlowPath (g, path, sidechainColour, active);
+                    drawFlowPath (g, path, sidechainColour, active, fade);
 
-                    // Quelle: Ring, Ziel: Ring (heller, wenn die Dynamik gerade arbeitet)
-                    g.setColour (sidechainColour.withAlpha (active ? 0.95f : 0.6f));
-                    g.drawEllipse (juce::Rectangle<float> (13.0f, 13.0f).withCentre (a), 2.0f);
-                    g.drawEllipse (juce::Rectangle<float> (active ? 15.0f : 13.0f, active ? 15.0f : 13.0f).withCentre (t), 2.0f);
+                    // Quelle: Ring, Ziel: Ring (heller, wenn die Dynamik gerade arbeitet).
+                    // Nicht angezeigtes Ende: gestrichelter Ring
+                    auto ring = [&] (juce::Point<float> c, float d, bool shown)
+                    {
+                        g.setColour (sidechainColour.withAlpha ((active ? 0.95f : 0.6f) * (shown ? 1.0f : 0.6f)));
+                        const auto r = juce::Rectangle<float> (d, d).withCentre (c);
+
+                        if (shown)
+                        {
+                            g.drawEllipse (r, 2.0f);
+                            return;
+                        }
+
+                        juce::Path circle, dashed;
+                        circle.addEllipse (r);
+                        const float dashes[] = { 2.5f, 2.5f };
+                        juce::PathStrokeType (1.5f).createDashedStroke (dashed, circle, dashes, 2);
+                        g.fillPath (dashed);
+                    };
+
+                    ring (a, 13.0f, shownS);
+                    ring (t, active ? 15.0f : 13.0f, shownT);
                 }
             }
         }
@@ -1698,6 +1756,130 @@ private:
 };
 
 //==============================================================================
+// Kleiner Master-RTA ueber den Zeilen: Summe der Spektren aller eingeblendeten Instanzen
+// (Ausgang jeder Instanz, Leistungen addiert), duenn darueber jede Instanz in ihrer Farbe.
+// Nur Anzeige, keine Bedienung. Gleiche Frequenzachse wie die Zeilen.
+class InstanceOverview::MasterRta : public juce::Component
+{
+public:
+    explicit MasterRta (InstanceOverview& o) : overview (o)
+    {
+        setInterceptsMouseClicks (false, false);
+    }
+
+    juce::Rectangle<float> spectrumArea() const
+    {
+        const int w = getWidth() - overview.viewport.getScrollBarThickness();
+        return getLocalBounds().withRight (w).withTrimmedLeft (listWidth).withTrimmedRight (10).reduced (0, 3).toFloat();
+    }
+
+    void paint (juce::Graphics& g) override
+    {
+        constexpr float topDb = 6.0f;   // Summe kann ueber 0 dBFS liegen
+        const auto area = spectrumArea();
+
+        // Beschriftung links
+        std::vector<const Row*> shown;
+        for (auto& r : overview.rows)
+            if (! r->isHiddenRow())
+                shown.push_back (r.get());
+
+        g.setColour (juce::Colours::white.withAlpha (0.04f));
+        g.fillRoundedRectangle (getLocalBounds().toFloat().withRight (area.getRight() + 8.0f).reduced (2.0f, 1.0f), 5.0f);
+
+        g.setColour (juce::Colours::white);
+        g.setFont (juce::FontOptions (14.0f, juce::Font::bold));
+        g.drawText ("Master", 42, 6, listWidth - 50, 20, juce::Justification::centredLeft);
+        g.setColour (juce::Colours::white.withAlpha (0.55f));
+        g.setFont (juce::FontOptions (12.0f));
+        g.drawFittedText (juce::String::fromUTF8 ("Summe aller eingeblendeten Instanzen (")
+                              + juce::String ((int) shown.size()) + juce::String::fromUTF8 (")\nnur Anzeige \xc2\xb7 farbig = einzelne Instanzen"),
+                          juce::Rectangle<int> (42, 28, listWidth - 50, 34), juce::Justification::topLeft, 2);
+
+        g.setColour (juce::Colours::black.withAlpha (0.35f));
+        g.fillRoundedRectangle (area, 4.0f);
+
+        // Raster: Frequenzen wie in den Zeilen, dazu 0 / -30 / -60 dBFS
+        auto yAt = [&] (float db) { return juce::jmap (juce::jlimit (specMinDb, topDb, db), specMinDb, topDb, area.getBottom(), area.getY()); };
+        auto xAt = [&] (int i) { return area.getX() + area.getWidth() * (float) i / (float) (numPoints - 1); };
+
+        g.setColour (juce::Colours::white.withAlpha (0.08f));
+        for (float f : { 50.0f, 100.0f, 200.0f, 500.0f, 1000.0f, 2000.0f, 5000.0f, 10000.0f })
+            g.drawVerticalLine ((int) (area.getX() + freqToX (f, area.getWidth())), area.getY(), area.getBottom());
+
+        g.setFont (juce::FontOptions (10.0f));
+        for (float db : { 0.0f, -30.0f, -60.0f })
+        {
+            g.setColour (juce::Colours::white.withAlpha (0.08f));
+            g.drawHorizontalLine ((int) yAt (db), area.getX(), area.getRight());
+            g.setColour (juce::Colours::white.withAlpha (0.35f));
+            g.drawText (juce::String ((int) db), juce::Rectangle<float> (area.getX() + 3.0f, yAt (db) + 1.0f, 30.0f, 10.0f),
+                        juce::Justification::centredLeft);
+        }
+
+        if (shown.empty())
+            return;
+
+        g.saveState();
+        g.reduceClipRegion (area.toNearestInt());
+
+        auto pathOf = [&] (auto&& dbAt, bool closed)
+        {
+            juce::Path p;
+
+            if (closed)
+                p.startNewSubPath (area.getX(), area.getBottom());
+
+            for (int i = 0; i < numPoints; ++i)
+            {
+                const auto pt = juce::Point<float> (xAt (i), yAt (dbAt (i)));
+                if (i == 0 && ! closed) p.startNewSubPath (pt);
+                else                    p.lineTo (pt);
+            }
+
+            if (closed)
+            {
+                p.lineTo (area.getRight(), area.getBottom());
+                p.closeSubPath();
+            }
+
+            return p;
+        };
+
+        // Summe: Leistungen addieren (unkorrelierte Signale)
+        auto sumDb = [&] (int i)
+        {
+            double power = 0.0;
+            for (auto* r : shown)
+                power += std::pow (10.0, r->getOutputSpectrum()[(size_t) i] / 10.0);
+            return (float) (10.0 * std::log10 (juce::jmax (power, 1.0e-12)));
+        };
+
+        const auto sum = pathOf (sumDb, true);
+        g.setColour (juce::Colours::white.withAlpha (0.16f));
+        g.fillPath (sum);
+        g.setColour (juce::Colours::white.withAlpha (0.8f));
+        g.strokePath (sum, juce::PathStrokeType (1.3f));
+
+        // Einzelne Instanzen duenn in ihrer Farbe (bei nur einer Instanz waere das dieselbe Linie)
+        if (shown.size() > 1)
+        {
+            for (auto* r : shown)
+            {
+                const auto& spec = r->getOutputSpectrum();
+                g.setColour (r->getAccent().withAlpha (0.6f));
+                g.strokePath (pathOf ([&] (int i) { return spec[(size_t) i]; }, false), juce::PathStrokeType (1.0f));
+            }
+        }
+
+        g.restoreState();
+    }
+
+private:
+    InstanceOverview& overview;
+};
+
+//==============================================================================
 InstanceOverview::InstanceOverview (EQAudioProcessor& ownProcessor)
     : own (ownProcessor)
 {
@@ -1712,6 +1894,14 @@ InstanceOverview::InstanceOverview (EQAudioProcessor& ownProcessor)
             registry.setHidden (*p, false);
     };
     addAndMakeVisible (showAllButton);
+
+    masterToggle.setTooltip (juce::String::fromUTF8 ("Kleinen Master-RTA (Summe aller eingeblendeten Instanzen) zeigen"));
+    masterToggle.setToggleState (true, juce::dontSendNotification);
+    masterToggle.onClick = [this] { resized(); repaint(); };
+    addAndMakeVisible (masterToggle);
+
+    masterRta = std::make_unique<MasterRta> (*this);
+    addAndMakeVisible (*masterRta);
 
     linkLayer = std::make_unique<LinkLayer> (*this);
     rowHolder.addAndMakeVisible (*linkLayer);
@@ -1730,6 +1920,7 @@ InstanceOverview::~InstanceOverview()
     InstanceRegistry::get().removeChangeListener (this);
     rows.clear();
     linkLayer.reset();
+    masterRta.reset();
 }
 
 void InstanceOverview::visibilityChanged()
@@ -1800,6 +1991,9 @@ void InstanceOverview::timerCallback()
         r->update (fft);
 
     linkLayer->repaint();
+
+    if (masterRta->isVisible())
+        masterRta->repaint();
 }
 
 void InstanceOverview::resized()
@@ -1810,6 +2004,21 @@ void InstanceOverview::resized()
     sortButton.setBounds (buttons.removeFromLeft (150));
     buttons.removeFromLeft (8);
     showAllButton.setBounds (buttons.removeFromLeft (120));
+    buttons.removeFromLeft (8);
+    masterToggle.setBounds (buttons.removeFromLeft (100));
+
+    // Hinweise rechts neben den Knoepfen
+    hintArea = buttons.withTrimmedLeft (12);
+
+    // Master-RTA zwischen Knoepfen und Zeilen (gleiche Breite wie die Zeilen)
+    const bool showMaster = masterToggle.getToggleState() && area.getHeight() > 260;
+    masterRta->setVisible (showMaster);
+
+    if (showMaster)
+    {
+        area.removeFromTop (4);
+        masterRta->setBounds (area.removeFromTop (masterHeight));
+    }
 
     area.removeFromTop (headerHeight - 28);
     viewport.setBounds (area);
@@ -1864,8 +2073,9 @@ void InstanceOverview::paint (juce::Graphics& g)
     }
 
     g.drawText ("Instanz", juce::Rectangle<int> (vp.getX() + 10, vp.getY() - 18, 200, 16), juce::Justification::centredLeft);
-    g.drawText (juce::String::fromUTF8 ("Spektrum nach dem EQ  \xc2\xb7  wei\xc3\x9f" "e Linie = EQ-Kurve (\xc2\xb1" "24 dB)  \xc2\xb7  farbig = einzelne EQs  \xc2\xb7  orange = Sidechain (Pfeile: Quelle \xe2\x86\x92 Ziel)"),
-                juce::Rectangle<int> (vp.getX() + listWidth, vp.getY() - 48, vp.getWidth() - listWidth - 10, 18), juce::Justification::centredRight);
-    g.drawText (juce::String::fromUTF8 ("Band anklicken = Regler  \xc2\xb7  ziehen = bearbeiten  \xc2\xb7  Rechtsklick ziehen = Sidechain"),
-                juce::Rectangle<int> (vp.getX() + listWidth, vp.getY() - 34, vp.getWidth() - listWidth - 10, 14), juce::Justification::centredRight);
+    auto hints = hintArea;
+    g.drawFittedText (juce::String::fromUTF8 ("Spektrum nach dem EQ  \xc2\xb7  wei\xc3\x9f" "e Linie = EQ-Kurve (\xc2\xb1" "24 dB)  \xc2\xb7  Kurven und Punkte in der Farbe ihres EQs  \xc2\xb7  orange = Sidechain (Pfeile: Quelle \xe2\x86\x92 Ziel)"),
+                      hints.removeFromTop (14), juce::Justification::centredRight, 1, 0.8f);
+    g.drawFittedText (juce::String::fromUTF8 ("Band anklicken = Regler  \xc2\xb7  ziehen = bearbeiten  \xc2\xb7  Rechtsklick ziehen = Sidechain"),
+                      hints, juce::Justification::centredRight, 1, 0.8f);
 }
