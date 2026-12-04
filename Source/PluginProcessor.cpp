@@ -377,12 +377,12 @@ void applyModulation (std::array<BandSettings, numSlots>& settings, const std::a
         if (! s.on || ! m.isActive())
             continue;
 
-        const float lfo = lfoValues[(size_t) juce::jlimit (0, numLfos - 1, m.lfo)];
-
         for (int t = 0; t < numModTargets; ++t)
         {
             if (! m.modulates (t) || ! slotHasModTarget (b, t))
                 continue;
+
+            const float lfo = lfoValues[(size_t) juce::jlimit (0, numLfos - 1, m.lfo[(size_t) t])];
 
             float* value = t == modFreq   ? &s.freq
                          : t == modGain   ? &s.gain
@@ -454,7 +454,10 @@ EQAudioProcessor::EQAudioProcessor()
 
             for (int t = 0; t < numModTargets; ++t)
                 if (slotHasModTarget (b, t))
-                    p.depth[(size_t) t] = apvts.getRawParameterValue (modDepthId (k, b, t));
+                {
+                    p.depth[(size_t) t]  = apvts.getRawParameterValue (modDepthId (k, b, t));
+                    p.source[(size_t) t] = apvts.getRawParameterValue (modTargetSourceId (k, b, t));
+                }
 
             st.levelDisplay[(size_t) b].store (-100.0f);   // noch kein Signal erkannt
         }
@@ -741,6 +744,7 @@ void EQAudioProcessor::addModParameters (juce::AudioProcessorValueTreeState::Par
     for (int l = 0; l < numLfos; ++l)
         sources.add (lfoName (l));
 
+    // Alte Quelle fuer das ganze Band (bis v0.12), bleibt fuer alte Projekte erhalten
     layout.add (std::make_unique<AudioParameterChoice> (
         ParameterID { modSourceId (stage, slot), 1 }, name + " LFO", sources, 0));
 
@@ -762,6 +766,11 @@ void EQAudioProcessor::addModParameters (juce::AudioProcessorValueTreeState::Par
                 {
                     return (v > 0.05f ? "+" : "") + String (v, std::abs (v) < 10.0f ? 1 : 0) + " %";
                 })));
+
+        // LFO dieses Reglers (per Drag & Drop aus dem LFO-Fenster)
+        layout.add (std::make_unique<AudioParameterChoice> (
+            ParameterID { modTargetSourceId (stage, slot, t), 1 },
+            name + " LFO > " + (isCutSlot (slot) && t == modQ ? "Reso" : targetNames[t]) + " Quelle", sources, 0));
     }
 }
 
@@ -1332,17 +1341,26 @@ BandMod EQAudioProcessor::readBandMod (const Stage& st, int slot) const
     if (p.on->load (std::memory_order_relaxed) < 0.5f || (p.used != nullptr && p.used->load (std::memory_order_relaxed) < 0.5f))
         return m;
 
-    m.lfo = juce::roundToInt (p.lfo->load (std::memory_order_relaxed)) - 1;
-
-    if (m.lfo < 0 || m.lfo >= numLfos)
-    {
-        m.lfo = -1;
-        return m;
-    }
+    // Alte Quelle fuers ganze Band (Projekte bis v0.12)
+    int bandLfo = juce::roundToInt (p.lfo->load (std::memory_order_relaxed)) - 1;
+    if (bandLfo >= numLfos)
+        bandLfo = -1;
 
     for (int t = 0; t < numModTargets; ++t)
-        if (auto* d = p.depth[(size_t) t])
-            m.depth[(size_t) t] = d->load (std::memory_order_relaxed) * 0.01f;
+    {
+        auto* d = p.depth[(size_t) t];
+        if (d == nullptr)
+            continue;
+
+        const float depth = d->load (std::memory_order_relaxed) * 0.01f;
+        int lfo = p.source[(size_t) t] != nullptr ? juce::roundToInt (p.source[(size_t) t]->load (std::memory_order_relaxed)) - 1 : -1;
+
+        if (lfo < 0 || lfo >= numLfos)
+            lfo = std::abs (depth) > 0.0005f ? bandLfo : -1;   // keine eigene Quelle: alte Bandquelle
+
+        m.lfo[(size_t) t] = lfo;
+        m.depth[(size_t) t] = lfo >= 0 ? depth : 0.0f;
+    }
 
     return m;
 }
@@ -1366,10 +1384,47 @@ bool EQAudioProcessor::isLfoUsed (int lfo) const
 {
     for (int k = 0; k < getNumStages(); ++k)
         for (int b = 0; b < numSlots; ++b)
-            if (const auto m = getBandMod (k, b); m.lfo == lfo && m.isActive())
+            if (getBandMod (k, b).uses (lfo))
                 return true;
 
     return false;
+}
+
+double EQAudioProcessor::getLfoCycles (int lfo) const
+{
+    return lfoCycleDisplay[(size_t) juce::jlimit (0, numLfos - 1, lfo)].load (std::memory_order_relaxed);
+}
+
+static void setParamWithGesture (juce::AudioProcessorValueTreeState& apvts, const juce::String& id, float value)
+{
+    if (auto* param = apvts.getParameter (id))
+    {
+        param->beginChangeGesture();
+        param->setValueNotifyingHost (param->convertTo0to1 (value));
+        param->endChangeGesture();
+    }
+}
+
+void EQAudioProcessor::assignLfo (int stage, int slot, int target, int lfo)
+{
+    if (! juce::isPositiveAndBelow (stage, maxEqStages) || ! juce::isPositiveAndBelow (slot, numSlots)
+        || ! slotHasModTarget (slot, target) || ! juce::isPositiveAndBelow (lfo, numLfos))
+        return;
+
+    setParamWithGesture (apvts, modTargetSourceId (stage, slot, target), (float) (lfo + 1));
+
+    if (std::abs (apvts.getRawParameterValue (modDepthId (stage, slot, target))->load()) < 0.05f)
+        setParamWithGesture (apvts, modDepthId (stage, slot, target), 25.0f);
+}
+
+void EQAudioProcessor::removeLfo (int stage, int slot, int target)
+{
+    if (! juce::isPositiveAndBelow (stage, maxEqStages) || ! juce::isPositiveAndBelow (slot, numSlots)
+        || ! slotHasModTarget (slot, target))
+        return;
+
+    setParamWithGesture (apvts, modTargetSourceId (stage, slot, target), 0.0f);
+    setParamWithGesture (apvts, modDepthId (stage, slot, target), 0.0f);
 }
 
 bool EQAudioProcessor::getModulatedStageSettings (int stage, std::array<BandSettings, numSlots>& result) const
@@ -1477,6 +1532,7 @@ void EQAudioProcessor::updateLfos (int numSamples)
         const double end = start + inc * numSamples;
         lfoValueDisplay[(size_t) l].store (value, std::memory_order_relaxed);
         lfoPhaseDisplay[(size_t) l].store ((float) (end - std::floor (end)), std::memory_order_relaxed);
+        lfoCycleDisplay[(size_t) l].store (end, std::memory_order_relaxed);
     }
 }
 

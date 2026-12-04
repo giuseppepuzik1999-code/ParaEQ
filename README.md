@@ -90,9 +90,13 @@ gebaut mit JUCE 8.
   Sinus, Dreieck, Säge auf/ab, Rechteck, Sample & Hold, Zufall weich. Geschwindigkeit wahlweise
   **frei in Hz** (0,02–30 Hz) oder mit **„Sync“ im Tempo der DAW** (8 Takte bis 1/64, auch
   punktiert „.“ und Triolen „T“; läuft die DAW, sitzt der LFO fest im Taktraster). „Phase“
-  verschiebt den Startpunkt. Auf ein Band legen: Knopf **„LFO“** in der Band-Spalte (neben
-  „Spectral“, bei Low/High Cut unter „Reso“) → LFO wählen und pro Ziel die Tiefe einstellen:
-  Freq, Gain, Q, Thresh, Range (Low/High Cut: Freq, Reso). Die Tiefe ist in % des Reglerwegs,
+  verschiebt den Startpunkt. **Zuweisen per Drag & Drop** (wie in Serum): den kleinen Griff
+  oben rechts im LFO-Fenster (Pfeilkreuz mit LFO-Nummer) auf einen Regler ziehen – Freq, Gain,
+  Q, Thresh, Range (Low/High Cut: Freq, Reso). Beim Ziehen leuchten alle möglichen Ziele auf.
+  Danach sitzt oben links am Regler ein kleiner Knopf in der LFO-Farbe: **hoch/runter ziehen =
+  Tiefe** (bipolar, startet bei +25 %), Doppelklick = 0, **Rechtsklick = Menü** (Modulation
+  entfernen, Tiefe umkehren, auf anderen LFO umstellen). Jeder Regler kann einen eigenen LFO
+  haben, auch innerhalb eines Bands. Die Tiefe ist in % des Reglerwegs,
   negativ = gegenläufig. Die Regler selbst bleiben stehen (Automation bleibt unberührt), um
   jeden modulierten Regler läuft ein farbiger Ring mit dem Bereich und der momentanen Position;
   im Analyzer bewegt sich die Kurve mit (eingestellte Kurve gestrichelt) und ein Ring in der
@@ -100,6 +104,8 @@ gebaut mit JUCE 8.
   die Kurven mit der Modulation.
 
   ![LFO-Modulation](docs/screenshot_lfo.png)
+
+  ![LFO per Drag & Drop](docs/screenshot_lfo_dragdrop.png)
 
 ---
 

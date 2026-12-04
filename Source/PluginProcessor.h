@@ -267,34 +267,59 @@ inline bool slotHasModTarget (int slot, int target)
     return target == modFreq || target == modQ || slot < maxBands;
 }
 
-// Parameter-IDs der Modulation eines Bands: b1_lfo (Quelle: Aus, LFO 1..4),
-// b1_lfo_freq, b1_lfo_gain, ... (Tiefe in Prozent des Reglerwegs, -100 .. +100)
-inline juce::String modSourceId (int stage, int slot)              { return paramId (stage, slot, "lfo"); }
-inline juce::String modDepthId (int stage, int slot, int target)   { return paramId (stage, slot, juce::String ("lfo_") + modTargetSuffix (target)); }
+// Parameter-IDs der Modulation eines Bands:
+//   b1_lfo_freq, b1_lfo_gain, ...           Tiefe in Prozent des Reglerwegs (-100 .. +100)
+//   b1_lfo_freq_src, b1_lfo_gain_src, ...   LFO pro Regler (Aus, LFO 1..4), seit v0.13 per Drag & Drop
+//   b1_lfo                                  alte Quelle fuer das ganze Band (bis v0.12). Gilt noch fuer
+//                                           Regler ohne eigene Quelle, damit alte Projekte gleich klingen.
+inline juce::String modSourceId (int stage, int slot)                    { return paramId (stage, slot, "lfo"); }
+inline juce::String modDepthId (int stage, int slot, int target)         { return paramId (stage, slot, juce::String ("lfo_") + modTargetSuffix (target)); }
+inline juce::String modTargetSourceId (int stage, int slot, int target)  { return modDepthId (stage, slot, target) + "_src"; }
 
 // Wertebereich der Ziel-Parameter (gleich fuer alle Baender und EQs). Die Modulation
 // arbeitet auf dem Reglerweg (0..1), dadurch wirkt sie z. B. bei Freq in Oktaven.
 const juce::NormalisableRange<float>& modTargetRange (int target);
 
-// Modulation eines Bands: LFO (-1 = keiner) und Tiefe pro Ziel (-1 .. +1 = +-100 % Reglerweg)
+// Modulation eines Bands: LFO pro Ziel (-1 = keiner zugewiesen) und Tiefe pro Ziel
+// (-1 .. +1 = +-100 % Reglerweg)
 struct BandMod
 {
-    int lfo = -1;
+    std::array<int, numModTargets> lfo { -1, -1, -1, -1, -1 };
     std::array<float, numModTargets> depth {};
+
+    // Ziel hat einen LFO zugewiesen (auch mit Tiefe 0, dann zeigt der Regler den Tiefen-Knopf)
+    bool isAssigned (int target) const  { return lfo[(size_t) target] >= 0; }
+
+    bool modulates (int target) const   { return isAssigned (target) && std::abs (depth[(size_t) target]) > 0.0005f; }
 
     bool isActive() const
     {
-        if (lfo < 0)
-            return false;
-
-        for (float d : depth)
-            if (std::abs (d) > 0.0005f)
+        for (int t = 0; t < numModTargets; ++t)
+            if (modulates (t))
                 return true;
 
         return false;
     }
 
-    bool modulates (int target) const   { return lfo >= 0 && std::abs (depth[(size_t) target]) > 0.0005f; }
+    // Benutzt dieses Band den LFO (mit Tiefe != 0)?
+    bool uses (int l) const
+    {
+        for (int t = 0; t < numModTargets; ++t)
+            if (lfo[(size_t) t] == l && modulates (t))
+                return true;
+
+        return false;
+    }
+
+    // Erster wirksamer LFO (fuer Farben), -1 = keiner
+    int firstLfo() const
+    {
+        for (int t = 0; t < numModTargets; ++t)
+            if (modulates (t))
+                return lfo[(size_t) t];
+
+        return -1;
+    }
 };
 
 struct BandSettings
@@ -621,8 +646,16 @@ public:
     float getLfoValue (int lfo) const;
     float getLfoPhase (int lfo) const;
 
+    // Position des LFOs in Perioden seit Start (fuer die Anzeige der Zufallsformen)
+    double getLfoCycles (int lfo) const;
+
     // Wird der LFO von irgendeinem Band (in irgendeinem EQ) benutzt?
     bool isLfoUsed (int lfo) const;
+
+    // Drag & Drop (Message-Thread): LFO auf einen Regler legen (Tiefe startet bei +25 %, wenn sie 0 war)
+    // bzw. die Zuweisung wieder entfernen (Quelle aus, Tiefe 0)
+    void assignLfo (int stage, int slot, int target, int lfo);
+    void removeLfo (int stage, int slot, int target);
 
     // Wie getStageSettings, aber mit der momentanen Modulation (fuer Kurve und Punkte im Analyzer).
     // Liefert true, wenn mindestens ein Band moduliert wird.
@@ -695,7 +728,7 @@ private:
 
         // LFO-Modulation: Quelle (0 = aus, 1.. = LFO) und Tiefe pro Ziel (nullptr = gibt es nicht)
         std::atomic<float>* lfo = nullptr;
-        std::array<std::atomic<float>*, numModTargets> depth {};
+        std::array<std::atomic<float>*, numModTargets> depth {}, source {};
     };
 
     struct LfoParams
@@ -796,6 +829,7 @@ private:
     std::array<float, numLfos> lfoSmoothed {};
     std::array<std::vector<float>, numLfos> lfoSub;
     std::array<std::atomic<float>, numLfos> lfoValueDisplay {}, lfoPhaseDisplay {};
+    std::array<std::atomic<double>, numLfos> lfoCycleDisplay {};
 
     // Sidechain-Verbindungen dieser Instanz als Ziel (nur Message-Thread, geschuetzt durch linkLock)
     mutable juce::CriticalSection linkLock;

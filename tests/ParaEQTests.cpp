@@ -591,11 +591,66 @@ public:
 
             auto& other = *otherOwner;
             other.setStateInformation (state.getData(), (int) state.getSize());
-            expectEquals (other.getBandMod (0, 2).lfo, 1);
+            expectEquals (other.getBandMod (0, 2).lfo[(size_t) modQ], 1);
             expectWithinAbsoluteError (other.getBandMod (0, 2).depth[(size_t) modQ], -0.4f, 0.001f);
 
             const int copy = other.duplicateStage (0);
-            expectEquals (other.getBandMod (copy, 2).lfo, 1);
+            expectEquals (other.getBandMod (copy, 2).lfo[(size_t) modQ], 1);
+        }
+
+        beginTest ("LFO per Drag & Drop: eigener LFO pro Regler, Entfernen, alte Bandquelle als Rueckfall");
+        {
+            auto procOwner = std::make_unique<EQAudioProcessor>();   // auf dem Heap (Stack unter Windows nur 1 MB)
+            auto& proc = *procOwner;
+
+            // Zwei Regler desselben Bands mit verschiedenen LFOs
+            proc.assignLfo (0, 0, modFreq, 0);
+            proc.assignLfo (0, 0, modGain, 2);
+            auto m = proc.getBandMod (0, 0);
+            expectEquals (m.lfo[(size_t) modFreq], 0);
+            expectEquals (m.lfo[(size_t) modGain], 2);
+            expectWithinAbsoluteError (m.depth[(size_t) modGain], 0.25f, 0.001f);   // Starttiefe +25 %
+            expect (m.uses (0) && m.uses (2) && ! m.uses (1));
+            expect (! m.isAssigned (modQ));
+
+            // Tiefe bleibt beim Wechsel des LFOs erhalten
+            setParam (proc, modDepthId (0, 0, modGain), -60.0f);
+            proc.assignLfo (0, 0, modGain, 1);
+            m = proc.getBandMod (0, 0);
+            expectEquals (m.lfo[(size_t) modGain], 1);
+            expectWithinAbsoluteError (m.depth[(size_t) modGain], -0.6f, 0.001f);
+
+            // Tiefe 0: bleibt zugewiesen (Knopf sichtbar), moduliert aber nicht
+            setParam (proc, modDepthId (0, 0, modGain), 0.0f);
+            m = proc.getBandMod (0, 0);
+            expect (m.isAssigned (modGain) && ! m.modulates (modGain));
+
+            proc.removeLfo (0, 0, modGain);
+            proc.removeLfo (0, 0, modFreq);
+            m = proc.getBandMod (0, 0);
+            expect (! m.isAssigned (modGain) && ! m.isAssigned (modFreq) && ! m.isActive());
+
+            // Projekt aus v0.12: Quelle fuers ganze Band, Tiefe pro Regler
+            setParam (proc, modSourceId (0, 1), 4.0f);   // LFO 4
+            setParam (proc, modDepthId (0, 1, modThresh), 30.0f);
+            m = proc.getBandMod (0, 1);
+            expectEquals (m.lfo[(size_t) modThresh], 3);
+            expect (! m.isAssigned (modGain));
+            proc.removeLfo (0, 1, modThresh);
+            expect (! proc.getBandMod (0, 1).isActive());
+        }
+
+        beginTest ("LFO-Anzeige: Zufallsform passt auch nach vielen Perioden zur Position (Punkt auf der Linie)");
+        {
+            auto procOwner = std::make_unique<EQAudioProcessor>();   // auf dem Heap (Stack unter Windows nur 1 MB)
+            auto& proc = *procOwner;
+            setParam (proc, lfoParamId (0, "shape"), (float) lfoRandom);
+            setParam (proc, lfoParamId (0, "rate"), 7.0f);
+            runSine (proc, 300.0f, 2.0);   // ca. 14 Perioden
+
+            const double cycles = proc.getLfoCycles (0);
+            expectGreaterThan (cycles, 10.0);
+            expectWithinAbsoluteError (lfoShapeValue (lfoRandom, cycles, 1), proc.getLfoValue (0), 0.05f);
         }
 
         beginTest ("Spectral-Modus: Latenz wird gemeldet (nur wenn ein Band Spectral ist)");

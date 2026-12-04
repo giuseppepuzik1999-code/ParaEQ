@@ -17,6 +17,9 @@ LfoPanel::LfoPanel (EQAudioProcessor& p) : processor (p)
 
     addAndMakeVisible (wave);
 
+    dragHandle.setTooltip ("Auf einen Regler ziehen (Freq, Gain, Q, Thresh, Range), um ihn mit diesem LFO zu bewegen");
+    addAndMakeVisible (dragHandle);
+
     shapeBox.addItemList (lfoShapeNames(), 1);
     shapeBox.setTooltip ("Wellenform");
     addAndMakeVisible (shapeBox);
@@ -98,6 +101,7 @@ void LfoPanel::showLfo (int lfo)
         s->setColour (juce::Slider::rotarySliderFillColourId, lfoColour (current));
 
     updateSyncView();
+    dragHandle.repaint();
     repaint();
 }
 
@@ -154,6 +158,7 @@ void LfoPanel::resized()
 {
     auto area = getLocalBounds().reduced (4);
 
+    dragHandle.setBounds (getWidth() - 4 - 44, 4, 44, 16);   // Griff rechts neben dem Titel
     area.removeFromTop (18);   // Titel "LFO"
     auto header = area.removeFromTop (20);
     const int tabWidth = header.getWidth() / numLfos;
@@ -201,16 +206,19 @@ void LfoPanel::WaveDisplay::paint (juce::Graphics& g)
     g.setColour (juce::Colours::white.withAlpha (0.12f));
     g.drawHorizontalLine (juce::roundToInt (r.getCentreY()), r.getX(), r.getRight());
 
-    // Zufallsformen: vier Perioden als Beispiel, sonst genau eine Periode
+    // Zufallsformen: die vier Perioden, in denen der LFO gerade laeuft (die Zufallswerte haengen
+    // von der Periode ab, sonst laeuft der Punkt neben der Linie), sonst genau eine Periode
     const bool random = shape == lfoSampleHold || shape == lfoRandom;
     const double periods = random ? 4.0 : 1.0;
+    const double cycles = owner.processor.getLfoCycles (lfo);
+    const double page = random ? std::floor (cycles / periods) * periods : 0.0;
     juce::Path path;
     const int n = 120;
 
     for (int i = 0; i <= n; ++i)
     {
         const double x = (double) i / n;
-        const float v = lfoShapeValue (shape, x * periods + (random ? 0.0 : offset), lfo + 1);
+        const float v = lfoShapeValue (shape, page + x * periods + (random ? 0.0 : offset), lfo + 1);
         const float px = r.getX() + r.getWidth() * (float) x;
         const float py = r.getCentreY() - v * r.getHeight() * 0.5f;
 
@@ -224,7 +232,8 @@ void LfoPanel::WaveDisplay::paint (juce::Graphics& g)
     // Momentane Position
     const float ph = owner.processor.getLfoPhase (lfo);
     const float value = owner.processor.getLfoValue (lfo);
-    const float px = r.getX() + r.getWidth() * (random ? std::fmod (ph * 0.25f + 0.0f, 1.0f) : std::fmod (ph - (float) offset + 1.0f, 1.0f));
+    const float px = r.getX() + r.getWidth() * (random ? (float) juce::jlimit (0.0, 1.0, (cycles - page) / periods)
+                                                       : std::fmod (ph - (float) offset + 1.0f, 1.0f));
     const float py = r.getCentreY() - value * r.getHeight() * 0.5f;
 
     g.setColour (juce::Colours::white);
@@ -232,102 +241,168 @@ void LfoPanel::WaveDisplay::paint (juce::Graphics& g)
 }
 
 //==============================================================================
-ModPanel::ModPanel (EQAudioProcessor& p, int stageIndex, int slotIndex, bool rangeMode)
-    : processor (p), stage (stageIndex), slot (slotIndex)
+void LfoPanel::DragHandle::paint (juce::Graphics& g)
 {
-    const juce::String bandName = slot == lowCutSlot  ? juce::String ("Low Cut")
-                                : slot == highCutSlot ? juce::String ("High Cut")
-                                : (rangeMode ? "Bereich " : "Band ") + juce::String (slot + 1);
+    const auto colour = lfoColour (owner.current);
+    auto r = getLocalBounds().toFloat().reduced (0.5f);
 
-    title.setText (bandName + juce::String::fromUTF8 (" \xe2\x80\x93 LFO-Modulation"), juce::dontSendNotification);
-    title.setFont (juce::FontOptions (13.0f, juce::Font::bold));
-    title.setColour (juce::Label::textColourId, bandColour (slot));
-    addAndMakeVisible (title);
+    g.setColour (colour.withAlpha (isMouseOverOrDragging() ? 0.45f : 0.25f));
+    g.fillRoundedRectangle (r, r.getHeight() * 0.5f);
+    g.setColour (colour);
+    g.drawRoundedRectangle (r, r.getHeight() * 0.5f, 1.0f);
 
-    closeButton.setButtonText (juce::String::fromUTF8 ("\xc3\x97"));
-    closeButton.setTooltip ("Schliessen");
-    closeButton.onClick = [this] { if (onClose) onClose(); };
-    addAndMakeVisible (closeButton);
+    // Symbol: Kreuz mit vier Pfeilspitzen (verschieben)
+    const auto icon = r.removeFromLeft (r.getHeight()).reduced (3.0f);
+    const auto c = icon.getCentre();
+    const float h = icon.getWidth() * 0.5f, a = h * 0.45f;
+    juce::Path p;
+    p.startNewSubPath (c.x - h, c.y); p.lineTo (c.x + h, c.y);
+    p.startNewSubPath (c.x, c.y - h); p.lineTo (c.x, c.y + h);
+    p.startNewSubPath (c.x - h + a, c.y - a); p.lineTo (c.x - h, c.y); p.lineTo (c.x - h + a, c.y + a);
+    p.startNewSubPath (c.x + h - a, c.y - a); p.lineTo (c.x + h, c.y); p.lineTo (c.x + h - a, c.y + a);
+    p.startNewSubPath (c.x - a, c.y - h + a); p.lineTo (c.x, c.y - h); p.lineTo (c.x + a, c.y - h + a);
+    p.startNewSubPath (c.x - a, c.y + h - a); p.lineTo (c.x, c.y + h); p.lineTo (c.x + a, c.y + h - a);
+    g.strokePath (p, juce::PathStrokeType (1.2f));
 
-    sourceBox.addItem ("Aus", 1);
+    g.setFont (juce::FontOptions (11.0f, juce::Font::bold));
+    g.drawText (juce::String (owner.current + 1), r.withTrimmedRight (5.0f), juce::Justification::centredRight);
+}
+
+void LfoPanel::DragHandle::mouseDrag (const juce::MouseEvent& e)
+{
+    if (! dragging && e.getDistanceFromDragStart() < 3)
+        return;
+
+    dragging = true;
+
+    if (owner.onModDrag)
+        owner.onModDrag (owner.current, e, false);
+}
+
+void LfoPanel::DragHandle::mouseUp (const juce::MouseEvent& e)
+{
+    if (dragging && owner.onModDrag)
+        owner.onModDrag (owner.current, e, true);
+
+    dragging = false;
+    repaint();
+}
+
+//==============================================================================
+ModDepthKnob::ModDepthKnob (EQAudioProcessor& p, int stageIndex, int slotIndex, int targetIndex, const juce::String& name)
+    : processor (p), stage (stageIndex), slot (slotIndex), target (targetIndex), targetName (name)
+{
+    setSliderStyle (juce::Slider::RotaryVerticalDrag);
+    setTextBoxStyle (juce::Slider::NoTextBox, true, 0, 0);
+    setMouseDragSensitivity (160);
+    setVelocityBasedMode (false);
+    setDoubleClickReturnValue (true, 0.0);
+    setMouseCursor (juce::MouseCursor::UpDownResizeCursor);
+    attachment = std::make_unique<juce::AudioProcessorValueTreeState::SliderAttachment> (
+        processor.apvts, modDepthId (stage, slot, target), *this);
+    setVisible (false);
+}
+
+ModDepthKnob::~ModDepthKnob() = default;
+
+void ModDepthKnob::refresh (bool sliderVisible)
+{
+    const auto mod = processor.getBandMod (stage, slot);
+    const int now = mod.lfo[(size_t) target];
+    const bool show = sliderVisible && now >= 0;
+
+    if (show != isVisible())
+        setVisible (show);
+
+    if (now != lfo)
+    {
+        lfo = now;
+        repaint();
+    }
+}
+
+void ModDepthKnob::paint (juce::Graphics& g)
+{
+    if (lfo < 0)
+        return;
+
+    const auto colour = lfoColour (lfo);
+    auto r = getLocalBounds().toFloat().reduced (1.0f);
+    const auto c = r.getCentre();
+    const float radius = r.getWidth() * 0.5f;
+    const float depth = (float) getValue() / 100.0f;
+
+    g.setColour (juce::Colour (0xff15181d));
+    g.fillEllipse (r);
+    g.setColour (colour.withAlpha (isMouseOverOrDragging() ? 1.0f : 0.7f));
+    g.drawEllipse (r, 1.0f);
+
+    // Tiefe als Bogen von oben (0) nach rechts (+) bzw. links (-)
+    if (std::abs (depth) > 0.0005f)
+    {
+        const float span = juce::MathConstants<float>::pi * 0.8f;
+        juce::Path arc;
+        arc.addCentredArc (c.x, c.y, radius - 2.5f, radius - 2.5f, 0.0f, 0.0f, depth * span, true);
+        g.setColour (colour);
+        g.strokePath (arc, juce::PathStrokeType (2.2f, juce::PathStrokeType::curved, juce::PathStrokeType::rounded));
+    }
+
+    // Mittelpunkt in LFO-Farbe
+    g.setColour (colour);
+    g.fillEllipse (c.x - 1.5f, c.y - 1.5f, 3.0f, 3.0f);
+}
+
+void ModDepthKnob::mouseDown (const juce::MouseEvent& e)
+{
+    if (e.mods.isPopupMenu())
+    {
+        showMenu();
+        return;
+    }
+
+    juce::Slider::mouseDown (e);
+}
+
+juce::String ModDepthKnob::getTooltip()
+{
+    if (lfo < 0)
+        return {};
+
+    return lfoName (lfo) + " > " + targetName + ": " + getTextFromValue (getValue())
+         + "\nZiehen = Tiefe, Doppelklick = 0, Rechtsklick = Entfernen";
+}
+
+void ModDepthKnob::showMenu()
+{
+    juce::PopupMenu menu;
+    menu.addSectionHeader (lfoName (lfo) + " > " + targetName);
+    menu.addItem (1, "Modulation entfernen");
+    menu.addItem (2, "Tiefe umkehren", std::abs (getValue()) > 0.05);
+    menu.addItem (3, "Tiefe auf 0");
+    menu.addSeparator();
+
     for (int l = 0; l < numLfos; ++l)
-        sourceBox.addItem (lfoName (l), l + 2);
+        menu.addItem (10 + l, "Auf " + lfoName (l) + " umstellen", l != lfo, l == lfo);
 
-    sourceBox.setTooltip ("Welcher LFO dieses Band moduliert");
-    addAndMakeVisible (sourceBox);
-    sourceAtt = std::make_unique<juce::AudioProcessorValueTreeState::ComboBoxAttachment> (processor.apvts, modSourceId (stage, slot), sourceBox);
-
-    static const char* names[] { "Freq", "Gain", "Q", "Thresh", "Range" };
-
-    for (int t = 0; t < numModTargets; ++t)
+    juce::Component::SafePointer<ModDepthKnob> safe (this);
+    menu.showMenuAsync (juce::PopupMenu::Options().withTargetComponent (this), [safe] (int result)
     {
-        if (! slotHasModTarget (slot, t))
-            continue;
+        if (safe == nullptr || result == 0)
+            return;
 
-        // Range-Modus: kein Q; Freq = untere Grenze
-        if (rangeMode && ! isCutSlot (slot) && t == modQ)
-            continue;
+        auto& self = *safe;
 
-        targets.push_back (t);
+        if (result == 1)
+            self.processor.removeLfo (self.stage, self.slot, self.target);
+        else if (result == 2)
+            self.setValue (-self.getValue(), juce::sendNotificationSync);
+        else if (result == 3)
+            self.setValue (0.0, juce::sendNotificationSync);
+        else if (result >= 10)
+            self.processor.assignLfo (self.stage, self.slot, self.target, result - 10);
 
-        auto& label = labels[(size_t) t];
-        label.setText (isCutSlot (slot) && t == modQ ? juce::String ("Reso")
-                       : rangeMode && t == modFreq   ? juce::String ("Grenze")
-                                                     : juce::String (names[t]), juce::dontSendNotification);
-        label.setFont (juce::FontOptions (12.0f));
-        addAndMakeVisible (label);
-
-        auto& s = depths[(size_t) t];
-        s.setSliderStyle (juce::Slider::LinearBar);
-        s.setTextBoxStyle (juce::Slider::TextBoxRight, false, 60, 18);
-        s.setDoubleClickReturnValue (true, 0.0);
-        s.setTooltip ("Tiefe in Prozent des Reglerwegs (negativ = gegenlaeufig). Doppelklick = 0");
-        addAndMakeVisible (s);
-        depthAtts[(size_t) t] = std::make_unique<juce::AudioProcessorValueTreeState::SliderAttachment> (
-            processor.apvts, modDepthId (stage, slot, t), s);
-    }
-
-    setSize (panelWidth, getPreferredHeight());
-}
-
-ModPanel::~ModPanel() = default;
-
-int ModPanel::getPreferredHeight() const
-{
-    return 8 + 22 + 6 + 24 + 8 + (int) targets.size() * 26 + 22;
-}
-
-void ModPanel::paint (juce::Graphics& g)
-{
-    auto r = getLocalBounds().toFloat();
-    g.setColour (juce::Colour (0xf0262a31));
-    g.fillRoundedRectangle (r, 8.0f);
-    g.setColour (bandColour (slot).withAlpha (0.9f));
-    g.drawRoundedRectangle (r.reduced (0.75f), 8.0f, 1.5f);
-
-    g.setColour (juce::Colours::white.withAlpha (0.5f));
-    g.setFont (juce::FontOptions (11.0f));
-    g.drawText ("Tiefe in % des Reglerwegs, Doppelklick = 0", getLocalBounds().removeFromBottom (22).reduced (10, 0),
-                juce::Justification::centredLeft);
-}
-
-void ModPanel::resized()
-{
-    auto area = getLocalBounds().reduced (10, 8);
-    auto header = area.removeFromTop (22);
-    closeButton.setBounds (header.removeFromRight (22));
-    title.setBounds (header);
-
-    area.removeFromTop (6);
-    sourceBox.setBounds (area.removeFromTop (24));
-    area.removeFromTop (8);
-
-    for (int t : targets)
-    {
-        auto row = area.removeFromTop (26).withTrimmedBottom (4);
-        labels[(size_t) t].setBounds (row.removeFromLeft (56));
-        depths[(size_t) t].setBounds (row);
-    }
+        self.refresh (true);
+    });
 }
 
 //==============================================================================
@@ -354,15 +429,15 @@ void ModRingOverlay::paint (juce::Graphics& g)
     if (! mod.isActive())
         return;
 
-    const auto colour = lfoColour (mod.lfo);
-    const float lfo = processor.getLfoValue (mod.lfo);
-
     for (int t = 0; t < numModTargets; ++t)
     {
         auto* s = sliders[(size_t) t];
 
         if (s == nullptr || ! s->isVisible() || ! mod.modulates (t))
             continue;
+
+        const auto colour = lfoColour (mod.lfo[(size_t) t]);
+        const float lfo = processor.getLfoValue (mod.lfo[(size_t) t]);
 
         const float depth = mod.depth[(size_t) t];
         const float base = (float) s->valueToProportionOfLength (s->getValue());
