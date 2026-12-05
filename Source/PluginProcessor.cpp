@@ -297,32 +297,45 @@ namespace
         }
     }
 
-    // Wie runStages, aber die Koeffizienten gleiten im Abschnitt linear von "from" nach "to"
-    // (sonst springen sie beim Gleiten, mit LFO oder Dynamik alle Dynamics::blockSize Samples,
-    // das ergibt ein leises Zirpen bei 48000/16 = 3 kHz, "Zippern"). Beide Saetze sind stabil,
-    // und das Stabilitaetsgebiet (a1, a2) eines Biquads ist ein Dreieck, also konvex: auch jeder
-    // Zwischenschritt ist stabil. Gleiche Stufenzahl ist Voraussetzung.
-    inline void runStagesRamped (std::array<Biquad, maxStages>& filters, const BandStages& from, const BandStages& to,
-                                 float* data, int len) noexcept
+    // Neue Koeffizienten gleiten ueber so viele Samples (statt zu springen)
+    constexpr int coeffRampLength = Dynamics::blockSize;
+
+    // Zwischenstand zweier Koeffizientensaetze gleicher Stufenzahl (t = 0: from, t = 1: to)
+    inline StageCoeffs lerpCoeffs (const StageCoeffs& a, const StageCoeffs& b, double t) noexcept
     {
-        const double step = 1.0 / (double) juce::jmax (1, len);
+        return { a.b0 + t * (b.b0 - a.b0), a.b1 + t * (b.b1 - a.b1), a.b2 + t * (b.b2 - a.b2),
+                 a.a1 + t * (b.a1 - a.a1), a.a2 + t * (b.a2 - a.a2) };
+    }
+
+    // Wie runStages, aber die Koeffizienten gleiten linear von "from" nach "to": done Samples des
+    // Gleitens sind schon vorbei, insgesamt dauert es coeffRampLength Samples (auch ueber mehrere
+    // Abschnitte und Audio-Bloecke hinweg). Ohne das springen sie beim Gleiten, mit LFO oder
+    // Dynamik alle Dynamics::blockSize Samples, das ergibt ein leises Zirpen bei 48000/16 = 3 kHz
+    // ("Zippern"). Beide Saetze sind stabil, und das Stabilitaetsgebiet (a1, a2) eines Biquads ist
+    // ein Dreieck, also konvex: auch jeder Zwischenschritt ist stabil. Gleiche Stufenzahl noetig.
+    inline void runStagesRamped (std::array<Biquad, maxStages>& filters, const BandStages& from, const BandStages& to,
+                                 float* data, int len, int done) noexcept
+    {
+        const int rampSamples = juce::jlimit (0, len, coeffRampLength - done);
 
         for (int si = 0; si < to.numStages; ++si)
         {
             auto& filter = filters[(size_t) si];
             const auto& a = from.stages[(size_t) si];
             const auto& b = to.stages[(size_t) si];
-            const StageCoeffs d { b.b0 - a.b0, b.b1 - a.b1, b.b2 - a.b2, b.a1 - a.a1, b.a2 - a.a2 };
 
-            for (int i = 0; i < len - 1; ++i)
+            for (int i = 0; i < rampSamples; ++i)
             {
-                const double t = (double) (i + 1) * step;
-                const StageCoeffs c { a.b0 + t * d.b0, a.b1 + t * d.b1, a.b2 + t * d.b2, a.a1 + t * d.a1, a.a2 + t * d.a2 };
-                data[i] = filter.process (data[i], c);
+                const int pos = done + i + 1;
+
+                if (pos >= coeffRampLength)
+                    data[i] = filter.process (data[i], b);   // letztes Sample genau auf dem Ziel
+                else
+                    data[i] = filter.process (data[i], lerpCoeffs (a, b, (double) pos / (double) coeffRampLength));
             }
 
-            if (len > 0)
-                data[len - 1] = filter.process (data[len - 1], b);   // letztes Sample genau auf dem Ziel
+            for (int i = rampSamples; i < len; ++i)
+                data[i] = filter.process (data[i], b);
         }
     }
 }
@@ -1224,7 +1237,7 @@ void EQAudioProcessor::moveSidechainLink (int fromStage, int toStage)
 void EQAudioProcessor::readSidechainKeys (Stage& st, int numSamples)
 {
     constexpr int ring = SidechainKey::ringSize;
-    const int numSub = juce::jmin (ring, (numSamples + Dynamics::blockSize - 1) / Dynamics::blockSize);
+    const int numSub = juce::jmin (ring, numGridChunks (numSamples));   // ein Wert pro Abschnitt
     const int maxStaleSamples = (int) (0.1 * currentSampleRate);   // Quelle rechnet nicht mehr -> Stille
 
     for (int b = 0; b < maxBands; ++b)
@@ -1394,6 +1407,7 @@ void EQAudioProcessor::prepareToPlay (double sampleRate, int samplesPerBlock)
 
     // Werte, die bis zum ersten Block noch gesetzt werden (z. B. Projekt laden), gelten sofort
     snapNextBlock = true;
+    gridPhase = 0;
 
     // Latenz schon hier melden, damit der Host sie von Anfang an ausgleicht
     reportedLatency = -1;
@@ -1569,7 +1583,7 @@ void EQAudioProcessor::updateLfos (int numSamples)
     }
 
     const int bs = Dynamics::blockSize;
-    const int numSub = (numSamples + bs - 1) / bs;
+    const int numChunks = numGridChunks (numSamples);
     const float smooth = 1.0f - (float) std::exp (-(double) bs / (LfoLimits::smoothingMs * 0.001 * currentSampleRate));
     constexpr double wrap = 1048576.0;   // Phase klein halten (Genauigkeit), Zufallsfolge wiederholt sich danach
 
@@ -1601,13 +1615,22 @@ void EQAudioProcessor::updateLfos (int numSamples)
         auto& sub = lfoSub[(size_t) l];
         auto& value = lfoSmoothed[(size_t) l];
 
-        for (int j = 0; j < numSub; ++j)
+        // Ein Wert pro Abschnitt des Rasters (siehe processStage), neu nur an Rasterpunkten,
+        // jeweils aus der Mitte des folgenden Rasterabschnitts
+        for (int j = 0, c = 0; j < numChunks; ++j)
         {
-            const double pos = start + inc * ((double) (j * bs) + 0.5 * bs);
-            value += (lfoShapeValue (shape, pos, l + 1) - value) * smooth;
+            const int phase = (gridPhase + c) % bs;
+
+            if (phase == 0)
+            {
+                const double pos = start + inc * ((double) c + 0.5 * bs);
+                value += (lfoShapeValue (shape, pos, l + 1) - value) * smooth;
+            }
 
             if (j < (int) sub.size())
                 sub[(size_t) j] = value;
+
+            c += juce::jmin (bs - phase, numSamples - c);
         }
 
         lfoPhase[(size_t) l] = std::fmod (lfoPhase[(size_t) l] + inc * numSamples, wrap);
@@ -1619,7 +1642,7 @@ void EQAudioProcessor::updateLfos (int numSamples)
     }
 }
 
-void EQAudioProcessor::updateModulation (Stage& st, int subBlock, std::array<bool, numSlots>& changed)
+void EQAudioProcessor::updateModulation (Stage& st, int chunk, std::array<bool, numSlots>& changed)
 {
     // Geglaettete und modulierte Einstellungen fuer diesen Abschnitt; Baender, deren Werte sich
     // gegenueber den zuletzt gerechneten Filtern geaendert haben, werden markiert
@@ -1635,7 +1658,7 @@ void EQAudioProcessor::updateModulation (Stage& st, int subBlock, std::array<boo
         for (int l = 0; l < numLfos; ++l)
         {
             const auto& sub = lfoSub[(size_t) l];
-            values[(size_t) l] = sub.empty() ? 0.0f : sub[(size_t) juce::jmin (subBlock, (int) sub.size() - 1)];
+            values[(size_t) l] = sub.empty() ? 0.0f : sub[(size_t) juce::jmin (chunk, (int) sub.size() - 1)];
         }
 
         applyModulation (st.modState, st.mods, values);
@@ -1796,6 +1819,7 @@ void EQAudioProcessor::startCrossfade (Stage& st, int band, bool wasOn)
     // Die neuen Filter haben noch keine Koeffizienten, von denen sie gleiten koennten (sie werden
     // im selben Abschnitt neu berechnet und dann direkt verwendet, siehe runBand in processStage)
     st.bandStages[b].numStages = 0;
+    st.rampLeft[b] = 0;
 }
 
 void EQAudioProcessor::updateLatency (bool canDip)
@@ -1895,6 +1919,17 @@ void EQAudioProcessor::updateLatency (bool canDip)
         setLatencySamples (total);
         tailSeconds.store (1.0 + (double) total / currentSampleRate, std::memory_order_relaxed);
     }
+}
+
+int EQAudioProcessor::numGridChunks (int numSamples) const
+{
+    // Abschnitte dieses Blocks: der erste endet am naechsten Rasterpunkt, die weiteren sind
+    // Dynamics::blockSize lang, der letzte endet am Blockende
+    if (numSamples <= 0)
+        return 0;
+
+    const int first = juce::jmin (numSamples, Dynamics::blockSize - gridPhase);
+    return 1 + (numSamples - first + Dynamics::blockSize - 1) / Dynamics::blockSize;
 }
 
 void EQAudioProcessor::applyLatencyDip (juce::AudioBuffer<float>& buffer)
@@ -2043,6 +2078,7 @@ void EQAudioProcessor::snapStage (Stage& st)
     st.smoothing = false;
     st.snapMods = true;
     st.recomputeAll = false;
+    st.rampLeft.fill (0);   // kein Gleiten der Koeffizienten
     computeStageFilters (st.lastState, st.appliedDynDb, currentSampleRate, st.bandStages);
 }
 
@@ -2100,14 +2136,15 @@ void EQAudioProcessor::processStage (Stage& st, float* const* channelData, int n
     const bool runMod = st.wasModulated || st.smoothing;
     std::array<bool, numSlots> modChanged {};
 
-    // Neue Koeffizienten hoechstens alle Dynamics::blockSize Samples (auch bei sehr kleinen
-    // Audio-Bloecken), sonst koennen schnell veraenderte Filter instabil werden
-    auto modulationDue = [&st, runMod] { return runMod && st.modCountdown <= 0; };
-
-    auto runModulation = [this, &st, &modChanged] (int subBlock)
+    // Neue Koeffizienten (Modulation, Glaettung, Dynamik) gibt es nur an den Punkten eines
+    // Rasters von Dynamics::blockSize Samples, das ueber die Audio-Bloecke hinweg durchlaeuft
+    // (gridPhase). So bleibt der Abstand immer gleich, auch wenn der Host wechselnde oder
+    // ungerade Blockgroessen schickt (z. B. FL Studio), und die Koeffizienten gleiten jeweils
+    // genau bis zum naechsten Rasterpunkt (runStagesRamped). Seltener rechnen spart Zeit,
+    // und schnell veraenderte Filter bleiben stabil.
+    auto runModulation = [this, &st, &modChanged] (int chunk)
     {
-        updateModulation (st, subBlock, modChanged);
-        st.modCountdown += Dynamics::blockSize;
+        updateModulation (st, chunk, modChanged);
 
         if (! st.anyMod)
             st.wasModulated = false;   // Filter sind wieder auf den eingestellten Werten
@@ -2127,8 +2164,9 @@ void EQAudioProcessor::processStage (Stage& st, float* const* channelData, int n
     };
 
     const bool wasSmoothing = st.smoothing;
+    bool spectralUpdateDue = false;
 
-    if (modulationDue())
+    if (runMod && gridPhase == 0)
     {
         runModulation (0);
         updateSpectralBands();   // einmal pro Block
@@ -2167,26 +2205,46 @@ void EQAudioProcessor::processStage (Stage& st, float* const* channelData, int n
 
     readSidechainKeys (st, numSamples);
 
-    // Verarbeitung in kurzen Abschnitten: Pro Abschnitt wird zuerst der Pegel im Band erkannt
-    // (am noch unbearbeiteten Signal), dann werden bei Bedarf die Koeffizienten mit der neuen
-    // Gain-Aenderung berechnet und schliesslich gefiltert. Es gibt keinen Lookahead, die
-    // Dynamik reagiert innerhalb der Attack-Zeit plus hoechstens einem Abschnitt.
-    for (int start = 0; start < numSamples; start += Dynamics::blockSize)
+    // Verarbeitung in kurzen Abschnitten entlang des Rasters (ein Abschnitt endet spaetestens am
+    // naechsten Rasterpunkt oder am Blockende): Pro Abschnitt wird zuerst der Pegel im Band
+    // erkannt (am noch unbearbeiteten Signal), dann werden an einem Rasterpunkt bei Bedarf die
+    // Koeffizienten mit der neuen Gain-Aenderung berechnet und schliesslich gefiltert. Es gibt
+    // keinen Lookahead, die Dynamik reagiert innerhalb der Attack-Zeit plus hoechstens einem Abschnitt.
+    for (int start = 0, chunk = 0, len = 0; start < numSamples; start += len, ++chunk)
     {
-        const int len = juce::jmin (Dynamics::blockSize, numSamples - start);
+        const int phase = (gridPhase + start) % Dynamics::blockSize;
+        const bool gridPoint = phase == 0;
+        len = juce::jmin (Dynamics::blockSize - phase, numSamples - start);
         bool rangeDirty = false;
 
-        // Baender, deren Koeffizienten in diesem Abschnitt neu berechnet werden: Sie gleiten
-        // von den bisherigen zu den neuen Koeffizienten (runStagesRamped)
-        std::array<bool, numSlots> ramp {};
-        auto beginRamp = [&st, &ramp] (size_t b)
+        // Vor dem Neuberechnen der Koeffizienten eines Bands: Die Filter gleiten von den bisherigen
+        // zu den neuen (runStagesRamped). Laeuft noch ein Gleiten, beginnt das neue an der Stelle,
+        // an der die Filter gerade sind.
+        auto beginRamp = [&st] (size_t b)
         {
-            st.rampFrom[b] = st.bandStages[b];
-            ramp[b] = true;
+            auto& from = st.rampFrom[b];
+            const auto& current = st.bandStages[b];
+
+            if (st.rampLeft[b] > 0 && from.numStages == current.numStages)
+            {
+                const double t = (double) (coeffRampLength - st.rampLeft[b]) / (double) coeffRampLength;
+
+                for (int si = 0; si < current.numStages; ++si)
+                    from.stages[(size_t) si] = lerpCoeffs (from.stages[(size_t) si], current.stages[(size_t) si], t);
+            }
+            else
+            {
+                from = current;
+            }
+
+            st.rampLeft[b] = coeffRampLength;
         };
 
-        if (start > 0 && modulationDue())
-            runModulation (start / Dynamics::blockSize);
+        if (start > 0 && gridPoint && runMod)
+        {
+            runModulation (chunk);
+            spectralUpdateDue = true;
+        }
 
         // Range-Modus: Aufbau geaendert (z. B. Bereich entfernt), alle Filter neu
         if (st.recomputeAll)
@@ -2207,7 +2265,7 @@ void EQAudioProcessor::processStage (Stage& st, float* const* channelData, int n
             bool recompute = runMod && modChanged[b];
 
             // Dynamik ist aus (Range zu 0 geglitten, LFO entfernt ...): Gain-Aenderung zuruecknehmen
-            if (! dynamic && (! juce::exactlyEqual (st.appliedDynDb[b], 0.0f) || ! juce::exactlyEqual (st.envelope[b], 0.0f)))
+            if (gridPoint && ! dynamic && (! juce::exactlyEqual (st.appliedDynDb[b], 0.0f) || ! juce::exactlyEqual (st.envelope[b], 0.0f)))
             {
                 recompute = recompute || ! juce::exactlyEqual (st.appliedDynDb[b], 0.0f);
                 st.appliedDynDb[b] = 0.0f;
@@ -2230,11 +2288,33 @@ void EQAudioProcessor::processStage (Stage& st, float* const* channelData, int n
 
             if (dynamic || publish)
             {
+                // Am Rasterpunkt: neue Gain-Aenderung aus dem Pegel bis hierher. Der folgende Abschnitt
+                // wird erst danach erkannt (fuer den naechsten Rasterpunkt), dadurch haengt das Ergebnis
+                // nicht davon ab, wie der Host die Audio-Bloecke teilt. Koeffizienten nur neu, wenn sich
+                // die Gain-Aenderung merklich aendert (oder LFO bzw. Glaettung das Band veraendert haben).
+                if (dynamic && gridPoint)
+                {
+                    const float dynDb = dynamicGainForLevel (s, juce::Decibels::gainToDecibels (st.envelope[b], -100.0f));
+
+                    if (std::abs (dynDb - st.appliedDynDb[b]) > 0.01f || recompute)
+                    {
+                        st.appliedDynDb[b] = dynDb;
+
+                        if (st.rangeMode)
+                            rangeDirty = true;   // betrifft auch die Nachbarbereiche, unten alle zusammen
+                        else
+                        {
+                            beginRamp (b);
+                            computeBandStages (s, currentSampleRate, st.bandStages[b], dynDb);
+                        }
+                    }
+                }
+
                 // Pegelerkennung: Spitzenwert des gefilterten Signals, Stereo gekoppelt.
                 // Mit Sidechain kommt der Pegel stattdessen vom Quell-Band (extPeaks).
                 const bool external = dynamic && s.externalKey;
                 const bool ownDetection = publish || ! external;
-                const float externalPeak = external ? st.extPeaks[b][(size_t) juce::jmin (start / Dynamics::blockSize,
+                const float externalPeak = external ? st.extPeaks[b][(size_t) juce::jmin (chunk,
                                                                                           SidechainKey::ringSize - 1)]
                                                     : 0.0f;
                 const auto& sc  = st.sidechainCoeffs[b];
@@ -2290,23 +2370,6 @@ void EQAudioProcessor::processStage (Stage& st, float* const* channelData, int n
                 st.envelope[b] = env;
 
                 const float levelDb = juce::Decibels::gainToDecibels (env, -100.0f);
-                const float dynDb   = dynamicGainForLevel (s, levelDb);
-
-                // Koeffizienten nur neu berechnen, wenn sich die Gain-Aenderung merklich aendert
-                // (oder LFO bzw. Glaettung das Band veraendert haben)
-                if (std::abs (dynDb - st.appliedDynDb[b]) > 0.01f || recompute)
-                {
-                    st.appliedDynDb[b] = dynDb;
-
-                    if (st.rangeMode)
-                        rangeDirty = true;   // betrifft auch die Nachbarbereiche, unten alle zusammen
-                    else
-                    {
-                        beginRamp (b);
-                        computeBandStages (s, currentSampleRate, st.bandStages[b], dynDb);
-                    }
-                }
-
                 st.levelDisplay[b].store (levelDb, std::memory_order_relaxed);
                 st.dynGainDisplay[b].store (st.appliedDynDb[b], std::memory_order_relaxed);
             }
@@ -2322,16 +2385,15 @@ void EQAudioProcessor::processStage (Stage& st, float* const* channelData, int n
 
         // Neue Filter eines Bands: gleitend, wenn sich nur die Werte geaendert haben (gleiche
         // Stufenzahl), sonst direkt (neuer Aufbau startet ohnehin von vorn und wird uebergeblendet)
-        auto runBand = [&st, &ramp, len] (std::array<Biquad, maxStages>& filters, size_t b, float* data)
+        auto runBand = [&st, len] (std::array<Biquad, maxStages>& filters, size_t b, float* data)
         {
-            if (ramp[b] && st.rampFrom[b].numStages == st.bandStages[b].numStages)
-                runStagesRamped (filters, st.rampFrom[b], st.bandStages[b], data, len);
+            if (st.rampLeft[b] > 0 && st.rampFrom[b].numStages == st.bandStages[b].numStages)
+                runStagesRamped (filters, st.rampFrom[b], st.bandStages[b], data, len, coeffRampLength - st.rampLeft[b]);
             else
                 runStages (filters, st.bandStages[b], data, len);
         };
 
         modChanged.fill (false);
-        st.modCountdown = juce::jmax (-Dynamics::blockSize, st.modCountdown - len);
 
         // Ueberblenden: Anteil der neuen Filter am Anfang und am Ende dieses Abschnitts
         std::array<float, numSlots> fadeFrom {}, fadeTo {};
@@ -2381,6 +2443,8 @@ void EQAudioProcessor::processStage (Stage& st, float* const* channelData, int n
 
         for (size_t b = 0; b < (size_t) numSlots; ++b)
         {
+            st.rampLeft[b] = juce::jmax (0, st.rampLeft[b] - len);
+
             if (! st.xfadeActive[b])
                 continue;
 
@@ -2391,8 +2455,9 @@ void EQAudioProcessor::processStage (Stage& st, float* const* channelData, int n
         }
     }
 
-    // Glaettung in diesem Block fertig geworden: Spectral-Baender genau auf die Endwerte
-    if (wasSmoothing && ! st.smoothing)
+    // Spectral-Baender mit den Werten des letzten Rasterpunkts (wirkt ab dem naechsten Block),
+    // nach dem Gleiten genau auf die Endwerte
+    if (spectralUpdateDue || (wasSmoothing && ! st.smoothing))
         updateSpectralBands();
 }
 
@@ -2571,6 +2636,8 @@ void EQAudioProcessor::processBlock (juce::AudioBuffer<float>& buffer, juce::Mid
         pushToAnalyzer (buffer, postFifo);
 
     compareTap.push (buffer);   // nur aktiv, wenn die Instanzen-Uebersicht offen ist
+
+    gridPhase = (gridPhase + numSamples) % Dynamics::blockSize;   // Raster laeuft im naechsten Block weiter
 }
 
 juce::AudioProcessorEditor* EQAudioProcessor::createEditor()

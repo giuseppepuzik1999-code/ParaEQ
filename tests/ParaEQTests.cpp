@@ -2120,8 +2120,8 @@ namespace
                                     const std::function<void (EQAudioProcessor&)>& change, int blockSize = 256)
     {
         constexpr double sr = 48000.0;
-        constexpr size_t eventSample = 17408;   // 100-Hz-Sinus fast im Scheitel; Vielfaches von 32, 256, 1024
-        const int eventBlock = (int) eventSample / blockSize;
+        const int eventBlock = 17408 / blockSize;   // 100-Hz-Sinus fast im Scheitel
+        const size_t eventSample = (size_t) eventBlock * (size_t) blockSize;
         constexpr float amplitude = 0.5f;
         const size_t window = (size_t) (0.1 * sr);
         ChangeClick result;
@@ -2575,7 +2575,7 @@ public:
             // Aenderungen hart (wie "harter Sprung"), bei Werten zusaetzlich alle 16 Samples (Zippern).
             double worstSmooth = -200.0, loudestJump = -200.0;
 
-            for (int blockSize : { 256, 32, 1024 })
+            for (int blockSize : { 256, 32, 7, 1024 })
             {
                 for (const auto& c : cases)
                 {
@@ -2617,11 +2617,87 @@ public:
                 proc.assignLfo (0, 3, c.target, 0);
                 setParam (proc, modDepthId (0, 3, c.target), c.depth);
 
-                // Vorher (Koeffizienten sprangen alle 16 Samples): -77 / -66 / -35 / -66 / -55 / -45 dB
-                const auto y = runSineWithEvents (proc, 100.0, 0.6, 0.5f, {}, 48000.0, 256);
-                const double zipper = clickLevelDb (y, 4800, y.size(), 0.5);
-                std::cout << "  " << c.name << ": " << zipper << " dB" << std::endl;
-                expectLessThan (zipper, -75.0);
+                // Vorher (Koeffizienten sprangen alle 16 Samples): -77 / -66 / -35 / -66 / -55 / -45 dB.
+                // Auch bei kleinen, ungeraden Bloecken (FL Studio schickt wechselnde Blockgroessen).
+                for (int blockSize : { 256, 7 })
+                {
+                    const auto y = runSineWithEvents (proc, 100.0, 0.6, 0.5f, {}, 48000.0, blockSize);
+                    const double zipper = clickLevelDb (y, 4800, y.size(), 0.5);
+                    std::cout << "  " << c.name << " (Puffer " << blockSize << "): " << zipper << " dB" << std::endl;
+                    expectLessThan (zipper, -75.0);
+                }
+            }
+        }
+
+        beginTest ("Puffergroesse des Hosts aendert den Klang nicht (auch wechselnde, sehr kleine Bloecke)");
+        {
+            // Rauschen, einmal in 512er-Bloecken, einmal in zufaellig wechselnden Bloecken (1 .. 700)
+            juce::Random rng (3);
+            std::vector<float> in (48000);
+
+            for (auto& v : in)
+                v = 0.25f * (2.0f * rng.nextFloat() - 1.0f);
+
+            auto runBlocks = [&in] (EQAudioProcessor& proc, bool variable)
+            {
+                proc.setRateAndBufferSizeDetails (48000.0, 700);
+                proc.prepareToPlay (48000.0, 700);
+                juce::AudioBuffer<float> buffer (2, 700);
+                juce::MidiBuffer midi;
+                juce::Random sizes (11);
+                std::vector<float> out;
+
+                for (size_t start = 0; start < in.size();)
+                {
+                    const int n = (int) juce::jmin ((size_t) (variable ? 1 + sizes.nextInt (700) : 512), in.size() - start);
+                    buffer.setSize (2, n, false, false, true);
+
+                    for (int ch = 0; ch < 2; ++ch)
+                        buffer.copyFrom (ch, 0, in.data() + start, n);
+
+                    proc.processBlock (buffer, midi);
+                    out.insert (out.end(), buffer.getReadPointer (0), buffer.getReadPointer (0) + n);
+                    start += (size_t) n;
+                }
+
+                return out;
+            };
+
+            // Neue Koeffizienten gibt es nur an einem durchlaufenden Raster von 16 Samples, dadurch
+            // ist das Ergebnis unabhaengig davon, wie der Host die Bloecke teilt
+            struct Case { const char* name; std::function<void (EQAudioProcessor&)> setup; double limit; };
+            const Case cases[] {
+                { "feste Einstellungen", [] (EQAudioProcessor& p)
+                    {
+                        setupBand (p, 3, typePeak, 1000.0f, 6.0f, 2.0f);
+                        setupBand (p, 4, typeHighShelf, 8000.0f, -4.0f, 0.71f, 3);
+                        setParam (p, paramId (lowCutSlot, "on"), 1.0f);
+                    }, 0.0 },
+                { "Dynamik", [] (EQAudioProcessor& p)
+                    {
+                        setupBand (p, 3, typePeak, 1000.0f, 0.0f, 1.0f);
+                        setParam (p, paramId (3, "thresh"), -40.0f);
+                        setParam (p, paramId (3, "range"), -9.0f);
+                    }, 1.0e-6 },
+                { "LFO auf Freq", [] (EQAudioProcessor& p)
+                    {
+                        setupBand (p, 3, typePeak, 1000.0f, 9.0f, 3.0f);
+                        setParam (p, lfoParamId (0, "rate"), 4.0f);
+                        p.assignLfo (0, 3, modFreq, 0);
+                    }, 1.0e-6 },   // nur Rundung der LFO-Phase (vorher 0.01 = -28 dB)
+            };
+
+            for (const auto& c : cases)
+            {
+                auto fixedOwner = makeNeutralProcessor();
+                auto variableOwner = makeNeutralProcessor();
+                c.setup (*fixedOwner);
+                c.setup (*variableOwner);
+                const auto a = runBlocks (*fixedOwner, false);
+                const auto b = runBlocks (*variableOwner, true);
+                const double diff = maxDifference (a, b, 0, a.size());
+                std::cout << "  " << c.name << ": groesster Unterschied " << diff << std::endl;
+                expect (diff <= c.limit, juce::String (c.name) + ": " + juce::String (diff));
             }
         }
 

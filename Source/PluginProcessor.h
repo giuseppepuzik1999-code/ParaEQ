@@ -730,9 +730,11 @@ private:
         std::array<BandSettings, numSlots> lastState;
         std::array<BandStages, numSlots> bandStages {};
 
-        // Koeffizienten vor dem letzten Neuberechnen: im folgenden Abschnitt gleiten die Filter
-        // davon linear zu bandStages, statt zu springen (gegen Zippern, siehe runStagesRamped)
+        // Koeffizienten vor dem letzten Neuberechnen: die Filter gleiten davon in Dynamics::blockSize
+        // Samples linear zu bandStages, statt zu springen (gegen Zippern, siehe runStagesRamped).
+        // rampLeft = Samples, die das Gleiten noch dauert (0 = fertig).
         std::array<BandStages, numSlots> rampFrom {};
+        std::array<int, numSlots> rampLeft {};
 
         // [Kanal][Band][Stufe], maximal Stereo
         std::array<std::array<std::array<Biquad, maxStages>, numSlots>, 2> filters {};
@@ -779,7 +781,6 @@ private:
         std::array<BandMod, numSlots> targetMods {}, mods {};
         std::array<BandSettings, numSlots> modState, coeffState;
         bool anyMod = false, wasModulated = false;
-        int modCountdown = 0;   // Samples bis zum naechsten Neuberechnen der Modulation
 
         // Glaettung: Einstellungen, mit denen gerade gerechnet wird. Sie gleiten zu lastState
         // (den eingestellten Werten); Typ, Steilheit, an/aus usw. springen (siehe Ueberblenden).
@@ -827,7 +828,8 @@ private:
     void moveSidechainLink (int fromStage, int toStage);   // to = Kopie von from (from bleibt)
     BandMod readBandMod (const Stage&, int slot) const;
     void updateLfos (int numSamples);
-    void updateModulation (Stage&, int subBlock, std::array<bool, numSlots>& changed);
+    void updateModulation (Stage&, int chunk, std::array<bool, numSlots>& changed);
+    int numGridChunks (int numSamples) const;
     bool modulatesDynamics (const Stage&, int slot) const;
 
     // LFOs (Audio-Thread): Phase in Perioden, geglaetteter Wert, Werte pro 16-Sample-Abschnitt
@@ -883,6 +885,10 @@ private:
     double smoothCoeff = 0.0;
     float fadeStep = 1.0f;
     bool snapNextBlock = true;   // erster Block nach prepareToPlay: alles sofort auf die eingestellten Werte
+
+    // Raster fuer neue Koeffizienten (alle Dynamics::blockSize Samples, ueber die Bloecke
+    // hinweg): Samples seit dem letzten Rasterpunkt am Anfang des aktuellen Blocks
+    int gridPhase = 0;
     bool wasPlaying = false;     // Start der Wiedergabe erkennen (dann ebenfalls sofort)
 
     // Latenzwechsel waehrend des Abspielens (Spectral an/aus, EQ mit Spectral an/aus): Ausgang kurz
