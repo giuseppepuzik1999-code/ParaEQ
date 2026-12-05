@@ -5,7 +5,12 @@ gebaut mit JUCE 8.
 
 ![ParaEQ](docs/screenshot.png)
 
-**Was er kann (Version 0.14.0):**
+**Was er kann (Version 0.15.0):**
+
+> **Neu in 0.15.0 (Klang-Update):** Filter klingen jetzt wie ihr analoges Vorbild, auch in den Höhen,
+> Drehen/Automation/LFO knacken nicht mehr, Low Cut und High Cut sind beim Einfügen aus.
+> **Achtung bei alten Projekten:** Bänder in den Höhen (über ca. 5 kHz) und steile Shelves klingen
+> etwas anders als vorher. Low Cut / High Cut bleiben so, wie sie gespeichert wurden.
 
 - **Neue Oberfläche (seit 0.14.0)**: schwarzer Hintergrund, hellgraue Felder für die Regler, klare
   eckige Kanten. Unter dem großen Analyzer liegt die **Bandleiste** (LC, alle Bänder, „+ Band“, HC):
@@ -47,7 +52,7 @@ gebaut mit JUCE 8.
 - **Low Cut und High Cut** sind feste, eigene Filter (ganz links/rechts, Punkte „LC“/„HC“),
   Voreinstellung 20 Hz / 20 kHz, beim Einfügen des Plugins ausgeschaltet. Alte Projekte laden weiter und klingen gleich: ein Band, das dort
   Low Cut oder High Cut war, wird automatisch zum festen Filter
-- **Klang:** Alle Filter folgen ihrem analogen Vorbild bis in die Höhen (kein „Stauchen“ der Kurve kurz
+- **Klang (seit 0.15.0):** Alle Filter folgen ihrem analogen Vorbild bis in die Höhen (kein „Stauchen“ der Kurve kurz
   vor 20 kHz wie bei einfachen Digital-EQs), die Steilheit der Shelves (6 bis 96 dB/Okt) wirkt wirklich,
   Low/High Cut sind Butterworth (−3 dB bei der Grenzfrequenz). Q ist wie bei den meisten Digital-EQs
   definiert (RBJ: Bandbreite bei halbem Gain); andere EQs können dieselbe Zahl anders meinen.
