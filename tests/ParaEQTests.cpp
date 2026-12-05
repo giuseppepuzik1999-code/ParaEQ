@@ -2515,6 +2515,7 @@ public:
             {
                 const char* name;
                 std::function<void (EQAudioProcessor&)> setup, change;
+                double limit = -70.0;   // hoechstens so laut (dB relativ zur Sinus-Amplitude)
             };
 
             const auto peak100 = [] (EQAudioProcessor& p) { setupBand (p, 3, typePeak, 100.0f, 12.0f, 1.0f); };
@@ -2564,6 +2565,13 @@ public:
                 { "LFO auf Gain zuweisen",       [] (EQAudioProcessor& p) { setupBand (p, 3, typePeak, 100.0f, 0.0f, 1.0f);
                                                                             setParam (p, lfoParamId (0, "rate"), 1.0f); },
                                                  [] (EQAudioProcessor& p) { p.assignLfo (0, 3, modGain, 0); } },
+                { "anderen LFO waehlen",         [] (EQAudioProcessor& p) { setupBand (p, 3, typePeak, 100.0f, 0.0f, 1.0f);
+                                                                            setParam (p, lfoParamId (0, "rate"), 1.0f);
+                                                                            setParam (p, lfoParamId (1, "rate"), 1.0f);
+                                                                            setParam (p, lfoParamId (1, "phase"), 180.0f);
+                                                                            p.assignLfo (0, 3, modGain, 0); },
+                                                 [] (EQAudioProcessor& p) { p.assignLfo (0, 3, modGain, 1); },
+                                                 -65.0 },   // Gain springt sonst um bis zu 36 dB (vorher -41 dB)
                 { "Dynamik: Range 0 -> -12 dB",  [] (EQAudioProcessor& p) { setupBand (p, 3, typePeak, 100.0f, 0.0f, 1.0f);
                                                                             setParam (p, paramId (3, "thresh"), -40.0f); },
                                                  [] (EQAudioProcessor& p) { setParam (p, paramId (3, "range"), -12.0f); } },
@@ -2585,7 +2593,7 @@ public:
                         std::cout << "  " << c.name << ": Knacken " << r.smooth << " dB (harter Sprung " << r.jump << " dB, vorher " << r.before << " dB)" << std::endl;
 
                     expectLessThan (r.before, -90.0);
-                    expect (r.smooth < -70.0, juce::String (c.name) + " (Puffer " + juce::String (blockSize) + "): " + juce::String (r.smooth) + " dB");
+                    expect (r.smooth < c.limit, juce::String (c.name) + " (Puffer " + juce::String (blockSize) + "): " + juce::String (r.smooth) + " dB");
                     worstSmooth = juce::jmax (worstSmooth, r.smooth);
                     loudestJump = juce::jmax (loudestJump, r.jump);
                 }

@@ -1761,7 +1761,8 @@ void EQAudioProcessor::advanceSmoothing (Stage& st)
         assignRangeBounds (st.smoothState);
 
     // LFO-Tiefen: gleiten ebenfalls. Ein entfernter LFO laeuft mit seinem bisherigen Wert aus,
-    // ein neu zugewiesener wird von 0 eingeblendet, ein anderer LFO wechselt sofort.
+    // ein neu zugewiesener wird von 0 eingeblendet. Bei einem anderen LFO wird erst der bisherige
+    // aus- und dann der neue eingeblendet (sonst springt der Wert vom einen LFO zum anderen).
     for (int b = 0; b < numSlots; ++b)
     {
         auto& m = st.mods[(size_t) b];
@@ -1775,9 +1776,13 @@ void EQAudioProcessor::advanceSmoothing (Stage& st)
 
             if (targetLfo >= 0 && lfo != targetLfo)
             {
-                if (lfo < 0)
-                    depth = 0.0f;
+                if (lfo >= 0 && ! glideLinear (depth, 0.0f, c, 1.0e-4f))
+                {
+                    settled = false;   // bisheriger LFO wird noch ausgeblendet
+                    continue;
+                }
 
+                depth = 0.0f;
                 lfo = targetLfo;
             }
 
@@ -2421,7 +2426,7 @@ void EQAudioProcessor::processStage (Stage& st, float* const* channelData, int n
                     std::copy (data, data + len, previous.begin());
                     runStages (st.oldFilters[(size_t) ch][b], st.oldStages[b], previous.data(), len);
 
-                    // ... und neue Filter (bzw. unbearbeitet, wenn das Band jetzt aus ist), linear ueberblendet
+                    // ... und neue Filter (bzw. unbearbeitet, wenn das Band jetzt aus ist), weich ueberblendet (fadeCurve)
                     if (on)
                         runBand (st.filters[(size_t) ch][b], b, data);
 
@@ -2567,7 +2572,7 @@ void EQAudioProcessor::processBlock (juce::AudioBuffer<float>& buffer, juce::Mid
             }
             else
             {
-                // Ein-/Ausblenden: linear zwischen unbearbeitetem und bearbeitetem Signal
+                // Ein-/Ausblenden: weich (fadeCurve) zwischen unbearbeitetem und bearbeitetem Signal
                 for (int ch = 0; ch < numChannels; ++ch)
                     std::copy (channelData[(size_t) ch], channelData[(size_t) ch] + numSamples, dryScratch[(size_t) ch].begin());
 
