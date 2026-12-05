@@ -45,13 +45,21 @@ gebaut mit JUCE 8.
 - Bandtypen: Peak, Low Shelf, High Shelf, Low Cut (Hochpass), High Cut (Tiefpass), Filter-Ordnung (Steilheit) per Drehregler.
   Jedes Band kann ein Hoch- oder Tiefpass sein (Typ-Auswahl oder Rechtsklick > Typ), zusätzlich zu den festen Low/High-Cut-Filtern.
 - **Low Cut und High Cut** sind feste, eigene Filter (ganz links/rechts, Punkte „LC“/„HC“),
-  Voreinstellung 20 Hz / 20 kHz. Alte Projekte laden weiter und klingen gleich: ein Band, das dort
+  Voreinstellung 20 Hz / 20 kHz, beim Einfügen des Plugins ausgeschaltet. Alte Projekte laden weiter und klingen gleich: ein Band, das dort
   Low Cut oder High Cut war, wird automatisch zum festen Filter
+- **Klang:** Alle Filter folgen ihrem analogen Vorbild bis in die Höhen (kein „Stauchen“ der Kurve kurz
+  vor 20 kHz wie bei einfachen Digital-EQs), die Steilheit der Shelves (6 bis 96 dB/Okt) wirkt wirklich,
+  Low/High Cut sind Butterworth (−3 dB bei der Grenzfrequenz). Q ist wie bei den meisten Digital-EQs
+  definiert (RBJ: Bandbreite bei halbem Gain); andere EQs können dieselbe Zahl anders meinen.
+  Drehen, Automation und LFO gleiten ohne Knacken oder Zirpen, Umschalten (Band an/aus, Typ,
+  Steilheit, EQ an/aus, Node/Range) wird kurz übergeblendet, unabhängig von der Puffergröße.
+  Grundeinstellung = Signal bitgenau unverändert
 - Dynamischer EQ pro Band: Threshold (bis -80 dBFS), Range (-36 bis +36 dB), Attack und Release
 - **Spectral-Modus** pro Band (Knopf „Spectral“ oben im Dynamik-Feld): Statt das ganze Band zu
   regeln, werden nur die einzelnen Frequenzen im Band abgesenkt (oder angehoben), die den
   Threshold überschreiten. Der Rest des Bands bleibt unberührt. Gut für wandernde
-  Resonanzen. Bringt ca. 43 ms Latenz, die FL Studio automatisch ausgleicht. Grenze im Bass:
+  Resonanzen. Bringt ca. 43 ms Latenz, die FL Studio automatisch ausgleicht (beim Umschalten während
+  der Wiedergabe wird der Ausgang dafür kurz aus- und wieder eingeblendet). Grenze im Bass:
   Das Spektrum ist in ca. 23-Hz-Schritte aufgeteilt (bei 44,1/48 kHz), unter ca. 100 Hz ist
   Spectral deshalb ungenauer (ein lauter Ton wird etwa 10 statt 12 dB abgesenkt, sehr nahe
   Nachbartöne werden etwas mitgeregelt)
@@ -413,7 +421,8 @@ ParaEQ/
 ├─ Bauen.bat                   Doppelklick: baut und installiert das Plugin (Windows)
 ├─ CMakeLists.txt              Build-Konfiguration (JUCE 8.0.4 wird per FetchContent geholt)
 ├─ Source/
-│  ├─ PluginProcessor.h/.cpp   DSP: Biquads, dynamischer EQ, Parameter
+│  ├─ PluginProcessor.h/.cpp   DSP: Biquads, dynamischer EQ, Glätten/Überblenden, Parameter
+│  ├─ FilterDesign.h/.cpp      Filterentwurf analog-genau (Peak, Shelves, Cuts)
 │  ├─ PluginEditor.h/.cpp      Oberfläche: Bandleiste, Felder Filter/Dynamik/LFO
 │  ├─ ParaLookAndFeel.h/.cpp   Aussehen: Farben, Drehregler, leuchtende Kästchen
 │  └─ AnalyzerComponent.h/.cpp Analyzer, EQ-Kurve, Knoten zum Ziehen
@@ -425,7 +434,9 @@ neue Versionen laden.
 
 **Tests und CI:** `tests/ParaEQTests.cpp` prüft den DSP-Code ohne DAW (Frequenzgang von Peak/Cut/Output,
 Dynamik, Stabilität mit zufälligen Einstellungen und Automation bei 44,1 bis 192 kHz, Mono, Speichern/Laden,
-Öffnen der Oberfläche). Lokal ausführen:
+Öffnen der Oberfläche). Die Gruppe „ParaEQ Klang“ misst den Filterentwurf gegen das analoge Vorbild,
+Knacken und Zirpen bei Änderungen und die Unabhängigkeit von der Puffergröße; nur sie: `ParaEQTests Klang`.
+Lokal ausführen:
 
 ```
 cmake -B build -DPARAEQ_BUILD_TESTS=ON -DPARAEQ_COPY_PLUGIN=OFF
