@@ -291,6 +291,7 @@ public:
         {
             auto procOwner = std::make_unique<EQAudioProcessor>();   // auf dem Heap (Stack unter Windows nur 1 MB)
             auto& proc = *procOwner;
+            setParam (proc, paramId (highCutSlot, "on"), 1.0f);      // seit v0.15 beim Einfuegen aus
             setParam (proc, paramId (highCutSlot, "freq"), 2000.0f);
             setParam (proc, paramId (highCutSlot, "slope"), 3.0f);   // 24 dB/oct
 
@@ -724,13 +725,23 @@ public:
             proc.prepareToPlay (96000.0, 512);
             expectEquals (proc.getLatencySamples(), 4096);
 
-            // Umschalten waehrend des Abspielens
+            // Umschalten im ersten Block (z. B. Projekt laden): sofort
             juce::AudioBuffer<float> buffer (2, 512);
             juce::MidiBuffer midi;
             buffer.clear();
             setParam (proc, paramId (3, "spectral"), 0.0f);
             proc.processBlock (buffer, midi);
             expectEquals (proc.getLatencySamples(), 0);
+
+            // Waehrend des Abspielens: erst wird der Ausgang ausgeblendet (10 ms), dann umgeschaltet
+            setParam (proc, paramId (3, "spectral"), 1.0f);
+            proc.processBlock (buffer, midi);
+            expectEquals (proc.getLatencySamples(), 0);
+
+            for (int i = 0; i < 4; ++i)
+                proc.processBlock (buffer, midi);
+
+            expectEquals (proc.getLatencySamples(), 4096);
         }
 
         beginTest ("Spectral-Modus ohne Gain-Aenderung: Signal kommt exakt (verzoegert) wieder heraus");
@@ -1007,6 +1018,14 @@ public:
             proc.setStageOn (1, false);
             proc.processBlock (buffer, midi);
             expectEquals (proc.getLatencySamples(), 2048);
+
+            // Waehrend des Abspielens wieder an: nach dem Ausblenden (10 ms) wieder beide
+            proc.setStageOn (1, true);
+
+            for (int i = 0; i < 4; ++i)
+                proc.processBlock (buffer, midi);
+
+            expectEquals (proc.getLatencySamples(), 4096);
         }
 
         beginTest ("EQs in Reihe: Speichern/Laden, alte Projekte haben einen EQ");
@@ -1926,13 +1945,897 @@ public:
 static ParaEQTests paraEQTests;
 
 //==============================================================================
-int main()
+// Klang-Qualitaet (v0.15): Filterentwurf gegen das analoge Vorbild, Stabilitaet, Glaettung und
+// Ueberblenden. Die Grenzwerte beruhen auf Messungen (mit etwas Reserve).
+namespace
+{
+    // Logarithmisches Raster von fMin bis fMax
+    std::vector<double> logGrid (double fMin, double fMax, int points)
+    {
+        std::vector<double> f;
+
+        for (int i = 0; i < points; ++i)
+            f.push_back (fMin * std::pow (fMax / fMin, (double) i / (double) (points - 1)));
+
+        return f;
+    }
+
+    double toDb (double magnitude) { return 20.0 * std::log10 (juce::jmax (1.0e-12, magnitude)); }
+
+    // Analoges Vorbild eines Bands in dB (dasselbe, was ein analoges Geraet bzw. ein EQ mit
+    // Oversampling an dieser Stelle zeigt)
+    double analogDb (const BandSettings& s, double f)
+    {
+        const int order = slopeOrders[(size_t) s.slopeIndex];
+
+        switch (s.type)
+        {
+            case typePeak:      return toDb (FilterDesign::analogPeakMagnitude (f, s.freq, s.q, s.gain));
+            case typeLowShelf:  return toDb (FilterDesign::analogShelfMagnitude (f, s.freq, s.gain, order, s.q, false));
+            case typeHighShelf: return toDb (FilterDesign::analogShelfMagnitude (f, s.freq, s.gain, order, s.q, true));
+            default:            return toDb (FilterDesign::analogCutMagnitude (f, s.freq, order, s.q / flatCutQ, s.type == typeLowCut));
+        }
+    }
+
+    BandSettings makeBand (int type, double freq, double gain, double q, int slope = 1)
+    {
+        BandSettings s;
+        s.type = type;
+        s.freq = (float) freq;
+        s.gain = (float) gain;
+        s.q = (float) q;
+        s.slopeIndex = slope;
+        return s;
+    }
+
+    // Alle Pole innerhalb des Einheitskreises (Stabilitaetsdreieck eines Biquads) und endliche Werte
+    bool isStable (const BandStages& st)
+    {
+        for (int i = 0; i < st.numStages; ++i)
+        {
+            const auto& c = st.stages[(size_t) i];
+
+            if (! std::isfinite (c.b0) || ! std::isfinite (c.b1) || ! std::isfinite (c.b2)
+                || ! std::isfinite (c.a1) || ! std::isfinite (c.a2))
+                return false;
+
+            if (! (std::abs (c.a2) < 1.0 && std::abs (c.a1) < 1.0 + c.a2))
+                return false;
+        }
+
+        return true;
+    }
+
+    // Sinus durch den Prozessor; vor bestimmten Bloecken wird events[block] ausgefuehrt
+    // (Parameter aendern wie in der DAW waehrend des Abspielens). Liefert Kanal 0.
+    std::vector<float> runSineWithEvents (EQAudioProcessor& proc, double freqHz, double seconds, float amplitude,
+                                          const std::map<int, std::function<void()>>& events,
+                                          double sampleRate = 48000.0, int blockSize = 256,
+                                          TestPlayHead* playHead = nullptr)
+    {
+        const int numChannels = proc.getTotalNumOutputChannels();
+        proc.setPlayHead (playHead);
+        proc.setRateAndBufferSizeDetails (sampleRate, blockSize);
+        proc.prepareToPlay (sampleRate, blockSize);
+
+        juce::AudioBuffer<float> buffer (numChannels, blockSize);
+        juce::MidiBuffer midi;
+        const int total = (int) (sampleRate * seconds);
+        std::vector<float> out;
+        out.reserve ((size_t) total);
+        int block = 0;
+
+        for (int start = 0; start < total; start += blockSize, ++block)
+        {
+            if (auto it = events.find (block); it != events.end())
+                it->second();
+
+            const int n = juce::jmin (blockSize, total - start);
+            buffer.setSize (numChannels, n, false, false, true);
+
+            for (int i = 0; i < n; ++i)
+            {
+                const float x = amplitude * (float) std::sin (juce::MathConstants<double>::twoPi * freqHz * (double) (start + i) / sampleRate);
+
+                for (int ch = 0; ch < numChannels; ++ch)
+                    buffer.setSample (ch, i, x);
+            }
+
+            proc.processBlock (buffer, midi);
+
+            if (playHead != nullptr && playHead->playing)
+                playHead->ppq += (double) n / sampleRate * playHead->bpm / 60.0;
+
+            for (int i = 0; i < n; ++i)
+                out.push_back (buffer.getSample (0, i));
+        }
+
+        proc.setPlayHead (nullptr);
+        return out;
+    }
+
+    // "Knacken": Anteil oberhalb von 2,5 kHz (Hochpass 16. Ordnung), wenn ein tiefer Sinus durch den
+    // EQ laeuft. Ein EQ, der sich nicht veraendert, erzeugt dort nichts, alles ist Stoerung durch
+    // Spruenge. Liefert den groessten Wert im Bereich [from, to) in dB relativ zu reference.
+    double clickLevelDb (const std::vector<float>& y, size_t from, size_t to, double reference, double sampleRate = 48000.0)
+    {
+        BandStages hp;
+        FilterDesign::addCut (hp, sampleRate, 2500.0, 16, 1.0, true);
+        std::array<Biquad, maxStages> filters {};
+        double peak = 0.0;
+
+        for (size_t n = 0; n < juce::jmin (to, y.size()); ++n)
+        {
+            float v = y[n];
+
+            for (int s = 0; s < hp.numStages; ++s)
+                v = filters[(size_t) s].process (v, hp.stages[(size_t) s]);
+
+            if (n >= from)
+                peak = juce::jmax (peak, (double) std::abs (v));
+        }
+
+        return toDb (peak / reference);
+    }
+
+    // Groesster Unterschied zweier Signale im Bereich [from, to)
+    double maxDifference (const std::vector<float>& a, const std::vector<float>& b, size_t from, size_t to)
+    {
+        double d = 0.0;
+
+        for (size_t n = from; n < juce::jmin (to, juce::jmin (a.size(), b.size())); ++n)
+            d = juce::jmax (d, (double) std::abs (a[n] - b[n]));
+
+        return d;
+    }
+
+    // Band als Peak/Shelf/Cut einrichten
+    void setupBand (EQAudioProcessor& proc, int band, int type, float freq, float gain, float q, int slope = 1)
+    {
+        setParam (proc, paramId (band, "used"), 1.0f);
+        setParam (proc, paramId (band, "on"), 1.0f);
+        setParam (proc, paramId (band, "type"), (float) type);
+        setParam (proc, paramId (band, "freq"), freq);
+        setParam (proc, paramId (band, "gain"), gain);
+        setParam (proc, paramId (band, "q"), q);
+        setParam (proc, paramId (band, "slope"), (float) slope);
+    }
+
+    // Prozessor ohne Low/High Cut (die anderen Standard-Baender stehen auf 0 dB)
+    std::unique_ptr<EQAudioProcessor> makeNeutralProcessor()
+    {
+        auto proc = std::make_unique<EQAudioProcessor>();
+        setParam (*proc, paramId (lowCutSlot, "on"), 0.0f);
+        setParam (*proc, paramId (highCutSlot, "on"), 0.0f);
+        return proc;
+    }
+
+    struct ChangeClick { double smooth = 0.0, jump = 0.0, before = 0.0; };
+
+    // Aenderung waehrend des Abspielens (100-Hz-Sinus, -6 dBFS): einmal normal (gleitet bzw. wird
+    // uebergeblendet) und einmal zusammen mit dem Start der Wiedergabe, wo das Plugin absichtlich
+    // sofort umschaltet (= harter Sprung als Vergleich). Liefert das Knacken der ersten 100 ms nach
+    // der Aenderung und davor (Grundrauschen der Messung).
+    ChangeClick measureChangeClick (const std::function<void (EQAudioProcessor&)>& setup,
+                                    const std::function<void (EQAudioProcessor&)>& change, int blockSize = 256)
+    {
+        constexpr double sr = 48000.0;
+        const int eventBlock = 17408 / blockSize;   // 100-Hz-Sinus fast im Scheitel
+        const size_t eventSample = (size_t) eventBlock * (size_t) blockSize;
+        constexpr float amplitude = 0.5f;
+        const size_t window = (size_t) (0.1 * sr);
+        ChangeClick result;
+
+        for (int variant = 0; variant < 2; ++variant)
+        {
+            auto procOwner = makeNeutralProcessor();
+            auto& proc = *procOwner;
+            setup (proc);
+
+            TestPlayHead host;
+            host.playing = false;
+            std::map<int, std::function<void()>> events;
+            events[eventBlock] = [&]
+            {
+                change (proc);
+
+                if (variant == 1)
+                    host.playing = true;
+            };
+
+            const auto y = runSineWithEvents (proc, 100.0, 0.6, amplitude, events, sr, blockSize, &host);
+            const double level = clickLevelDb (y, eventSample, eventSample + window, amplitude, sr);
+
+            if (variant == 0)
+            {
+                result.smooth = level;
+                result.before = clickLevelDb (y, eventSample - window, eventSample, amplitude, sr);
+            }
+            else
+            {
+                result.jump = level;
+            }
+        }
+
+        return result;
+    }
+}
+
+class ParaEQSoundTests : public juce::UnitTest
+{
+public:
+    ParaEQSoundTests() : juce::UnitTest ("ParaEQ Klang", "ParaEQ") {}
+
+    void runTest() override
+    {
+        beginTest ("Filterentwurf: Peak folgt dem analogen Vorbild bis in die Hoehen (kein Cramping)");
+        {
+            for (double sr : { 44100.0, 48000.0, 96000.0 })
+            {
+                double worstCenter = 0.0, worstMid = 0.0, worstAll = 0.0, worstTop = 0.0;
+                juce::String worstCase;
+
+                for (double f0 : { 20.0, 30.0, 100.0, 1000.0, 3000.0, 6000.0, 10000.0, 14000.0, 18000.0, 20000.0 })
+                    for (double gain : { -18.0, -6.0, 3.0, 12.0, 18.0, 36.0 })   // 36 dB: Gain + Dynamik
+                        for (double q : { 0.1, 0.3, 0.71, 1.0, 2.0, 5.0, 10.0 })
+                        {
+                            const auto s = makeBand (typePeak, f0, gain, q);
+                            BandStages st;
+                            computeBandStages (s, sr, st);
+
+                            if (f0 <= 0.25 * sr)
+                                worstCenter = juce::jmax (worstCenter, std::abs (toDb (st.getMagnitudeForFrequency (f0, sr)) - gain));
+
+                            for (double f : logGrid (20.0, juce::jmin (20000.0, 0.45 * sr), 300))
+                            {
+                                const double d = std::abs (toDb (st.getMagnitudeForFrequency (f, sr)) - analogDb (s, f));
+
+                                if (f0 > 0.42 * sr)
+                                {
+                                    worstTop = juce::jmax (worstTop, d);
+                                    continue;
+                                }
+
+                                if (f <= 0.25 * sr && f0 <= 0.25 * sr)
+                                    worstMid = juce::jmax (worstMid, d);
+
+                                if (d > worstAll)
+                                {
+                                    worstAll = d;
+                                    worstCase = juce::String (f0) + " Hz " + juce::String (gain) + " dB Q " + juce::String (q)
+                                              + " bei " + juce::String (f, 0) + " Hz";
+                                }
+                            }
+                        }
+
+                std::cout << "  Peak @ " << sr << ": Gain bei f0 " << worstCenter << " dB, bis fs/4 " << worstMid
+                          << " dB, bis 0.42 fs " << worstAll << " dB (" << worstCase << "), ganz oben " << worstTop << " dB" << std::endl;
+                expectLessThan (worstCenter, 0.001);   // Gain bei der Mittenfrequenz exakt
+                expectLessThan (worstMid, 0.6);        // gemessen 0.43 dB (48 kHz)
+                expectLessThan (worstAll, 3.5);        // gemessen 2.97 dB (14 kHz Q 1 bei 19.8 kHz, 44.1 kHz)
+                expectLessThan (worstTop, 4.0);        // Mitte ueber 0.42 fs (20 kHz bei 44.1 kHz): 3.15 dB
+            }
+        }
+
+        beginTest ("Filterentwurf: Shelves jeder Steilheit folgen dem analogen Vorbild, halber Gain bei der Eckfrequenz");
+        {
+            for (double sr : { 44100.0, 48000.0, 96000.0 })
+            {
+                // typisch: Gain bis +-18 dB, Q bis 2. Extrem: mit Dynamik bis +-36 dB, Q bis 10
+                double worstHalf = 0.0, worstMid = 0.0, worstAll = 0.0, worstTop = 0.0;
+                double worstHalfX = 0.0, worstMidX = 0.0, worstAllX = 0.0;
+                juce::String worstCase, worstCaseX;
+
+                for (int type : { (int) typeLowShelf, (int) typeHighShelf })
+                    for (int slope = 0; slope < numSlopes; ++slope)
+                        for (double f0 : { 20.0, 30.0, 200.0, 1000.0, 5000.0, 10000.0, 15000.0, 20000.0 })
+                            for (double gain : { -36.0, -24.0, -12.0, 6.0, 18.0, 36.0 })
+                                for (double q : { 0.1, 0.5, 0.71, 1.5, 4.0, 10.0 })
+                                {
+                                    const auto s = makeBand (type, f0, gain, q, slope);
+                                    BandStages st;
+                                    computeBandStages (s, sr, st);
+                                    const int order = slopeOrders[(size_t) slope];
+                                    const bool typical = std::abs (gain) <= 18.0 && q <= 2.0;
+                                    auto& half = typical ? worstHalf : worstHalfX;
+                                    auto& midDev = typical ? worstMid : worstMidX;
+                                    auto& allDev = typical ? worstAll : worstAllX;
+                                    auto& where = typical ? worstCase : worstCaseX;
+
+                                    if (f0 <= 0.25 * sr)
+                                        half = juce::jmax (half, std::abs (toDb (st.getMagnitudeForFrequency (f0, sr)) - 0.5 * gain));
+
+                                    for (double f : logGrid (20.0, juce::jmin (20000.0, 0.45 * sr), 300))
+                                    {
+                                        const double d = std::abs (toDb (st.getMagnitudeForFrequency (f, sr)) - analogDb (s, f));
+
+                                        if (f0 > 0.36 * sr)
+                                        {
+                                            worstTop = juce::jmax (worstTop, d);
+                                            continue;
+                                        }
+
+                                        if (f <= 0.25 * sr && f0 <= 0.25 * sr)
+                                            midDev = juce::jmax (midDev, d);
+
+                                        if (d > allDev)
+                                        {
+                                            allDev = d;
+                                            where = juce::String (type == typeHighShelf ? "HS " : "LS ") + juce::String (order) + ". Ord. "
+                                                  + juce::String (f0) + " Hz " + juce::String (gain) + " dB Q " + juce::String (q)
+                                                  + " bei " + juce::String (f, 0) + " Hz";
+                                        }
+                                    }
+                                }
+
+                std::cout << "  Shelves @ " << sr << " typisch: halber Gain bei f0 " << worstHalf << " dB, bis fs/4 " << worstMid
+                          << " dB, bis 0.36 fs " << worstAll << " dB (" << worstCase << ")" << std::endl
+                          << "  Shelves @ " << sr << " extrem: halber Gain bei f0 " << worstHalfX << " dB, bis fs/4 " << worstMidX
+                          << " dB, bis 0.36 fs " << worstAllX << " dB (" << worstCaseX << "), ganz oben (alle) " << worstTop << " dB" << std::endl;
+                // gemessen (44.1 kHz): typisch 0.33 / 0.35 / 0.80 dB, extrem 0.77 / 1.07 (48 kHz) / 9.7 dB
+                // (extrem nahe Nyquist: z. B. -36 dB Q 4 bei 15 kHz, dort bei 19.8 kHz -27 statt -36 dB)
+                expectLessThan (worstHalf, 0.5);
+                expectLessThan (worstMid, 0.5);
+                expectLessThan (worstAll, 1.0);
+                expectLessThan (worstHalfX, 1.0);
+                expectLessThan (worstMidX, 1.5);
+                expectLessThan (worstAllX, 12.0);
+            }
+
+            // Steilheit: Je hoeher die Ordnung, desto schmaler der Uebergang (10 % .. 90 % des Gains)
+            for (int type : { (int) typeLowShelf, (int) typeHighShelf })
+                for (double gain : { -12.0, 12.0 })
+                {
+                    double previous = 100.0;
+                    juce::String line = juce::String ("  Uebergang ") + (type == typeHighShelf ? "HS" : "LS") + " " + juce::String (gain) + " dB (Oktaven):";
+
+                    for (int slope = 0; slope < numSlopes; ++slope)
+                    {
+                        const auto s = makeBand (type, 1000.0, gain, flatCutQ, slope);
+                        BandStages st;
+                        computeBandStages (s, 48000.0, st);
+
+                        double lo = 0.0, hi = 0.0;
+                        bool haveLo = false, haveHi = false;
+
+                        for (double oct = -6.0; oct <= 6.0; oct += 0.001)
+                        {
+                            const double share = toDb (st.getMagnitudeForFrequency (1000.0 * std::pow (2.0, oct), 48000.0)) / gain;
+                            const double rising = type == typeHighShelf ? share : 1.0 - share;   // 0 -> 1 von links nach rechts
+
+                            if (! haveLo && rising >= 0.1) { lo = oct; haveLo = true; }
+                            if (! haveHi && rising >= 0.9) { hi = oct; haveHi = true; }
+                        }
+
+                        const double width = hi - lo;
+                        line << " " << juce::String (width, 2);
+                        expect (haveLo && haveHi && width < previous, "Uebergang wird nicht schmaler bei Ordnung " + juce::String (slopeOrders[(size_t) slope]));
+                        previous = width;
+                    }
+
+                    std::cout << line << std::endl;
+                }
+        }
+
+        beginTest ("Filterentwurf: Low/High Cut = Butterworth (-3 dB bei der Grenzfrequenz, 6 dB/Okt pro Ordnung), Resonanz wie angezeigt");
+        {
+            for (double sr : { 44100.0, 48000.0, 96000.0 })
+            {
+                double worstCorner = 0.0, worstCornerTop = 0.0, worstOvershoot = -100.0, worstOvershootTop = -100.0;
+                double worstSlope = 0.0, worstPass = 0.0, worstPassMid = 0.0, worstDeep = 0.0, worstReso = 0.0;
+                juce::String overshootCase;
+
+                for (int type : { (int) typeLowCut, (int) typeHighCut })
+                    for (int slope = 0; slope < numSlopes; ++slope)
+                        for (double f0 : { 20.0, 30.0, 100.0, 1000.0, 5000.0, 10000.0, 15000.0, 20000.0 })
+                        {
+                            const auto s = makeBand (type, f0, 0.0, flatCutQ, slope);
+                            BandStages st;
+                            computeBandStages (s, sr, st);
+                            const int order = slopeOrders[(size_t) slope];
+                            const bool mid = f0 <= 0.25 * sr;
+                            const double corner = std::abs (toDb (st.getMagnitudeForFrequency (f0, sr)) + 3.0103);
+
+                            if (f0 <= 0.45 * sr)
+                                (mid ? worstCorner : worstCornerTop) = juce::jmax (mid ? worstCorner : worstCornerTop, corner);
+
+                            for (double f : logGrid (20.0, juce::jmin (20000.0, 0.45 * sr), 300))
+                            {
+                                const double db = toDb (st.getMagnitudeForFrequency (f, sr));
+                                const double analog = analogDb (s, f);
+
+                                if (mid && db > worstOvershoot)
+                                {
+                                    worstOvershoot = db;
+                                    overshootCase = juce::String (type == typeLowCut ? "LC " : "HC ") + juce::String (order) + ". Ord. "
+                                                  + juce::String (f0) + " Hz bei " + juce::String (f, 0) + " Hz";
+                                }
+
+                                if (! mid)
+                                    worstOvershootTop = juce::jmax (worstOvershootTop, db);
+
+                                // Durchlass und Uebergang (bis -20 dB) bis 0.42 fs bzw. fs/4, bis -60 dB fuer f0 bis fs/4
+                                if (analog > -20.0 && f0 <= 0.42 * sr)
+                                    worstPass = juce::jmax (worstPass, std::abs (db - analog));
+
+                                if (analog > -20.0 && mid)
+                                    worstPassMid = juce::jmax (worstPassMid, std::abs (db - analog));
+
+                                if (analog > -60.0 && mid)
+                                    worstDeep = juce::jmax (worstDeep, std::abs (db - analog));
+                            }
+
+                            // Steilheit weit im Sperrbereich (eine Oktave zwischen 4 und 5 Oktaven Abstand)
+                            const double a = type == typeLowCut ? f0 / 16.0 : f0 * 16.0;
+                            const double b = type == typeLowCut ? f0 / 32.0 : f0 * 32.0;
+
+                            if (b >= 10.0 && b <= 0.25 * sr && a <= 0.25 * sr)
+                            {
+                                const double da = toDb (st.getMagnitudeForFrequency (a, sr));
+                                const double dbb = toDb (st.getMagnitudeForFrequency (b, sr));
+
+                                if (dbb > -200.0)
+                                    worstSlope = juce::jmax (worstSlope, std::abs ((da - dbb) - 6.0206 * order));
+                            }
+
+                            // Resonanz (Q ueber 0.71): Spitze wie in der Oberflaeche angezeigt (resonancePeakDb)
+                            // (6 dB/Okt = 1. Ordnung kann physikalisch keine Resonanz haben)
+                            if (f0 >= 100.0 && f0 <= 5000.0 && order >= 2)
+                                for (double q : { 1.0, 2.0, 5.0, 10.0 })
+                                {
+                                    const auto r = makeBand (type, f0, 0.0, q, slope);
+                                    BandStages rs;
+                                    computeBandStages (r, sr, rs);
+                                    double peak = -100.0;
+
+                                    for (double f : logGrid (f0 / 4.0, f0 * 4.0, 2000))
+                                        peak = juce::jmax (peak, toDb (rs.getMagnitudeForFrequency (f, sr)));
+
+                                    worstReso = juce::jmax (worstReso, std::abs (peak - resonancePeakDb ((float) q)));
+                                }
+                        }
+
+                std::cout << "  Cuts @ " << sr << ": -3 dB bei f0 " << worstCorner << " dB (ganz oben " << worstCornerTop
+                          << "), Ueberhoehung " << worstOvershoot << " dB (" << overshootCase << ", ganz oben " << worstOvershootTop << "), Steilheit "
+                          << worstSlope << " dB, Abweichung analog bis -20 dB " << worstPassMid << " dB (bis 0.42 fs " << worstPass
+                          << "), bis -60 dB " << worstDeep << " dB, Resonanz vs. resonancePeakDb " << worstReso << " dB" << std::endl;
+                // gemessen (44.1 kHz): 0.069 (0.39) / 0.33 dB (LC 10 kHz bei 19.8 kHz) / 0.044 / 1.44 (3.9) / 5.8 / 0.12 dB
+                expectLessThan (worstCorner, 0.1);
+                expectLessThan (worstCornerTop, 0.5);
+                expectLessThan (worstOvershoot, 0.5);
+                expectLessThan (worstOvershootTop, 0.1);
+                expectLessThan (worstSlope, 0.1);
+                expectLessThan (worstPassMid, 2.0);
+                expectLessThan (worstPass, 4.5);
+                expectLessThan (worstDeep, 7.0);
+                expectLessThan (worstReso, 0.2);
+            }
+        }
+
+        beginTest ("Filterentwurf: stabil bei allen Einstellungen (alle Typen, Steilheiten, extreme Werte, 22 bis 192 kHz)");
+        {
+            int cases = 0, unstable = 0;
+            juce::String firstUnstable;
+
+            for (double sr : { 22050.0, 44100.0, 48000.0, 88200.0, 96000.0, 192000.0 })
+                for (int type = 0; type < numTypes; ++type)
+                    for (int slope = 0; slope < numSlopes; ++slope)
+                    {
+                        if (type == typePeak && slope > 0)
+                            continue;   // Peak hat keine Steilheit
+
+                        for (double f0 : logGrid (20.0, 20000.0, 41))
+                            for (double gain : { -54.0, -36.0, -18.0, -3.0, -0.1, 0.0, 0.1, 3.0, 18.0, 36.0, 54.0 })
+                                for (double q : { 0.1, 0.2, 0.5, 0.71, 1.0, 2.0, 5.0, 10.0 })
+                                {
+                                    if (isCutType (type) && ! juce::exactlyEqual (gain, 0.0))
+                                        continue;
+
+                                    BandStages st;
+                                    computeBandStages (makeBand (type, f0, gain, q, slope), sr, st);
+                                    ++cases;
+
+                                    if (! isStable (st))
+                                    {
+                                        if (unstable++ == 0)
+                                            firstUnstable = juce::String (type) + "/" + juce::String (slope) + " " + juce::String (f0) + " Hz "
+                                                          + juce::String (gain) + " dB Q " + juce::String (q) + " @ " + juce::String (sr);
+                                    }
+                                }
+                    }
+
+            std::cout << "  " << cases << " Einstellungen, instabil: " << unstable << " " << firstUnstable << std::endl;
+            expectEquals (unstable, 0);
+        }
+
+        beginTest ("Null-Test: Grundeinstellung gibt das Signal bitgenau wieder");
+        {
+            auto procOwner = std::make_unique<EQAudioProcessor>();
+            juce::Random rng (42);
+            std::vector<float> in (48000);
+
+            for (auto& v : in)
+                v = 0.5f * (2.0f * rng.nextFloat() - 1.0f);
+
+            const auto out = runSignal (*procOwner, in, 48000.0, 480);
+            int different = 0;
+
+            for (size_t i = 0; i < in.size(); ++i)
+                different += juce::exactlyEqual (in[i], out[i]) ? 0 : 1;
+
+            std::cout << "  abweichende Samples: " << different << ", groesste Abweichung " << maxDifference (in, out, 0, in.size()) << std::endl;
+            expectEquals (different, 0);
+        }
+
+        beginTest ("Stereo: beide Kanaele gleich bearbeitet, kein Uebersprechen");
+        {
+            auto procOwner = makeNeutralProcessor();
+            auto& proc = *procOwner;
+            setupBand (proc, 3, typePeak, 1000.0f, 9.0f, 2.0f);
+            setupBand (proc, 4, typeHighShelf, 6000.0f, -6.0f, 0.71f, 3);
+            setParam (proc, paramId (lowCutSlot, "on"), 1.0f);
+
+            constexpr int blockSize = 480;
+            proc.setRateAndBufferSizeDetails (48000.0, blockSize);
+            proc.prepareToPlay (48000.0, blockSize);
+            juce::AudioBuffer<float> buffer (2, blockSize);
+            juce::MidiBuffer midi;
+            juce::Random rng (7);
+            double worstLR = 0.0, worstCross = 0.0;
+
+            for (int block = 0; block < 100; ++block)
+            {
+                // erste Haelfte: links = rechts, zweite Haelfte: rechts still
+                for (int i = 0; i < blockSize; ++i)
+                {
+                    const float x = 0.5f * (2.0f * rng.nextFloat() - 1.0f);
+                    buffer.setSample (0, i, x);
+                    buffer.setSample (1, i, block < 50 ? x : 0.0f);
+                }
+
+                proc.processBlock (buffer, midi);
+
+                for (int i = 0; i < blockSize; ++i)
+                {
+                    if (block < 50)
+                        worstLR = juce::jmax (worstLR, (double) std::abs (buffer.getSample (0, i) - buffer.getSample (1, i)));
+                    else if (block >= 60)   // Nachklang des rechten Kanals abwarten
+                        worstCross = juce::jmax (worstCross, (double) std::abs (buffer.getSample (1, i)));
+                }
+            }
+
+            std::cout << "  Unterschied links/rechts: " << worstLR << ", Uebersprechen: " << worstCross << std::endl;
+            expectEquals (worstLR, 0.0);
+            expectLessThan (worstCross, 1.0e-6);
+        }
+
+        beginTest ("Aenderungen waehrend des Abspielens knacken nicht (Werte gleiten, Aufbau wird uebergeblendet)");
+        {
+            struct Case
+            {
+                const char* name;
+                std::function<void (EQAudioProcessor&)> setup, change;
+                double limit = -70.0;   // hoechstens so laut (dB relativ zur Sinus-Amplitude)
+            };
+
+            const auto peak100 = [] (EQAudioProcessor& p) { setupBand (p, 3, typePeak, 100.0f, 12.0f, 1.0f); };
+            const auto spectral100 = [] (EQAudioProcessor& p)
+            {
+                setupBand (p, 3, typePeak, 100.0f, 12.0f, 1.0f);
+                setParam (p, paramId (3, "range"), -6.0f);
+                setParam (p, paramId (3, "thresh"), -20.0f);
+                setParam (p, paramId (3, "spectral"), 1.0f);
+            };
+
+            const Case cases[] {
+                { "Gain 0 -> +12 dB",            [] (EQAudioProcessor& p) { setupBand (p, 3, typePeak, 100.0f, 0.0f, 1.0f); },
+                                                 [] (EQAudioProcessor& p) { setParam (p, paramId (3, "gain"), 12.0f); } },
+                { "Freq 100 -> 400 Hz (Q 4)",    [] (EQAudioProcessor& p) { setupBand (p, 3, typePeak, 100.0f, 12.0f, 4.0f); },
+                                                 [] (EQAudioProcessor& p) { setParam (p, paramId (3, "freq"), 400.0f); } },
+                { "Q 0.5 -> 8",                  [] (EQAudioProcessor& p) { setupBand (p, 3, typePeak, 100.0f, 12.0f, 0.5f); },
+                                                 [] (EQAudioProcessor& p) { setParam (p, paramId (3, "q"), 8.0f); } },
+                { "Band aus",                    peak100,
+                                                 [] (EQAudioProcessor& p) { setParam (p, paramId (3, "on"), 0.0f); } },
+                { "Band an",                     [] (EQAudioProcessor& p) { setupBand (p, 3, typePeak, 100.0f, 12.0f, 1.0f); setParam (p, paramId (3, "on"), 0.0f); },
+                                                 [] (EQAudioProcessor& p) { setParam (p, paramId (3, "on"), 1.0f); } },
+                { "Band entfernen",              peak100,
+                                                 [] (EQAudioProcessor& p) { p.removeBand (0, 3); } },
+                { "Typ Peak -> Low Shelf",       [] (EQAudioProcessor& p) { setupBand (p, 3, typePeak, 200.0f, 12.0f, 1.0f); },
+                                                 [] (EQAudioProcessor& p) { setParam (p, paramId (3, "type"), (float) typeLowShelf); } },
+                { "Low Cut 12 -> 48 dB/Okt",     [] (EQAudioProcessor& p) { setParam (p, paramId (lowCutSlot, "on"), 1.0f);
+                                                                            setParam (p, paramId (lowCutSlot, "freq"), 90.0f);
+                                                                            setParam (p, paramId (lowCutSlot, "slope"), 1.0f); },
+                                                 [] (EQAudioProcessor& p) { setParam (p, paramId (lowCutSlot, "slope"), 5.0f); } },
+                { "Low Cut an",                  [] (EQAudioProcessor& p) { setParam (p, paramId (lowCutSlot, "freq"), 150.0f); },
+                                                 [] (EQAudioProcessor& p) { setParam (p, paramId (lowCutSlot, "on"), 1.0f); } },
+                { "Spectral an",                 [] (EQAudioProcessor& p) { setupBand (p, 3, typePeak, 100.0f, 12.0f, 1.0f); },
+                                                 [] (EQAudioProcessor& p) { setParam (p, paramId (3, "spectral"), 1.0f); } },
+                { "Spectral aus",                spectral100,
+                                                 [] (EQAudioProcessor& p) { setParam (p, paramId (3, "spectral"), 0.0f); } },
+                { "EQ mit Spectral aus",         spectral100,
+                                                 [] (EQAudioProcessor& p) { setParam (p, stageOnId (0), 0.0f); } },
+                { "EQ mit Spectral an",          [] (EQAudioProcessor& p) { setupBand (p, 3, typePeak, 100.0f, 12.0f, 1.0f);
+                                                                            setParam (p, paramId (3, "spectral"), 1.0f);
+                                                                            setParam (p, stageOnId (0), 0.0f); },
+                                                 [] (EQAudioProcessor& p) { setParam (p, stageOnId (0), 1.0f); } },
+                { "ganzer EQ aus (Bypass)",      peak100,
+                                                 [] (EQAudioProcessor& p) { setParam (p, stageOnId (0), 0.0f); } },
+                { "Node -> Range",               peak100,
+                                                 [] (EQAudioProcessor& p) { p.setRangeMode (0, true); } },
+                { "LFO auf Gain zuweisen",       [] (EQAudioProcessor& p) { setupBand (p, 3, typePeak, 100.0f, 0.0f, 1.0f);
+                                                                            setParam (p, lfoParamId (0, "rate"), 1.0f); },
+                                                 [] (EQAudioProcessor& p) { p.assignLfo (0, 3, modGain, 0); } },
+                { "anderen LFO waehlen",         [] (EQAudioProcessor& p) { setupBand (p, 3, typePeak, 100.0f, 0.0f, 1.0f);
+                                                                            setParam (p, lfoParamId (0, "rate"), 1.0f);
+                                                                            setParam (p, lfoParamId (1, "rate"), 1.0f);
+                                                                            setParam (p, lfoParamId (1, "phase"), 180.0f);
+                                                                            p.assignLfo (0, 3, modGain, 0); },
+                                                 [] (EQAudioProcessor& p) { p.assignLfo (0, 3, modGain, 1); },
+                                                 -65.0 },   // Gain springt sonst um bis zu 36 dB (vorher -41 dB)
+                { "Dynamik: Range 0 -> -12 dB",  [] (EQAudioProcessor& p) { setupBand (p, 3, typePeak, 100.0f, 0.0f, 1.0f);
+                                                                            setParam (p, paramId (3, "thresh"), -40.0f); },
+                                                 [] (EQAudioProcessor& p) { setParam (p, paramId (3, "range"), -12.0f); } },
+                { "Output Gain 0 -> -12 dB",     [] (EQAudioProcessor&) {},
+                                                 [] (EQAudioProcessor& p) { setParam (p, ParamIDs::outGain, -12.0f); } },
+            };
+
+            // Gemessen wird bei verschiedenen Puffergroessen des Hosts. Vorher (bis v0.14) sprangen alle
+            // Aenderungen hart (wie "harter Sprung"), bei Werten zusaetzlich alle 16 Samples (Zippern).
+            double worstSmooth = -200.0, loudestJump = -200.0;
+
+            for (int blockSize : { 256, 32, 7, 1024 })
+            {
+                for (const auto& c : cases)
+                {
+                    const auto r = measureChangeClick (c.setup, c.change, blockSize);
+
+                    if (blockSize == 256)
+                        std::cout << "  " << c.name << ": Knacken " << r.smooth << " dB (harter Sprung " << r.jump << " dB, vorher " << r.before << " dB)" << std::endl;
+
+                    expectLessThan (r.before, -90.0);
+                    expect (r.smooth < c.limit, juce::String (c.name) + " (Puffer " + juce::String (blockSize) + "): " + juce::String (r.smooth) + " dB");
+                    worstSmooth = juce::jmax (worstSmooth, r.smooth);
+                    loudestJump = juce::jmax (loudestJump, r.jump);
+                }
+            }
+
+            // Die Messung erkennt Knacken (harter Sprung ist deutlich hoerbar), gegleitet bleibt es weit darunter
+            std::cout << "  lautestes Knacken (alle Puffergroessen): " << worstSmooth << " dB, lautester harter Sprung " << loudestJump << " dB" << std::endl;
+            expectGreaterThan (loudestJump, -10.0);
+        }
+
+        beginTest ("LFO-Modulation zippert nicht (Koeffizienten gleiten pro Sample)");
+        {
+            struct Case { const char* name; int target; float rate, depth, gain, q; };
+            const Case cases[] {
+                { "Freq 5 Hz, Tiefe 10 %",  modFreq, 5.0f, 10.0f, 12.0f, 4.0f },
+                { "Freq 20 Hz, Tiefe 10 %", modFreq, 20.0f, 10.0f, 12.0f, 4.0f },
+                { "Freq 5 Hz, Tiefe 50 %",  modFreq, 5.0f, 50.0f, 12.0f, 4.0f },
+                { "Gain 5 Hz, Tiefe 50 %",  modGain, 5.0f, 50.0f, 0.0f, 1.0f },
+                { "Gain 20 Hz, Tiefe 50 %", modGain, 20.0f, 50.0f, 0.0f, 1.0f },
+                { "Q 10 Hz, Tiefe 50 %",    modQ, 10.0f, 50.0f, 12.0f, 2.0f },
+            };
+
+            for (const auto& c : cases)
+            {
+                auto procOwner = makeNeutralProcessor();
+                auto& proc = *procOwner;
+                setupBand (proc, 3, typePeak, 150.0f, c.gain, c.q);
+                setParam (proc, lfoParamId (0, "rate"), c.rate);
+                proc.assignLfo (0, 3, c.target, 0);
+                setParam (proc, modDepthId (0, 3, c.target), c.depth);
+
+                // Vorher (Koeffizienten sprangen alle 16 Samples): -77 / -66 / -35 / -66 / -55 / -45 dB.
+                // Auch bei kleinen, ungeraden Bloecken (FL Studio schickt wechselnde Blockgroessen).
+                for (int blockSize : { 256, 7 })
+                {
+                    const auto y = runSineWithEvents (proc, 100.0, 0.6, 0.5f, {}, 48000.0, blockSize);
+                    const double zipper = clickLevelDb (y, 4800, y.size(), 0.5);
+                    std::cout << "  " << c.name << " (Puffer " << blockSize << "): " << zipper << " dB" << std::endl;
+                    expectLessThan (zipper, -75.0);
+                }
+            }
+        }
+
+        beginTest ("Puffergroesse des Hosts aendert den Klang nicht (auch wechselnde, sehr kleine Bloecke)");
+        {
+            // Rauschen, einmal in 512er-Bloecken, einmal in zufaellig wechselnden Bloecken (1 .. 700)
+            juce::Random rng (3);
+            std::vector<float> in (48000);
+
+            for (auto& v : in)
+                v = 0.25f * (2.0f * rng.nextFloat() - 1.0f);
+
+            auto runBlocks = [&in] (EQAudioProcessor& proc, bool variable)
+            {
+                proc.setRateAndBufferSizeDetails (48000.0, 700);
+                proc.prepareToPlay (48000.0, 700);
+                juce::AudioBuffer<float> buffer (2, 700);
+                juce::MidiBuffer midi;
+                juce::Random sizes (11);
+                std::vector<float> out;
+
+                for (size_t start = 0; start < in.size();)
+                {
+                    const int n = (int) juce::jmin ((size_t) (variable ? 1 + sizes.nextInt (700) : 512), in.size() - start);
+                    buffer.setSize (2, n, false, false, true);
+
+                    for (int ch = 0; ch < 2; ++ch)
+                        buffer.copyFrom (ch, 0, in.data() + start, n);
+
+                    proc.processBlock (buffer, midi);
+                    out.insert (out.end(), buffer.getReadPointer (0), buffer.getReadPointer (0) + n);
+                    start += (size_t) n;
+                }
+
+                return out;
+            };
+
+            // Neue Koeffizienten gibt es nur an einem durchlaufenden Raster von 16 Samples, dadurch
+            // ist das Ergebnis unabhaengig davon, wie der Host die Bloecke teilt
+            struct Case { const char* name; std::function<void (EQAudioProcessor&)> setup; double limit; };
+            const Case cases[] {
+                { "feste Einstellungen", [] (EQAudioProcessor& p)
+                    {
+                        setupBand (p, 3, typePeak, 1000.0f, 6.0f, 2.0f);
+                        setupBand (p, 4, typeHighShelf, 8000.0f, -4.0f, 0.71f, 3);
+                        setParam (p, paramId (lowCutSlot, "on"), 1.0f);
+                    }, 0.0 },
+                { "Dynamik", [] (EQAudioProcessor& p)
+                    {
+                        setupBand (p, 3, typePeak, 1000.0f, 0.0f, 1.0f);
+                        setParam (p, paramId (3, "thresh"), -40.0f);
+                        setParam (p, paramId (3, "range"), -9.0f);
+                    }, 1.0e-6 },
+                { "LFO auf Freq", [] (EQAudioProcessor& p)
+                    {
+                        setupBand (p, 3, typePeak, 1000.0f, 9.0f, 3.0f);
+                        setParam (p, lfoParamId (0, "rate"), 4.0f);
+                        p.assignLfo (0, 3, modFreq, 0);
+                    }, 1.0e-6 },   // nur Rundung der LFO-Phase (vorher 0.01 = -28 dB)
+            };
+
+            for (const auto& c : cases)
+            {
+                auto fixedOwner = makeNeutralProcessor();
+                auto variableOwner = makeNeutralProcessor();
+                c.setup (*fixedOwner);
+                c.setup (*variableOwner);
+                const auto a = runBlocks (*fixedOwner, false);
+                const auto b = runBlocks (*variableOwner, true);
+                const double diff = maxDifference (a, b, 0, a.size());
+                std::cout << "  " << c.name << ": groesster Unterschied " << diff << std::endl;
+                expect (diff <= c.limit, juce::String (c.name) + ": " + juce::String (diff));
+            }
+        }
+
+        beginTest ("Nach dem Gleiten exakt auf dem eingestellten Wert, beim Start der Wiedergabe sofort");
+        {
+            constexpr int eventBlock = 60, blockSize = 256;
+            const size_t eventSample = (size_t) eventBlock * blockSize;
+            auto setup = [] (EQAudioProcessor& p, float gain) { setupBand (p, 3, typePeak, 1000.0f, gain, 1.0f); };
+
+            auto refOwner = makeNeutralProcessor();
+            setup (*refOwner, 12.0f);
+            const auto reference = runSineWithEvents (*refOwner, 1000.0, 0.6, 0.25f, {}, 48000.0, blockSize);
+
+            std::vector<float> smooth, snapped;
+
+            for (int variant = 0; variant < 2; ++variant)
+            {
+                auto procOwner = makeNeutralProcessor();
+                auto& proc = *procOwner;
+                setup (proc, 0.0f);
+                TestPlayHead host;
+                host.playing = false;
+                std::map<int, std::function<void()>> events;
+                events[eventBlock] = [&] { setParam (proc, paramId (3, "gain"), 12.0f); host.playing = variant == 1; };
+                (variant == 0 ? smooth : snapped) = runSineWithEvents (proc, 1000.0, 0.6, 0.25f, events, 48000.0, blockSize, &host);
+            }
+
+            const double gliding = maxDifference (smooth, reference, eventSample, eventSample + 96);
+            const double settled = maxDifference (smooth, reference, eventSample + 12000, smooth.size());
+            const double snapAfter = maxDifference (snapped, reference, eventSample + 960, eventSample + 4800);
+            std::cout << "  waehrend des Gleitens " << gliding << ", danach " << settled << ", nach Start der Wiedergabe " << snapAfter << std::endl;
+            expectGreaterThan (gliding, 0.05);
+            expectLessThan (settled, 1.0e-5);
+            expectLessThan (snapAfter, 1.0e-5);
+        }
+
+        beginTest ("Nachklang (Tail) wird gemeldet: 1 s, mit Spectral zusaetzlich die Latenz");
+        {
+            auto procOwner = makeNeutralProcessor();
+            auto& proc = *procOwner;
+            proc.setRateAndBufferSizeDetails (48000.0, 512);
+            proc.prepareToPlay (48000.0, 512);
+            expectWithinAbsoluteError (proc.getTailLengthSeconds(), 1.0, 1.0e-9);
+
+            setupDynamicBand (proc, true);
+            runSine (proc, 1000.0f, 0.05);
+            const double expected = 1.0 + (double) proc.getLatencySamples() / 48000.0;
+            std::cout << "  ohne Spectral 1 s, mit Spectral " << proc.getTailLengthSeconds() << " s (Latenz " << proc.getLatencySamples() << ")" << std::endl;
+            expectGreaterThan (proc.getLatencySamples(), 0);
+            expectWithinAbsoluteError (proc.getTailLengthSeconds(), expected, 1.0e-9);
+        }
+
+        beginTest ("Hohe Frequenzen: gemessene Filterwirkung = Kurve im Analyzer (44,1 kHz)");
+        {
+            struct Case { const char* name; int slot; int type; float freq; float gain; float q; int slope; };
+            const Case cases[] {
+                { "Peak 12 kHz +6 dB Q 2",       3,           typePeak,      12000.0f,   6.0f, 2.0f,  1 },
+                { "Peak 16 kHz -9 dB Q 1",       3,           typePeak,      16000.0f,  -9.0f, 1.0f,  1 },
+                { "High Shelf 8 kHz -12 dB 4.",  3,           typeHighShelf,  8000.0f, -12.0f, 0.71f, 3 },
+                { "High Shelf 14 kHz +6 dB 2.",  3,           typeHighShelf, 14000.0f,   6.0f, 0.71f, 1 },
+                { "High Cut 15 kHz 48 dB/Okt",   highCutSlot, typeHighCut,   15000.0f,   0.0f, 0.71f, 5 },
+            };
+
+            double worst = 0.0;
+
+            for (const auto& c : cases)
+            {
+                auto procOwner = makeNeutralProcessor();
+                auto& proc = *procOwner;
+
+                if (c.slot == highCutSlot)
+                {
+                    setParam (proc, paramId (c.slot, "on"), 1.0f);
+                    setParam (proc, paramId (c.slot, "freq"), c.freq);
+                    setParam (proc, paramId (c.slot, "slope"), (float) c.slope);
+                }
+                else
+                {
+                    setupBand (proc, c.slot, c.type, c.freq, c.gain, c.q, c.slope);
+                }
+
+                BandStages stages;
+                computeBandStages (proc.getBandSettings (0, c.slot), 44100.0, stages);
+                juce::String line = juce::String ("  ") + c.name + ":";
+
+                for (float f : { 0.5f * c.freq, 0.7071f * c.freq, c.freq, juce::jmin (1.4142f * c.freq, 19000.0f), 20000.0f })
+                {
+                    const float measured = measureGainDb (proc, f, 0.25f, 44100.0, 512);
+                    const float curve = (float) toDb (stages.getMagnitudeForFrequency (f, 44100.0));
+                    line << " " << juce::String (f, 0) << " Hz " << juce::String (measured, 2) << "/" << juce::String (curve, 2);
+
+                    if (curve > -60.0f)
+                        worst = juce::jmax (worst, (double) std::abs (measured - curve));
+                }
+
+                std::cout << line << std::endl;
+            }
+
+            std::cout << "  groesste Abweichung Messung/Kurve: " << worst << " dB" << std::endl;
+            expectLessThan (worst, 0.1);
+        }
+    }
+};
+
+static ParaEQSoundTests paraEQSoundTests;
+
+//==============================================================================
+int main (int argc, char* argv[])
 {
     juce::ScopedJuceInitialiser_GUI juceInit;   // JUCE starten (fuer Oberflaeche und Timer)
 
     juce::UnitTestRunner runner;
     runner.setAssertOnFailure (false);
-    runner.runTestsInCategory ("ParaEQ");
+
+    // Ohne Parameter laufen alle Tests. Mit Parameter nur die Gruppen, deren Name ihn enthaelt
+    // (z. B. "ParaEQTests Klang"), zum schnellen Pruefen beim Entwickeln.
+    if (argc > 1)
+    {
+        juce::Array<juce::UnitTest*> selected;
+
+        for (auto* test : juce::UnitTest::getTestsInCategory ("ParaEQ"))
+            if (test->getName().containsIgnoreCase (argv[1]))
+                selected.add (test);
+
+        runner.runTests (selected);
+    }
+    else
+    {
+        runner.runTestsInCategory ("ParaEQ");
+    }
 
     int failures = 0;
     for (int i = 0; i < runner.getNumResults(); ++i)
