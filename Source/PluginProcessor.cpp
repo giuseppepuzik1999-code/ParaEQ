@@ -276,6 +276,14 @@ namespace
         return false;
     }
 
+    // Verlauf beim Ueber-, Ein- und Ausblenden (Anteil 0..1 -> Gewicht 0..1): weich beginnend und
+    // endend (Smoothstep). Ein linearer Verlauf hat an Anfang und Ende Knicke, die man bei tiefen
+    // Toenen als leises Klicken hoert; die Gewichte von alt und neu ergeben weiterhin zusammen 1.
+    inline float fadeCurve (float x) noexcept
+    {
+        return x * x * (3.0f - 2.0f * x);
+    }
+
     // Filterstufen eines Bands auf einen Abschnitt anwenden
     inline void runStages (std::array<Biquad, maxStages>& filters, const BandStages& bs, float* data, int len) noexcept
     {
@@ -286,6 +294,35 @@ namespace
 
             for (int i = 0; i < len; ++i)
                 data[i] = filter.process (data[i], c);
+        }
+    }
+
+    // Wie runStages, aber die Koeffizienten gleiten im Abschnitt linear von "from" nach "to"
+    // (sonst springen sie beim Gleiten, mit LFO oder Dynamik alle Dynamics::blockSize Samples,
+    // das ergibt ein leises Zirpen bei 48000/16 = 3 kHz, "Zippern"). Beide Saetze sind stabil,
+    // und das Stabilitaetsgebiet (a1, a2) eines Biquads ist ein Dreieck, also konvex: auch jeder
+    // Zwischenschritt ist stabil. Gleiche Stufenzahl ist Voraussetzung.
+    inline void runStagesRamped (std::array<Biquad, maxStages>& filters, const BandStages& from, const BandStages& to,
+                                 float* data, int len) noexcept
+    {
+        const double step = 1.0 / (double) juce::jmax (1, len);
+
+        for (int si = 0; si < to.numStages; ++si)
+        {
+            auto& filter = filters[(size_t) si];
+            const auto& a = from.stages[(size_t) si];
+            const auto& b = to.stages[(size_t) si];
+            const StageCoeffs d { b.b0 - a.b0, b.b1 - a.b1, b.b2 - a.b2, b.a1 - a.a1, b.a2 - a.a2 };
+
+            for (int i = 0; i < len - 1; ++i)
+            {
+                const double t = (double) (i + 1) * step;
+                const StageCoeffs c { a.b0 + t * d.b0, a.b1 + t * d.b1, a.b2 + t * d.b2, a.a1 + t * d.a1, a.a2 + t * d.a2 };
+                data[i] = filter.process (data[i], c);
+            }
+
+            if (len > 0)
+                data[len - 1] = filter.process (data[len - 1], b);   // letztes Sample genau auf dem Ziel
         }
     }
 }
@@ -1317,7 +1354,8 @@ void EQAudioProcessor::prepareToPlay (double sampleRate, int samplesPerBlock)
 
     for (auto& sub : lfoSub)
         sub.assign ((size_t) (juce::jmax (1, samplesPerBlock) / Dynamics::blockSize + 2), 0.0f);
-    lastOutGain = juce::Decibels::decibelsToGain (outGainParam->load());
+    // Je Tiefpass 1/4 der Glaettungszeit: 90 % des Wegs nach etwa Smoothing::fadeMs
+    outGain.reset (sampleRate, 0.25 * Smoothing::fadeMs, juce::Decibels::decibelsToGain (outGainParam->load()));
 
     // Glaettung: Anteil pro Abschnitt fuer die Zeitkonstante Smoothing::valueMs, Ueberblenden
     // in Smoothing::fadeMs
@@ -1346,9 +1384,13 @@ void EQAudioProcessor::prepareToPlay (double sampleRate, int samplesPerBlock)
 
         updateFilters (k, true);
         st.running = k < numStages && isStageOn (k);
+        st.stopAfterDip = false;
         st.stageGain = st.running ? 1.0f : 0.0f;
         st.spectralActive.store (false);
     }
+
+    dipPhase = LatencyDip::none;
+    dipGain = 1.0f;
 
     // Werte, die bis zum ersten Block noch gesetzt werden (z. B. Projekt laden), gelten sofort
     snapNextBlock = true;
@@ -1750,40 +1792,144 @@ void EQAudioProcessor::startCrossfade (Stage& st, int band, bool wasOn)
     }
 
     resetBandState (st.index, band);   // neue Filter und Dynamik starten von vorn
+
+    // Die neuen Filter haben noch keine Koeffizienten, von denen sie gleiten koennten (sie werden
+    // im selben Abschnitt neu berechnet und dann direkt verwendet, siehe runBand in processStage)
+    st.bandStages[b].numStages = 0;
 }
 
-void EQAudioProcessor::updateLatency()
+void EQAudioProcessor::updateLatency (bool canDip)
 {
     // Jeder laufende EQ mit einem Spectral-Band verzoegert um seine FFT-Groesse.
     // Die EQs liegen in Reihe, also addieren sich die Verzoegerungen.
-    int total = 0;
+    std::array<bool, maxEqStages> want {};
+    bool change = false;
 
-    for (auto& stPtr : stages)
+    for (size_t k = 0; k < stages.size(); ++k)
     {
-        auto& st = *stPtr;
+        auto& st = *stages[k];
         bool any = false;
 
-        if (st.running)
+        if (st.running && ! st.stopAfterDip)
             for (const auto& s : st.lastState)
                 any = any || isSpectralBand (s);
 
-        if (any != st.spectralActive.load())
-        {
-            st.spectralActive.store (any);
-            st.spectral->reset();
-        }
-
-        if (any)
-            total += st.spectral->getLatencySamples();
+        want[k] = any;
+        change = change || any != st.spectralActive.load();
     }
 
-    // Beim Ein-/Ausschalten des Spectral-Modus aendert sich die Latenz. Der Host gleicht sie
-    // aus (Plugin Delay Compensation), beim Umschalten kann es kurz knacken.
+    // Aendert sich die Latenz waehrend des Abspielens, wird zuerst der Ausgang ausgeblendet (noch
+    // mit dem bisherigen Aufbau) und erst umgeschaltet, wenn er stumm ist (applyLatencyDip).
+    // Sonst (erster Block, Start der Wiedergabe) sofort.
+    bool switchNow = change;
+
+    if (canDip)
+    {
+        if (change && dipPhase != LatencyDip::fadeOut)
+            dipPhase = LatencyDip::fadeOut;
+        else if (! change && dipPhase == LatencyDip::fadeOut)
+            dipPhase = LatencyDip::fadeIn;   // vor dem Umschalten wieder zurueckgenommen
+
+        switchNow = change && dipGain <= 0.0f;
+    }
+    else
+    {
+        dipPhase = LatencyDip::none;
+        dipGain = 1.0f;
+    }
+
+    if (switchNow)
+    {
+        int wait = 0;
+
+        for (size_t k = 0; k < stages.size(); ++k)
+        {
+            auto& st = *stages[k];
+
+            if (want[k] != st.spectralActive.load())
+            {
+                st.spectralActive.store (want[k]);
+                st.spectral->reset();
+
+                // Das Signal springt zeitlich: Filter und Dynamik dieses EQs starten von vorn
+                // (der Ausgang ist gerade stumm)
+                if (canDip)
+                {
+                    for (int b = 0; b < numSlots; ++b)
+                    {
+                        resetBandState ((int) k, b);
+                        st.xfadeActive[(size_t) b] = false;
+                        st.xfade[(size_t) b] = 1.0f;
+                    }
+                }
+
+                // Eine frisch gestartete FFT liefert erst nach ihrer Latenz Signal
+                if (want[k])
+                    wait = juce::jmax (wait, st.spectral->getLatencySamples());
+            }
+
+            if (st.stopAfterDip)
+            {
+                st.running = false;
+                st.stopAfterDip = false;
+            }
+        }
+
+        if (canDip)
+        {
+            dipPhase = wait > 0 ? LatencyDip::wait : LatencyDip::fadeIn;
+            dipWaitSamples = wait;
+        }
+    }
+
+    int total = 0;
+
+    for (auto& stPtr : stages)
+        if (stPtr->spectralActive.load())
+            total += stPtr->spectral->getLatencySamples();
+
+    // Neue Latenz dem Host melden, er gleicht sie aus (Plugin Delay Compensation)
     if (total != reportedLatency)
     {
         reportedLatency = total;
         setLatencySamples (total);
         tailSeconds.store (1.0 + (double) total / currentSampleRate, std::memory_order_relaxed);
+    }
+}
+
+void EQAudioProcessor::applyLatencyDip (juce::AudioBuffer<float>& buffer)
+{
+    if (dipPhase == LatencyDip::none)
+        return;
+
+    float* const* data = buffer.getArrayOfWritePointers();
+    const int numChannels = buffer.getNumChannels();
+
+    for (int i = 0; i < buffer.getNumSamples(); ++i)
+    {
+        if (dipPhase == LatencyDip::fadeOut)
+        {
+            dipGain = juce::jmax (0.0f, dipGain - fadeStep);   // bleibt bei 0, bis updateLatency umschaltet
+        }
+        else if (dipPhase == LatencyDip::wait)
+        {
+            dipGain = 0.0f;
+
+            if (--dipWaitSamples <= 0)
+                dipPhase = LatencyDip::fadeIn;
+        }
+        else if (dipPhase == LatencyDip::fadeIn)
+        {
+            dipGain = juce::jmin (1.0f, dipGain + fadeStep);
+
+            if (dipGain >= 1.0f)
+                dipPhase = LatencyDip::none;
+        }
+
+        const float g = fadeCurve (dipGain);
+
+        for (int ch = 0; ch < numChannels; ++ch)
+            data[ch][i] *= g;
     }
 }
 
@@ -2030,6 +2176,15 @@ void EQAudioProcessor::processStage (Stage& st, float* const* channelData, int n
         const int len = juce::jmin (Dynamics::blockSize, numSamples - start);
         bool rangeDirty = false;
 
+        // Baender, deren Koeffizienten in diesem Abschnitt neu berechnet werden: Sie gleiten
+        // von den bisherigen zu den neuen Koeffizienten (runStagesRamped)
+        std::array<bool, numSlots> ramp {};
+        auto beginRamp = [&st, &ramp] (size_t b)
+        {
+            st.rampFrom[b] = st.bandStages[b];
+            ramp[b] = true;
+        };
+
         if (start > 0 && modulationDue())
             runModulation (start / Dynamics::blockSize);
 
@@ -2067,7 +2222,10 @@ void EQAudioProcessor::processStage (Stage& st, float* const* channelData, int n
                 if (st.rangeMode)
                     rangeDirty = true;
                 else
+                {
+                    beginRamp (b);
                     computeBandStages (s, currentSampleRate, st.bandStages[b], st.appliedDynDb[b]);
+                }
             }
 
             if (dynamic || publish)
@@ -2143,7 +2301,10 @@ void EQAudioProcessor::processStage (Stage& st, float* const* channelData, int n
                     if (st.rangeMode)
                         rangeDirty = true;   // betrifft auch die Nachbarbereiche, unten alle zusammen
                     else
+                    {
+                        beginRamp (b);
                         computeBandStages (s, currentSampleRate, st.bandStages[b], dynDb);
+                    }
                 }
 
                 st.levelDisplay[b].store (levelDb, std::memory_order_relaxed);
@@ -2152,7 +2313,22 @@ void EQAudioProcessor::processStage (Stage& st, float* const* channelData, int n
         }
 
         if (rangeDirty)
+        {
+            for (size_t b = 0; b < (size_t) numSlots; ++b)
+                beginRamp (b);
+
             computeStageFilters (st.modState, st.appliedDynDb, currentSampleRate, st.bandStages);
+        }
+
+        // Neue Filter eines Bands: gleitend, wenn sich nur die Werte geaendert haben (gleiche
+        // Stufenzahl), sonst direkt (neuer Aufbau startet ohnehin von vorn und wird uebergeblendet)
+        auto runBand = [&st, &ramp, len] (std::array<Biquad, maxStages>& filters, size_t b, float* data)
+        {
+            if (ramp[b] && st.rampFrom[b].numStages == st.bandStages[b].numStages)
+                runStagesRamped (filters, st.rampFrom[b], st.bandStages[b], data, len);
+            else
+                runStages (filters, st.bandStages[b], data, len);
+        };
 
         modChanged.fill (false);
         st.modCountdown = juce::jmax (-Dynamics::blockSize, st.modCountdown - len);
@@ -2185,13 +2361,13 @@ void EQAudioProcessor::processStage (Stage& st, float* const* channelData, int n
 
                     // ... und neue Filter (bzw. unbearbeitet, wenn das Band jetzt aus ist), linear ueberblendet
                     if (on)
-                        runStages (st.filters[(size_t) ch][b], st.bandStages[b], data, len);
+                        runBand (st.filters[(size_t) ch][b], b, data);
 
                     const float step = (fadeTo[b] - fadeFrom[b]) / (float) len;
 
                     for (int i = 0; i < len; ++i)
                     {
-                        const float g = fadeFrom[b] + step * (float) (i + 1);
+                        const float g = fadeCurve (fadeFrom[b] + step * (float) (i + 1));
                         data[i] = previous[(size_t) i] + g * (data[i] - previous[(size_t) i]);
                     }
 
@@ -2199,7 +2375,7 @@ void EQAudioProcessor::processStage (Stage& st, float* const* channelData, int n
                 }
 
                 if (on)
-                    runStages (st.filters[(size_t) ch][b], st.bandStages[b], data, len);
+                    runBand (st.filters[(size_t) ch][b], b, data);
             }
         }
 
@@ -2245,6 +2421,7 @@ void EQAudioProcessor::processBlock (juce::AudioBuffer<float>& buffer, juce::Mid
 
     // Ganze EQs ein-/ausblenden geht nur, wenn das unbearbeitete Signal in den Zwischenspeicher passt
     const bool canFade = ! snap && numSamples <= (int) dryScratch[0].size();
+    const bool canDip = ! snap;   // Latenzwechsel mit Aus-/Einblenden (siehe updateLatency)
     std::array<bool, maxEqStages> stageRuns {};
 
     for (int k = 0; k < maxEqStages; ++k)
@@ -2256,35 +2433,42 @@ void EQAudioProcessor::processBlock (juce::AudioBuffer<float>& buffer, juce::Mid
         if (run && ! st.running)
         {
             // EQ kommt (wieder) dazu: alte Filterzustaende verwerfen, Werte sofort uebernehmen und
-            // einblenden. Mit Spectral-Baendern nicht (die Latenz aendert sich, das knackt ohnehin).
+            // einblenden. Spectral-Baender schaltet updateLatency erst ein, wenn der Ausgang fuer
+            // den Latenzwechsel ausgeblendet ist, bis dahin laeuft der EQ ohne Verzoegerung.
             for (int b = 0; b < numSlots; ++b)
                 resetBandState (k, b);
 
             updateFilters (k, true);
             st.running = true;
-
-            bool spectralBands = false;
-            for (const auto& s : st.lastState)
-                spectralBands = spectralBands || isSpectralBand (s);
-
-            st.stageGain = canFade && ! spectralBands ? 0.0f : 1.0f;
+            st.stopAfterDip = false;
+            st.stageGain = canFade ? 0.0f : 1.0f;
         }
         else if (run)
         {
+            st.stopAfterDip = false;   // wieder an, bevor er angehalten hat
             updateFilters (k, snap);
 
             if (snap)
                 st.stageGain = 1.0f;
         }
-        else if (st.running && (! canFade || st.spectralActive.load (std::memory_order_relaxed)))
+        else if (st.running)
         {
-            st.running = false;   // sofort aus
+            // EQ aus oder entfernt. Mit Spectral aendert sich dabei die Latenz: Er laeuft weiter,
+            // bis der Ausgang ausgeblendet ist, und haelt dann an (updateLatency). Ohne Spectral
+            // wird er unten ausgeblendet, geht das nicht, ist er sofort aus.
+            if (st.spectralActive.load (std::memory_order_relaxed))
+            {
+                st.stopAfterDip = canDip;
+                st.running = canDip;
+            }
+            else if (! canFade)
+            {
+                st.running = false;
+            }
         }
-
-        // Sonst (EQ aus oder entfernt): laeuft mit den bisherigen Werten weiter, bis er ausgeblendet ist
     }
 
-    updateLatency();
+    updateLatency (canDip);
     updateLfos (numSamples);
 
     // Ausgeblendete Kurven werden gar nicht erst in den FIFO geschrieben
@@ -2308,9 +2492,11 @@ void EQAudioProcessor::processBlock (juce::AudioBuffer<float>& buffer, juce::Mid
 
         if (st.running)
         {
-            const float target = stageRuns[(size_t) k] ? 1.0f : 0.0f;
+            // Haelt der EQ erst nach dem Ausblenden des Ausgangs an (Spectral), laeuft er bis dahin normal
+            const bool active = stageRuns[(size_t) k] || st.stopAfterDip;
+            const float target = active ? 1.0f : 0.0f;
 
-            if (juce::exactlyEqual (st.stageGain, target) && stageRuns[(size_t) k])
+            if (juce::exactlyEqual (st.stageGain, target) && active)
             {
                 processStage (st, channelData.data(), numChannels, numSamples);
             }
@@ -2334,13 +2520,13 @@ void EQAudioProcessor::processBlock (juce::AudioBuffer<float>& buffer, juce::Mid
                     for (int i = 0; i < numSamples; ++i)
                     {
                         g = juce::jlimit (0.0f, 1.0f, g + step);
-                        data[i] = dry[i] + g * (data[i] - dry[i]);
+                        data[i] = dry[i] + fadeCurve (g) * (data[i] - dry[i]);
                     }
                 }
 
                 st.stageGain = juce::jlimit (0.0f, 1.0f, from + step * (float) numSamples);
 
-                if (! stageRuns[(size_t) k] && st.stageGain <= 0.0f)
+                if (! active && st.stageGain <= 0.0f)
                     st.running = false;   // ganz ausgeblendet
             }
         }
@@ -2355,20 +2541,31 @@ void EQAudioProcessor::processBlock (juce::AudioBuffer<float>& buffer, juce::Mid
             pushToAnalyzer (buffer, postFifo);
     }
 
-    // Output Gain (mit kurzer Rampe gegen Knacken)
+    // Output Gain: gleitet in etwa Smoothing::fadeMs zum neuen Wert, unabhaengig von der
+    // Blockgroesse des Hosts (vorher eine Rampe ueber einen Block, bei kleinen Puffern sehr kurz)
     const float targetGain = juce::Decibels::decibelsToGain (outGainParam->load());
 
-    if (juce::approximatelyEqual (targetGain, lastOutGain))
+    if (snap)
+        outGain.reset (currentSampleRate, 0.25 * Smoothing::fadeMs, targetGain);
+
+    if (! outGain.isSettledAt (targetGain))
     {
-        if (! juce::approximatelyEqual (targetGain, 1.0f))
-            buffer.applyGain (targetGain);
+        float* const* data = buffer.getArrayOfWritePointers();
+
+        for (int i = 0; i < numSamples; ++i)
+        {
+            const float g = outGain.next (targetGain);
+
+            for (int ch = 0; ch < buffer.getNumChannels(); ++ch)
+                data[ch][i] *= g;
+        }
     }
-    else
+    else if (! juce::exactlyEqual (targetGain, 1.0f))
     {
-        buffer.applyGainRamp (0, buffer.getNumSamples(), lastOutGain, targetGain);
+        buffer.applyGain (targetGain);
     }
 
-    lastOutGain = targetGain;
+    applyLatencyDip (buffer);
 
     if (rtaPostOn && viewedStage == numStages - 1)
         pushToAnalyzer (buffer, postFifo);

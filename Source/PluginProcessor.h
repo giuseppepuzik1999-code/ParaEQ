@@ -730,6 +730,10 @@ private:
         std::array<BandSettings, numSlots> lastState;
         std::array<BandStages, numSlots> bandStages {};
 
+        // Koeffizienten vor dem letzten Neuberechnen: im folgenden Abschnitt gleiten die Filter
+        // davon linear zu bandStages, statt zu springen (gegen Zippern, siehe runStagesRamped)
+        std::array<BandStages, numSlots> rampFrom {};
+
         // [Kanal][Band][Stufe], maximal Stereo
         std::array<std::array<std::array<Biquad, maxStages>, numSlots>, 2> filters {};
 
@@ -793,6 +797,10 @@ private:
 
         // Ganzer EQ an/aus (Bypass, hinzugefuegt/entfernt): Anteil des bearbeiteten Signals (0..1)
         float stageGain = 0.0f;
+
+        // EQ mit Spectral aus/entfernt: laeuft weiter, bis der Ausgang fuer den Latenzwechsel
+        // ausgeblendet ist (siehe updateLatency), und haelt erst dann an
+        bool stopAfterDip = false;
     };
 
     std::array<std::unique_ptr<Stage>, maxEqStages> stages;
@@ -805,7 +813,8 @@ private:
     void startCrossfade (Stage&, int band, bool wasOn);
     void resetBandState (int stage, int band);
     void processStage (Stage&, float* const* channelData, int numChannels, int numSamples);
-    void updateLatency();
+    void updateLatency (bool canDip = false);
+    void applyLatencyDip (juce::AudioBuffer<float>& buffer);
     void setParameterFromUi (const juce::String& id, float value);
     void copyStageParams (int from, int to);
     void resetStageParams (int stage);
@@ -839,7 +848,33 @@ private:
     std::atomic<float>* rtaPreParam    = nullptr;
     std::atomic<float>* rtaPostParam   = nullptr;
     std::atomic<float>* eqCountParam   = nullptr;
-    float lastOutGain = 1.0f;
+    // Output Gain: zwei Tiefpaesse 1. Ordnung hintereinander (kritisch gedaempft). Anders als eine
+    // lineare Rampe ohne Knick am Anfang und Ende, und auch bei laufender Automation stetig.
+    struct GainSmoother
+    {
+        double coeff = 1.0, y1 = 1.0, y2 = 1.0;
+
+        void reset (double sampleRate, double timeMs, float value)
+        {
+            coeff = 1.0 - std::exp (-1.0 / (timeMs * 0.001 * sampleRate));
+            y1 = y2 = value;
+        }
+
+        bool isSettledAt (float target) const { return juce::exactlyEqual (y1, (double) target) && juce::exactlyEqual (y2, (double) target); }
+
+        float next (float target)
+        {
+            y1 += coeff * ((double) target - y1);
+            y2 += coeff * (y1 - y2);
+
+            if (std::abs (y1 - target) < 1.0e-7 && std::abs (y2 - target) < 1.0e-7)
+                y1 = y2 = target;   // am Ziel: exakt (danach ohne Rechenaufwand)
+
+            return (float) y2;
+        }
+    };
+
+    GainSmoother outGain;
     int reportedLatency = 0;
     std::atomic<double> tailSeconds { 1.0 };
 
@@ -849,6 +884,14 @@ private:
     float fadeStep = 1.0f;
     bool snapNextBlock = true;   // erster Block nach prepareToPlay: alles sofort auf die eingestellten Werte
     bool wasPlaying = false;     // Start der Wiedergabe erkennen (dann ebenfalls sofort)
+
+    // Latenzwechsel waehrend des Abspielens (Spectral an/aus, EQ mit Spectral an/aus): Ausgang kurz
+    // ausblenden, dann umschalten, warten bis die FFT gefuellt ist und wieder einblenden. Sonst
+    // springt das Signal zeitlich um die FFT-Groesse, das knackt.
+    enum class LatencyDip { none, fadeOut, wait, fadeIn };
+    LatencyDip dipPhase = LatencyDip::none;
+    float dipGain = 1.0f;
+    int dipWaitSamples = 0;
 
     // Trockenes Signal zum Ueberblenden ganzer EQs (Groesse = Blockgroesse aus prepareToPlay)
     std::array<std::vector<float>, 2> dryScratch;
