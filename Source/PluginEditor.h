@@ -6,6 +6,7 @@
 #include "InstanceOverview.h"
 #include "StageTabs.h"
 #include "LfoPanel.h"
+#include "MacroPanel.h"
 #include "ParaLookAndFeel.h"
 #include <array>
 #include <functional>
@@ -21,6 +22,7 @@
 //   grosser Analyzer
 //   Bandleiste: [LC] [Band] [Band] ... [+ Band]                      [HC]
 //   [ FILTER: Freq / Gain / Q / Order ] [ DYNAMIK: Thresh / Range / Att / Rel ] [ LFO ]
+//   [ MAKROS: 1 2 3 4 ]                                       (seit v0.16, Fenster dafuer hoeher)
 // Fuer jedes Band gibt es weiterhin eigene Bedienelemente (BandUI), sichtbar sind aber nur die
 // des ausgewaehlten Bands. Ausgewaehlt wird per Klick in die Bandleiste oder auf den Punkt im Analyzer.
 class EditorContent : public juce::Component,
@@ -28,7 +30,7 @@ class EditorContent : public juce::Component,
 {
 public:
     static constexpr int baseWidth  = 1120;
-    static constexpr int baseHeight = 880;
+    static constexpr int baseHeight = 970;   // bis v0.15: 880 (ohne Makro-Leiste)
     static constexpr int tabsTop = 40, tabsHeight = 30;   // Bereich der EQ-Reiter
 
     // stage = welcher der EQs in Reihe angezeigt wird (0 = EQ 1)
@@ -38,7 +40,7 @@ public:
     void paint (juce::Graphics&) override;
     void resized() override;
 
-    // Rechtsklick auf einen modulierten Regler: Menue (LFO entfernen / umstellen)
+    // Rechtsklick auf einen modulierten Regler: Menue (LFO/Makro entfernen, umstellen, Makro-Tiefe)
     void mouseDown (const juce::MouseEvent&) override;
 
 private:
@@ -98,29 +100,30 @@ private:
     void showSidechainMenu();
     juce::String bandTitle (int slot) const;
 
-    // LFO per Drag & Drop: Ziel unter einer Position (in eigenen Koordinaten)
+    // LFO oder Makro per Drag & Drop: Ziel unter einer Position (in eigenen Koordinaten)
     struct ModTargetHit { int slot = -1, target = -1; juce::Slider* slider = nullptr; };
     juce::Slider* getModTargetSlider (int slot, int target);
     ModTargetHit findModTarget (juce::Point<int>);
-    void handleModDrag (int lfo, const juce::MouseEvent&, bool released);
+    void handleModDrag (int source, const juce::MouseEvent&, bool released);   // source: LFO oder Makro
     bool showModMenu (const juce::MouseEvent&);   // Rechtsklick auf einen modulierten Regler
 
-    // Durchsichtige Ebene ueber allem, solange ein LFO gezogen wird
+    // Durchsichtige Ebene ueber allem, solange ein LFO oder Makro gezogen wird
     struct DragOverlay : public juce::Component
     {
         explicit DragOverlay (EditorContent& o) : owner (o) { setInterceptsMouseClicks (false, false); }
         void paint (juce::Graphics&) override;
         EditorContent& owner;
-        int lfo = -1;
+        int lfo = -1;   // Modulationsquelle (LFO oder Makro)
         juce::Point<int> mouse;
         ModTargetHit hit;
     };
 
-    // Felder unten (Grundgroesse 1120 x 880)
+    // Felder unten (Grundgroesse 1120 x 970)
     const juce::Rectangle<int> filterArea   { 12, 508, 470, 360 };
     const juce::Rectangle<int> dynamicsArea { 490, 508, 372, 360 };
     const juce::Rectangle<int> lfoArea      { 870, 508, 238, 360 };
     const juce::Rectangle<int> meterArea    { 786, 590, 60, 236 };
+    const juce::Rectangle<int> macroArea    { 12, 876, 1096, 82 };
 
     EQAudioProcessor& audioProcessor;
     const int stage;
@@ -140,6 +143,7 @@ private:
     juce::Slider outGain;      // "OUT 0.0 dB" oben rechts
 
     LfoPanel lfoPanel;                    // LFOs der Instanz (rechts unten)
+    MacroPanel macroPanel;                // Makros der Instanz (Leiste ganz unten)
     DragOverlay dragOverlay { *this };    // Anzeige beim Ziehen eines LFOs auf einen Regler
 
     // Attachments zuletzt deklarieren, damit sie vor den Bedienelementen zerstoert werden

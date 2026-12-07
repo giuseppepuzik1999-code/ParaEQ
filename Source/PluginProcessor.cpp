@@ -400,7 +400,7 @@ const juce::NormalisableRange<float>& modTargetRange (int target)
 }
 
 void applyModulation (std::array<BandSettings, numSlots>& settings, const std::array<BandMod, numSlots>& mods,
-                      const std::array<float, numLfos>& lfoValues)
+                      const std::array<float, numModSources>& sourceValues)
 {
     bool freqModulated = false;
 
@@ -427,7 +427,8 @@ void applyModulation (std::array<BandSettings, numSlots>& settings, const std::a
             if (! m.modulates (t) || ! slotHasModTarget (b, t))
                 continue;
 
-            const float lfo = lfoValues[(size_t) juce::jlimit (0, numLfos - 1, m.lfo[(size_t) t])];
+            // LFO: -1..+1 (um den Grundwert), Makro: 0..1 (vom Grundwert aus in Richtung der Tiefe)
+            const float lfo = sourceValues[(size_t) juce::jlimit (0, numModSources - 1, m.lfo[(size_t) t])];
 
             float* value = t == modFreq   ? &s.freq
                          : t == modGain   ? &s.gain
@@ -552,6 +553,12 @@ EQAudioProcessor::EQAudioProcessor()
         lp.div   = apvts.getRawParameterValue (lfoParamId (l, "div"));
         lp.phase = apvts.getRawParameterValue (lfoParamId (l, "phase"));
         lp.amount = apvts.getRawParameterValue (lfoParamId (l, "amount"));
+    }
+
+    for (int m = 0; m < numMacros; ++m)
+    {
+        macroParams[(size_t) m] = apvts.getRawParameterValue (macroParamId (m));
+        jassert (macroParams[(size_t) m] != nullptr);
     }
 
     InstanceRegistry::get().add (*this);   // fuer das Instanzen-Menue
@@ -794,6 +801,17 @@ juce::AudioProcessorValueTreeState::ParameterLayout EQAudioProcessor::createLayo
                 })));
     }
 
+    // Makros (gemeinsam fuer alle EQs der Instanz): 0..100 %, per Drag & Drop auf Regler gelegt
+    for (int m = 0; m < numMacros; ++m)
+    {
+        layout.add (std::make_unique<AudioParameterFloat> (
+            ParameterID { macroParamId (m), 1 }, defaultMacroName (m),
+            NormalisableRange<float> (0.0f, 100.0f, 0.1f), 0.0f,
+            AudioParameterFloatAttributes()
+                .withLabel ("%")
+                .withStringFromValueFunction ([] (float v, int) { return String (roundToInt (v)) + " %"; })));
+    }
+
     return layout;
 }
 
@@ -810,6 +828,10 @@ void EQAudioProcessor::addModParameters (juce::AudioProcessorValueTreeState::Par
     // Alte Quelle fuer das ganze Band (bis v0.12), bleibt fuer alte Projekte erhalten
     layout.add (std::make_unique<AudioParameterChoice> (
         ParameterID { modSourceId (stage, slot), 1 }, name + " LFO", sources, 0));
+
+    // Quelle pro Regler: zusaetzlich die Makros (seit v0.16, hinten angehaengt -> alte Werte bleiben gleich)
+    for (int m = 0; m < numMacros; ++m)
+        sources.add (defaultMacroName (m));
 
     // Tiefe pro Ziel in Prozent des Reglerwegs (+-100 % = ueber den ganzen Bereich)
     static const char* targetNames[] { "Freq", "Gain", "Q", "Thresh", "Range" };
@@ -1453,11 +1475,18 @@ BandMod EQAudioProcessor::readBandMod (const Stage& st, int slot) const
         const float depth = d->load (std::memory_order_relaxed) * 0.01f;
         int lfo = p.source[(size_t) t] != nullptr ? juce::roundToInt (p.source[(size_t) t]->load (std::memory_order_relaxed)) - 1 : -1;
 
-        if (lfo < 0 || lfo >= numLfos)
+        if (lfo < 0 || lfo >= numModSources)
             lfo = std::abs (depth) > 0.0005f ? bandLfo : -1;   // keine eigene Quelle: alte Bandquelle
 
         m.lfo[(size_t) t] = lfo;
-        m.depth[(size_t) t] = lfo >= 0 ? depth * lfoParams[(size_t) lfo].amount->load (std::memory_order_relaxed) * 0.01f : 0.0f;
+
+        // LFO: Tiefe * Amount des LFOs, Makro: Tiefe direkt (der Makro-Regler ist selbst die Staerke)
+        if (lfo < 0)
+            m.depth[(size_t) t] = 0.0f;
+        else if (isMacroSource (lfo))
+            m.depth[(size_t) t] = depth;
+        else
+            m.depth[(size_t) t] = depth * lfoParams[(size_t) lfo].amount->load (std::memory_order_relaxed) * 0.01f;
     }
 
     return m;
@@ -1471,6 +1500,55 @@ BandMod EQAudioProcessor::getBandMod (int stage, int slot) const
 float EQAudioProcessor::getLfoValue (int lfo) const
 {
     return lfoValueDisplay[(size_t) juce::jlimit (0, numLfos - 1, lfo)].load (std::memory_order_relaxed);
+}
+
+float EQAudioProcessor::getModSourceValue (int source) const
+{
+    return lfoValueDisplay[(size_t) juce::jlimit (0, numModSources - 1, source)].load (std::memory_order_relaxed);
+}
+
+bool EQAudioProcessor::isModSourceUsed (int source) const
+{
+    for (int k = 0; k < getNumStages(); ++k)
+        for (int b = 0; b < numSlots; ++b)
+            if (getBandMod (k, b).uses (source))
+                return true;
+
+    return false;
+}
+
+juce::String EQAudioProcessor::getMacroName (int macro) const
+{
+    if (! juce::isPositiveAndBelow (macro, numMacros))
+        return {};
+
+    const auto name = apvts.state.getProperty (macroNameProperty (macro)).toString().trim();
+    return name.isNotEmpty() ? name : defaultMacroName (macro);
+}
+
+void EQAudioProcessor::setMacroName (int macro, const juce::String& name)
+{
+    if (! juce::isPositiveAndBelow (macro, numMacros))
+        return;
+
+    const auto trimmed = name.trim().substring (0, 24);
+
+    if (trimmed.isEmpty() || trimmed == defaultMacroName (macro))
+        apvts.state.removeProperty (macroNameProperty (macro), nullptr);
+    else
+        apvts.state.setProperty (macroNameProperty (macro), trimmed, nullptr);
+}
+
+float EQAudioProcessor::getModDepth (int stage, int slot, int target) const
+{
+    if (! juce::isPositiveAndBelow (stage, maxEqStages) || ! juce::isPositiveAndBelow (slot, numSlots)
+        || ! slotHasModTarget (slot, target))
+        return 0.0f;
+
+    if (auto* v = apvts.getRawParameterValue (modDepthId (stage, slot, target)))
+        return v->load();
+
+    return 0.0f;
 }
 
 float EQAudioProcessor::getLfoPhase (int lfo) const
@@ -1506,11 +1584,28 @@ static void setParamWithGesture (juce::AudioProcessorValueTreeState& apvts, cons
 void EQAudioProcessor::assignLfo (int stage, int slot, int target, int lfo)
 {
     if (! juce::isPositiveAndBelow (stage, maxEqStages) || ! juce::isPositiveAndBelow (slot, numSlots)
-        || ! slotHasModTarget (slot, target) || ! juce::isPositiveAndBelow (lfo, numLfos))
+        || ! slotHasModTarget (slot, target) || ! juce::isPositiveAndBelow (lfo, numModSources))
         return;
 
+    const auto before = getBandMod (stage, slot);
+    const bool same = before.lfo[(size_t) target] == lfo;
+    const bool wasMacro = isMacroSource (before.lfo[(size_t) target]);
+
     setParamWithGesture (apvts, modTargetSourceId (stage, slot, target), (float) (lfo + 1));
-    setParamWithGesture (apvts, modDepthId (stage, slot, target), assignedDepth);
+
+    // Gleiche Quelle nochmal: eingestellte Tiefe behalten. Wechsel zwischen zwei Makros: ebenso
+    // (die Tiefe gehoert dann zum Regler). Sonst Standardtiefe.
+    if (! (same || (wasMacro && isMacroSource (lfo))) || std::abs (getModDepth (stage, slot, target)) < 0.05f)
+        setParamWithGesture (apvts, modDepthId (stage, slot, target), assignedDepth);
+}
+
+void EQAudioProcessor::setModDepth (int stage, int slot, int target, float percent)
+{
+    if (! juce::isPositiveAndBelow (stage, maxEqStages) || ! juce::isPositiveAndBelow (slot, numSlots)
+        || ! slotHasModTarget (slot, target))
+        return;
+
+    setParamWithGesture (apvts, modDepthId (stage, slot, target), juce::jlimit (-100.0f, 100.0f, percent));
 }
 
 void EQAudioProcessor::removeLfo (int stage, int slot, int target)
@@ -1539,9 +1634,9 @@ bool EQAudioProcessor::getModulatedStageSettings (int stage, std::array<BandSett
     if (! any)
         return false;
 
-    std::array<float, numLfos> values {};
-    for (int l = 0; l < numLfos; ++l)
-        values[(size_t) l] = getLfoValue (l);
+    std::array<float, numModSources> values {};
+    for (int l = 0; l < numModSources; ++l)
+        values[(size_t) l] = getModSourceValue (l);
 
     applyModulation (result, mods, values);
     return true;
@@ -1558,7 +1653,7 @@ bool EQAudioProcessor::modulatesDynamics (const Stage& st, int slot) const
         && (hasDynamics (base) || st.mods[(size_t) slot].modulates (modRange));
 }
 
-void EQAudioProcessor::updateLfos (int numSamples)
+void EQAudioProcessor::updateLfos (int numSamples, bool snap)
 {
     // Tempo und Position der DAW (ohne DAW, z. B. Standalone: 120 BPM, laeuft frei)
     double bpm = 120.0, ppq = 0.0, barQuarters = 4.0;
@@ -1640,6 +1735,41 @@ void EQAudioProcessor::updateLfos (int numSamples)
         lfoPhaseDisplay[(size_t) l].store ((float) (end - std::floor (end)), std::memory_order_relaxed);
         lfoCycleDisplay[(size_t) l].store (end, std::memory_order_relaxed);
     }
+
+    // Makros: Wert 0..1, gleitet wie die anderen Regler (Smoothing::valueMs), damit Drehen am
+    // Makro nicht zippert. Nach prepareToPlay / Start der Wiedergabe sofort auf dem Wert.
+    const float macroSmooth = (float) smoothCoeff;
+
+    for (int m = 0; m < numMacros; ++m)
+    {
+        const int src = macroSource (m);
+        const float target = juce::jlimit (0.0f, 1.0f, macroParams[(size_t) m]->load (std::memory_order_relaxed) * 0.01f);
+        auto& sub = lfoSub[(size_t) src];
+        auto& value = lfoSmoothed[(size_t) src];
+
+        if (snap)
+            value = target;
+
+        for (int j = 0, c = 0; j < numChunks; ++j)
+        {
+            const int phase = (gridPhase + c) % bs;
+
+            if (phase == 0)
+            {
+                value += (target - value) * macroSmooth;
+
+                if (std::abs (value - target) < 1.0e-5f)
+                    value = target;
+            }
+
+            if (j < (int) sub.size())
+                sub[(size_t) j] = value;
+
+            c += juce::jmin (bs - phase, numSamples - c);
+        }
+
+        lfoValueDisplay[(size_t) src].store (value, std::memory_order_relaxed);
+    }
 }
 
 void EQAudioProcessor::updateModulation (Stage& st, int chunk, std::array<bool, numSlots>& changed)
@@ -1653,9 +1783,9 @@ void EQAudioProcessor::updateModulation (Stage& st, int chunk, std::array<bool, 
 
     if (st.anyMod)
     {
-        std::array<float, numLfos> values {};
+        std::array<float, numModSources> values {};
 
-        for (int l = 0; l < numLfos; ++l)
+        for (int l = 0; l < numModSources; ++l)
         {
             const auto& sub = lfoSub[(size_t) l];
             values[(size_t) l] = sub.empty() ? 0.0f : sub[(size_t) juce::jmin (chunk, (int) sub.size() - 1)];
@@ -2539,7 +2669,7 @@ void EQAudioProcessor::processBlock (juce::AudioBuffer<float>& buffer, juce::Mid
     }
 
     updateLatency (canDip);
-    updateLfos (numSamples);
+    updateLfos (numSamples, snap);
 
     // Ausgeblendete Kurven werden gar nicht erst in den FIFO geschrieben
     const bool rtaPreOn  = rtaPreParam->load()  > 0.5f;

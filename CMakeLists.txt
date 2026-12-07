@@ -61,7 +61,9 @@ target_sources(ParaEQ PRIVATE
     Source/LfoPanel.cpp
     Source/ParaLookAndFeel.cpp
     Source/ParaLookAndFeel.h
-    Source/LfoPanel.h)
+    Source/LfoPanel.h
+    Source/MacroPanel.cpp
+    Source/MacroPanel.h)
 
 target_compile_definitions(ParaEQ PUBLIC
     JUCE_WEB_BROWSER=0

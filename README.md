@@ -145,6 +145,18 @@ gebaut mit JUCE 8.
 
   ![LFO per Drag & Drop](docs/screenshot_lfo_dragdrop.png)
 
+- **Makros**: 4 Makro-Regler pro Instanz in der Leiste ganz unten (0–100 %). Wie beim LFO den
+  Griff („M1“ … „M4“) auf einen Regler ziehen – Freq, Gain, Q, Thresh, Range, in jedem Band und
+  jedem EQ. Ein Makro kann beliebig viele Regler gleichzeitig steuern (die Zahl „… Regler“
+  neben dem Griff zeigt, wie viele). Makro auf 0 % = eingestellter Wert, auf 100 % = Wert +
+  Tiefe. Die **Tiefe pro Regler** (−100 … +100 %, negativ = Gegenrichtung, Standard +50 %)
+  stellt man im **Rechtsklick-Menü** des Reglers ein; dort auch entfernen oder auf ein anderes
+  Makro bzw. einen LFO umstellen. **Doppelklick auf den Namen** = Makro umbenennen. Makros sind
+  normale Parameter, lassen sich also in der DAW automatisieren; Namen und Zuweisungen werden
+  mit dem Projekt gespeichert. Das Fenster ist dafür etwas höher (Grundgröße 1120 × 970).
+
+  ![Makros](docs/screenshot_makros.png)
+
 ---
 
 ## Inhalt
@@ -429,6 +441,8 @@ ParaEQ/
 │  ├─ PluginProcessor.h/.cpp   DSP: Biquads, dynamischer EQ, Glätten/Überblenden, Parameter
 │  ├─ FilterDesign.h/.cpp      Filterentwurf analog-genau (Peak, Shelves, Cuts)
 │  ├─ PluginEditor.h/.cpp      Oberfläche: Bandleiste, Felder Filter/Dynamik/LFO
+│  ├─ LfoPanel.h/.cpp          LFO-Feld, Ringe an modulierten Reglern
+│  ├─ MacroPanel.h/.cpp        Makro-Leiste (4 Makros, Griffe zum Ziehen)
 │  ├─ ParaLookAndFeel.h/.cpp   Aussehen: Farben, Drehregler, leuchtende Kästchen
 │  └─ AnalyzerComponent.h/.cpp Analyzer, EQ-Kurve, Knoten zum Ziehen
 └─ docs/                       Screenshots

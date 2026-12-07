@@ -900,7 +900,7 @@ void AnalyzerComponent::paint (juce::Graphics& g)
             const float gainNow = isCutType (s.type) ? 0.0f : m.gain + audioProcessor.getDynamicGainDb (stage, b);
             const juce::Point<float> now { juce::jlimit (plot.getX(), plot.getRight(), freqToX (m.freq)),
                                            isCutType (s.type) ? pos.y : juce::jlimit (plot.getY(), plot.getBottom(), eqDbToY (gainNow)) };
-            const auto lc = lfoColour (mod.firstLfo());
+            const auto lc = modSourceColour (mod.firstLfo());
 
             g.setColour (lc.withAlpha (0.5f));
             g.drawLine (juce::Line<float> (pos, now), 1.2f);
