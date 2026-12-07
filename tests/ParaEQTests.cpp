@@ -488,6 +488,50 @@ public:
             expectEquals (restored.getNumUsedBands (0), defaultNumBands);
         }
 
+        beginTest ("RTA-Stil und -Optionen werden im Projekt gespeichert, alte Projekte bleiben Standard");
+        {
+            auto procOwner = std::make_unique<EQAudioProcessor>();   // auf dem Heap (Stack unter Windows nur 1 MB)
+            auto& proc = *procOwner;
+            expectEquals (proc.rtaStyle.load(), 0);
+
+            proc.rtaStyle.store (6);
+            proc.rtaSpeed.store (2);
+            proc.rtaTilt.store (2);
+            proc.rtaSmoothing.store (3);
+            proc.rtaRange.store (0);
+            proc.rtaPeakHold.store (true);
+
+            juce::MemoryBlock state;
+            proc.getStateInformation (state);
+
+            auto restoredOwner = std::make_unique<EQAudioProcessor>();
+            auto& restored = *restoredOwner;
+            restored.setStateInformation (state.getData(), (int) state.getSize());
+            expectEquals (restored.rtaStyle.load(), 6);
+            expectEquals (restored.rtaSpeed.load(), 2);
+            expectEquals (restored.rtaTilt.load(), 2);
+            expectEquals (restored.rtaSmoothing.load(), 3);
+            expectEquals (restored.rtaRange.load(), 0);
+            expect (restored.rtaPeakHold.load());
+
+            // Die RTA-Attribute duerfen nicht als Parameter im Zustand landen
+            expect (restored.apvts.state.getProperty ("rtaStyle").isVoid());
+
+            // Projekt ohne RTA-Eintraege (vor 0.16): Standardwerte
+            auto fresh = std::make_unique<EQAudioProcessor>();
+            juce::MemoryBlock freshState;
+            fresh->getStateInformation (freshState);
+            auto xml = juce::AudioProcessor::getXmlFromBinary (freshState.getData(), (int) freshState.getSize());
+            for (auto* attr : { "rtaStyle", "rtaSpeed", "rtaTilt", "rtaSmoothing", "rtaRange", "rtaPeakHold" })
+                xml->removeAttribute (attr);
+            juce::MemoryBlock oldState;
+            juce::AudioProcessor::copyXmlToBinary (*xml, oldState);
+            restored.setStateInformation (oldState.getData(), (int) oldState.getSize());
+            expectEquals (restored.rtaStyle.load(), 0);
+            expectEquals (restored.rtaRange.load(), 1);
+            expect (! restored.rtaPeakHold.load());
+        }
+
         beginTest ("Output Gain -6 dB");
         {
             auto procOwner = std::make_unique<EQAudioProcessor>();   // auf dem Heap (Stack unter Windows nur 1 MB)
@@ -695,6 +739,109 @@ public:
             expect (! m.isAssigned (modGain));
             proc.removeLfo (0, 1, modThresh);
             expect (! proc.getBandMod (0, 1).isActive());
+        }
+
+        beginTest ("Makro auf Gain: 0 % = Grundwert, 100 % = Grundwert + Tiefe, Tiefe auch negativ");
+        {
+            auto procOwner = std::make_unique<EQAudioProcessor>();   // auf dem Heap (Stack unter Windows nur 1 MB)
+            auto& proc = *procOwner;
+            setParam (proc, paramId (1, "freq"), 1000.0f);
+            setParam (proc, paramId (1, "gain"), 0.0f);
+
+            proc.assignLfo (0, 1, modGain, macroSource (0));
+            auto m = proc.getBandMod (0, 1);
+            expectEquals (m.lfo[(size_t) modGain], macroSource (0));
+            expect (m.modulates (modGain));
+            expect (proc.isModSourceUsed (macroSource (0)) && ! proc.isModSourceUsed (macroSource (1)));
+
+            // Makro auf 0: nichts passiert
+            expectWithinAbsoluteError (measureGainDb (proc, 1000.0f), 0.0f, 0.2f);
+
+            const auto& range = modTargetRange (modGain);
+            auto expected = [&range] (float depth, float macro)
+            {
+                return range.convertFrom0to1 (juce::jlimit (0.0f, 1.0f, range.convertTo0to1 (0.0f) + depth * macro));
+            };
+
+            proc.setModDepth (0, 1, modGain, 20.0f);
+            setParam (proc, macroParamId (0), 100.0f);
+            expectWithinAbsoluteError (measureGainDb (proc, 1000.0f), expected (0.2f, 1.0f), 0.3f);
+            setParam (proc, macroParamId (0), 50.0f);
+            expectWithinAbsoluteError (measureGainDb (proc, 1000.0f), expected (0.2f, 0.5f), 0.3f);
+
+            // Negative Tiefe: Makro senkt ab
+            proc.setModDepth (0, 1, modGain, -20.0f);
+            expectWithinAbsoluteError (measureGainDb (proc, 1000.0f), expected (-0.2f, 0.5f), 0.3f);
+            expectEquals (proc.getBandSettings (0, 1).gain, 0.0f);   // eingestellter Gain unveraendert
+
+            // Analyzer-Kurve zeigt den modulierten Wert
+            {
+                juce::AudioBuffer<float> buf (2, 512);
+                buf.clear();
+                juce::MidiBuffer midi;
+                proc.processBlock (buf, midi);
+                std::array<BandSettings, numSlots> live;
+                expect (proc.getModulatedStageSettings (0, live));
+                expectWithinAbsoluteError (live[1].gain, expected (-0.2f, 0.5f), 0.05f);
+            }
+
+            // LFO-Amount wirkt nicht auf Makros
+            setParam (proc, lfoParamId (0, "amount"), 0.0f);
+            expectWithinAbsoluteError (proc.getBandMod (0, 1).depth[(size_t) modGain], -0.2f, 0.001f);
+
+            proc.removeLfo (0, 1, modGain);
+            expect (! proc.getBandMod (0, 1).isActive());
+            expectWithinAbsoluteError (measureGainDb (proc, 1000.0f), 0.0f, 0.2f);
+        }
+
+        beginTest ("Makros: ein Makro auf mehrere Regler, Tiefe bleibt beim Umstellen, Speichern/Laden mit Namen");
+        {
+            auto procOwner = std::make_unique<EQAudioProcessor>();   // auf dem Heap (Stack unter Windows nur 1 MB)
+            auto& proc = *procOwner;
+            setParam (proc, paramId (lowCutSlot, "on"), 1.0f);   // Low Cut ist standardmaessig aus
+            proc.assignLfo (0, 0, modFreq, macroSource (2));
+            proc.assignLfo (0, 1, modQ, macroSource (2));
+            proc.assignLfo (0, lowCutSlot, modFreq, macroSource (2));
+            proc.assignLfo (0, 1, modGain, 0);   // LFO 1 daneben
+            expectWithinAbsoluteError (proc.getModDepth (0, 0, modFreq), EQAudioProcessor::assignedDepth, 0.01f);
+
+            proc.setModDepth (0, 0, modFreq, -35.0f);
+            proc.assignLfo (0, 0, modFreq, macroSource (2));   // nochmal dasselbe Makro: Tiefe bleibt
+            expectWithinAbsoluteError (proc.getModDepth (0, 0, modFreq), -35.0f, 0.01f);
+            proc.assignLfo (0, 0, modFreq, macroSource (3));   // anderes Makro: Tiefe bleibt
+            expectWithinAbsoluteError (proc.getModDepth (0, 0, modFreq), -35.0f, 0.01f);
+            proc.assignLfo (0, 0, modFreq, 1);                 // auf einen LFO: Standardtiefe
+            expectWithinAbsoluteError (proc.getModDepth (0, 0, modFreq), EQAudioProcessor::assignedDepth, 0.01f);
+            proc.assignLfo (0, 0, modFreq, macroSource (2));
+
+            proc.setMacroName (2, "  Bass Druck ");
+            expectEquals (proc.getMacroName (2), juce::String ("Bass Druck"));
+            expectEquals (proc.getMacroName (0), juce::String ("Makro 1"));
+            setParam (proc, macroParamId (2), 70.0f);
+
+            juce::MemoryBlock state;
+            proc.getStateInformation (state);
+
+            auto otherOwner = std::make_unique<EQAudioProcessor>();
+            auto& other = *otherOwner;
+            other.setStateInformation (state.getData(), (int) state.getSize());
+            expectEquals (other.getMacroName (2), juce::String ("Bass Druck"));
+            expectWithinAbsoluteError (other.apvts.getRawParameterValue (macroParamId (2))->load(), 70.0f, 0.01f);
+            expectEquals (other.getBandMod (0, 0).lfo[(size_t) modFreq], macroSource (2));
+            expectEquals (other.getBandMod (0, 1).lfo[(size_t) modQ], macroSource (2));
+            expectEquals (other.getBandMod (0, lowCutSlot).lfo[(size_t) modFreq], macroSource (2));
+            expectEquals (other.getBandMod (0, 1).lfo[(size_t) modGain], 0);
+
+            // Name zuruecksetzen
+            other.setMacroName (2, "");
+            expectEquals (other.getMacroName (2), juce::String ("Makro 3"));
+
+            // Mit Makros und LFO zugleich abspielen: stabil
+            const auto y = runSine (other, 300.0f, 0.5);
+            bool finite = true;
+            for (float v : y)
+                finite = finite && std::isfinite (v);
+            expect (finite);
         }
 
         beginTest ("LFO-Anzeige: Zufallsform passt auch nach vielen Perioden zur Position (Punkt auf der Linie)");
@@ -1246,12 +1393,12 @@ public:
                 std::unique_ptr<juce::AudioProcessorEditor> editor (proc.createEditorIfNeeded());
                 expect (editor->isResizable());
                 expectEquals (editor->getWidth(), 1120);   // Grundgroesse beim ersten Oeffnen
-                expectEquals (editor->getHeight(), 880);
+                expectEquals (editor->getHeight(), EditorContent::baseHeight);
 
                 // Vergroessern wie mit dem Eckgriff: Seitenverhaeltnis bleibt erhalten
                 editor->setBoundsConstrained ({ 0, 0, 1680, 1000 });
                 expectEquals (editor->getWidth(), 1680);
-                expectEquals (editor->getHeight(), 1320);
+                expectEquals (editor->getHeight(), juce::roundToInt (1680.0 * EditorContent::baseHeight / 1120.0));
 
                 // Die Oberflaeche fuellt das ganze Fenster aus
                 auto* content = editor->getChildComponent (0);
@@ -1281,7 +1428,7 @@ public:
             // ... und das Fenster oeffnet wieder in dieser Groesse
             std::unique_ptr<juce::AudioProcessorEditor> editor (restored.createEditorIfNeeded());
             expectEquals (editor->getWidth(), 1400);
-            expectEquals (editor->getHeight(), 1100);
+            expectEquals (editor->getHeight(), juce::roundToInt (1400.0 * EditorContent::baseHeight / 1120.0));
 
             juce::Image img (juce::Image::ARGB, editor->getWidth(), editor->getHeight(), true);
             juce::Graphics g (img);
@@ -1299,8 +1446,8 @@ public:
             auto c = std::make_unique<EQAudioProcessor>();
             expectEquals ((int) registry.getInstances().size(), (int) before + 3);
 
-            // Name: eigener Name > Spurname > "ParaEQ <Nummer>"
-            expect (registry.getDisplayName (*a).startsWith ("ParaEQ "));
+            // Name: eigener Name > Spurname > "EQT <Nummer>"
+            expect (registry.getDisplayName (*a).startsWith ("EQT "));
             juce::AudioProcessor::TrackProperties track;
             track.name = "Vocals";
             b->updateTrackProperties (track);

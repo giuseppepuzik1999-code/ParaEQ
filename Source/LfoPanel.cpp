@@ -340,13 +340,16 @@ void ModRingOverlay::paint (juce::Graphics& g)
         if (s == nullptr || ! s->isVisible() || ! mod.modulates (t))
             continue;
 
-        const auto colour = lfoColour (mod.lfo[(size_t) t]);
-        const float lfo = processor.getLfoValue (mod.lfo[(size_t) t]);
+        const int source = mod.lfo[(size_t) t];
+        const auto colour = modSourceColour (source);
+        const float lfo = processor.getModSourceValue (source);
 
+        // LFO: Bereich um den Grundwert (+-Tiefe). Makro: vom Grundwert bis Grundwert + Tiefe.
         const float depth = mod.depth[(size_t) t];
         const float base = (float) s->valueToProportionOfLength (s->getValue());
-        const float lo  = juce::jlimit (0.0f, 1.0f, base - std::abs (depth));
-        const float hi  = juce::jlimit (0.0f, 1.0f, base + std::abs (depth));
+        const bool macro = isMacroSource (source);
+        const float lo  = juce::jlimit (0.0f, 1.0f, macro ? juce::jmin (base, base + depth) : base - std::abs (depth));
+        const float hi  = juce::jlimit (0.0f, 1.0f, macro ? juce::jmax (base, base + depth) : base + std::abs (depth));
         const float now = juce::jlimit (0.0f, 1.0f, base + depth * lfo);
         const auto offset = s->getPosition() - getPosition();
 

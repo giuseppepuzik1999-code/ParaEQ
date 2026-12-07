@@ -1,4 +1,4 @@
-# CI-Pipeline fuer ParaEQ
+# CI-Pipeline fuer EQT (Plugin hiess frueher ParaEQ)
 # Baut das Plugin bei jeder Aenderung fuer Windows, laesst die Tests laufen
 # und stellt die fertigen Dateien als Download ("Artifacts") bereit.
 # Zu finden auf GitHub: Reiter "Actions" > Lauf anklicken > ganz unten "Artifacts".
@@ -80,20 +80,20 @@ jobs:
           curl -sSfL -o pluginval.zip "https://github.com/Tracktion/pluginval/releases/download/$PLUGINVAL_VERSION/pluginval_Windows.zip"
           unzip -q pluginval.zip
           ./pluginval.exe --strictness-level 5 --output-dir pluginval-logs \
-            --validate "build/ParaEQ_artefacts/Release/VST3/ParaEQ.vst3"
+            --validate "build/ParaEQ_artefacts/Release/VST3/EQT.vst3"
 
       - name: Dateien zusammenpacken
         run: |
           A=build/ParaEQ_artefacts/Release
           mkdir -p dist/VST3 dist/Standalone
-          cp -R "$A/VST3/ParaEQ.vst3" dist/VST3/
-          cp "$A/Standalone/ParaEQ.exe" dist/Standalone/
+          cp -R "$A/VST3/EQT.vst3" dist/VST3/
+          cp "$A/Standalone/EQT.exe" dist/Standalone/
           cp packaging/LIESMICH_Windows.txt dist/LIESMICH.txt
 
       - name: Als Artifact hochladen
         uses: actions/upload-artifact@v4
         with:
-          name: ParaEQ-${{ steps.info.outputs.version }}-Windows-${{ steps.info.outputs.short_sha }}
+          name: EQT-${{ steps.info.outputs.version }}-Windows-${{ steps.info.outputs.short_sha }}
           path: dist/
           retention-days: 14   # danach loescht GitHub die Dateien automatisch (spart Speicherplatz)
 

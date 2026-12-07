@@ -252,6 +252,52 @@ inline juce::Colour lfoColour (int lfo)
     return colours[juce::jlimit (0, numLfos - 1, lfo)];
 }
 
+//==============================================================================
+// Makros: vier Drehregler (0..100 %) pro Instanz, die wie die LFOs per Drag & Drop auf Regler
+// gelegt werden. Ein Makro verschiebt den Regler um Tiefe * Makrowert (Makro auf 0 = Grundwert,
+// auf 100 % = Grundwert + Tiefe). Die Tiefe pro Regler stellt man im Rechtsklick-Menue ein.
+// Intern sind LFOs und Makros "Modulationsquellen": 0..numLfos-1 = LFO, danach die Makros.
+constexpr int numMacros = 4;
+constexpr int numModSources = numLfos + numMacros;
+
+inline bool isMacroSource (int source)    { return source >= numLfos && source < numModSources; }
+inline int macroSource (int macro)        { return numLfos + macro; }
+
+// Parameter eines Makros: macro1, macro2, ...
+inline juce::String macroParamId (int macro)
+{
+    return "macro" + juce::String (macro + 1);
+}
+
+// Eigener Name eines Makros (vom Benutzer, leer = "Makro N"), gespeichert als Eigenschaft im Zustand
+inline juce::Identifier macroNameProperty (int macro)
+{
+    return juce::Identifier ("macroName" + juce::String (macro + 1));
+}
+
+inline juce::String defaultMacroName (int macro)
+{
+    return "Makro " + juce::String (macro + 1);
+}
+
+inline juce::Colour macroColour (int macro)
+{
+    static const juce::Colour colours[] { juce::Colour (0xffffe14d), juce::Colour (0xff9d8cff),
+                                          juce::Colour (0xff4dffc3), juce::Colour (0xffff7a6b) };
+    return colours[juce::jlimit (0, numMacros - 1, macro)];
+}
+
+// Farbe und Kurzname einer Modulationsquelle (LFO oder Makro)
+inline juce::Colour modSourceColour (int source)
+{
+    return isMacroSource (source) ? macroColour (source - numLfos) : lfoColour (source);
+}
+
+inline juce::String modSourceShortName (int source)
+{
+    return isMacroSource (source) ? "M" + juce::String (source - numLfos + 1) : juce::String (source + 1);
+}
+
 // Wert einer Wellenform (-1 .. +1). cycles = Position in Perioden (ganzzahliger Teil = Nummer
 // der Periode, wichtig fuer die Zufallsformen), seed unterscheidet die LFOs.
 float lfoShapeValue (int shape, double cycles, int seed);
@@ -291,8 +337,9 @@ inline juce::String modTargetSourceId (int stage, int slot, int target)  { retur
 // arbeitet auf dem Reglerweg (0..1), dadurch wirkt sie z. B. bei Freq in Oktaven.
 const juce::NormalisableRange<float>& modTargetRange (int target);
 
-// Modulation eines Bands: LFO pro Ziel (-1 = keiner zugewiesen) und Tiefe pro Ziel
-// (-1 .. +1 = +-100 % Reglerweg)
+// Modulation eines Bands: Quelle pro Ziel (-1 = keine, 0..numLfos-1 = LFO, danach Makros, siehe
+// isMacroSource) und Tiefe pro Ziel (-1 .. +1 = +-100 % Reglerweg). Das Feld heisst aus
+// historischen Gruenden "lfo".
 struct BandMod
 {
     std::array<int, numModTargets> lfo { -1, -1, -1, -1, -1 };
@@ -439,7 +486,7 @@ void assignRangeBounds (std::array<BandSettings, numSlots>& settings);
 // Modulation anwenden: lfoValues = momentane Werte der LFOs (-1..+1). Aendert nur Baender
 // mit aktiver Modulation; im Range-Modus werden danach die Grenzen neu bestimmt.
 void applyModulation (std::array<BandSettings, numSlots>& settings, const std::array<BandMod, numSlots>& mods,
-                      const std::array<float, numLfos>& lfoValues);
+                      const std::array<float, numModSources>& sourceValues);
 
 // Biquad in Transposed Direct Form II.
 // Der Zustand wird in double gerechnet: Bei tiefen Frequenzen liegen die Pole sehr nah an 1,
@@ -514,7 +561,7 @@ public:
     juce::AudioProcessorEditor* createEditor() override;
     bool hasEditor() const override { return true; }
 
-    const juce::String getName() const override { return "ParaEQ"; }
+    const juce::String getName() const override { return "EQT"; }
     bool acceptsMidi() const override { return false; }
     bool producesMidi() const override { return false; }
     bool isMidiEffect() const override { return false; }
@@ -589,6 +636,15 @@ public:
     std::atomic<bool>  zoomOn { false };
     std::atomic<float> zoomMinFreq { 20.0f }, zoomMaxFreq { 20000.0f };
 
+    // Darstellung des RTA (nur Anzeige, wird mit dem Projekt gespeichert).
+    // Die Bedeutung der Zahlen steht in AnalyzerComponent (RtaStyle, Listen der Optionen).
+    std::atomic<int>  rtaStyle { 0 };       // Standard, Linie, Flaeche, Farbverlauf, Terz-Balken, LED, Spektrogramm
+    std::atomic<int>  rtaSpeed { 1 };       // Schnell, Mittel, Langsam
+    std::atomic<int>  rtaTilt { 0 };        // 0 / 3 / 4.5 / 6 dB pro Oktave (um 1 kHz)
+    std::atomic<int>  rtaSmoothing { 0 };   // Aus, 1/12, 1/6, 1/3 Oktave
+    std::atomic<int>  rtaRange { 1 };       // 60 / 90 / 120 dB
+    std::atomic<bool> rtaPeakHold { false };
+
     // Welcher EQ im Plugin-Fenster angezeigt wird. Der Analyzer zeigt das Spektrum vor (Pre)
     // und nach (Post) genau diesem EQ. Wird mit dem Projekt gespeichert.
     std::atomic<int> editorStage { 0 };
@@ -622,12 +678,28 @@ public:
     // Wird der LFO von irgendeinem Band (in irgendeinem EQ) benutzt?
     bool isLfoUsed (int lfo) const;
 
+    // Momentaner Wert einer Modulationsquelle: LFO -1..+1, Makro 0..1 (geglaettet, so wie er wirkt)
+    float getModSourceValue (int source) const;
+
+    // Wird die Quelle (LFO oder Makro) von irgendeinem Regler benutzt?
+    bool isModSourceUsed (int source) const;
+
+    // Makros: Name (leer gesetzt = Standardname "Makro N"), nur Message-Thread
+    juce::String getMacroName (int macro) const;
+    void setMacroName (int macro, const juce::String& name);
+
+    // Tiefe der Modulation eines Reglers in Prozent des Reglerwegs (-100..+100), z. B. fuer Makros
+    float getModDepth (int stage, int slot, int target) const;
+    void setModDepth (int stage, int slot, int target, float percent);
+
     // Drag & Drop (Message-Thread): LFO auf einen Regler legen bzw. die Zuweisung wieder entfernen.
     // Die Staerke stellt der Amount des LFOs ein (lfoN_amount), die Tiefe pro Regler ist seit v0.14
     // nicht mehr sichtbar: neue Zuweisungen bekommen assignedDepth (Amount 100 % = +-50 % Reglerweg),
     // alte Projekte behalten ihre Tiefen (Amount steht dort auf 100 % = Klang unveraendert).
+    // assignLfo nimmt jede Modulationsquelle (auch Makros: source = macroSource (m)); bleibt die
+    // Quelle gleich, bleibt auch die eingestellte Tiefe erhalten.
     static constexpr float assignedDepth = 50.0f;
-    void assignLfo (int stage, int slot, int target, int lfo);
+    void assignLfo (int stage, int slot, int target, int source);
     void removeLfo (int stage, int slot, int target);
 
     // Wie getStageSettings, aber mit der momentanen Modulation (fuer Kurve und Punkte im Analyzer).
@@ -827,17 +899,20 @@ private:
     void fillSpectralKeys (Stage&, int numSamples, int offset, int num, std::array<const float*, numSlots>& keys);
     void moveSidechainLink (int fromStage, int toStage);   // to = Kopie von from (from bleibt)
     BandMod readBandMod (const Stage&, int slot) const;
-    void updateLfos (int numSamples);
+    void updateLfos (int numSamples, bool snap);
     void updateModulation (Stage&, int chunk, std::array<bool, numSlots>& changed);
     int numGridChunks (int numSamples) const;
     bool modulatesDynamics (const Stage&, int slot) const;
 
-    // LFOs (Audio-Thread): Phase in Perioden, geglaetteter Wert, Werte pro 16-Sample-Abschnitt
+    // LFOs (Audio-Thread): Phase in Perioden, geglaetteter Wert, Werte pro 16-Sample-Abschnitt.
+    // lfoSmoothed, lfoSub und lfoValueDisplay gibt es pro Modulationsquelle (LFOs, dann Makros).
     std::array<LfoParams, numLfos> lfoParams;
+    std::array<std::atomic<float>*, numMacros> macroParams {};
     std::array<double, numLfos> lfoPhase {};
-    std::array<float, numLfos> lfoSmoothed {};
-    std::array<std::vector<float>, numLfos> lfoSub;
-    std::array<std::atomic<float>, numLfos> lfoValueDisplay {}, lfoPhaseDisplay {};
+    std::array<float, numModSources> lfoSmoothed {};
+    std::array<std::vector<float>, numModSources> lfoSub;
+    std::array<std::atomic<float>, numModSources> lfoValueDisplay {};
+    std::array<std::atomic<float>, numLfos> lfoPhaseDisplay {};
     std::array<std::atomic<double>, numLfos> lfoCycleDisplay {};
 
     // Sidechain-Verbindungen dieser Instanz als Ziel (nur Message-Thread, geschuetzt durch linkLock)

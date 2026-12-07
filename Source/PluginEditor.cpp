@@ -10,7 +10,7 @@ namespace
 }
 
 EditorContent::EditorContent (EQAudioProcessor& p, int stageIndex)
-    : audioProcessor (p), stage (stageIndex), analyzer (p, stageIndex), lfoPanel (p)
+    : audioProcessor (p), stage (stageIndex), analyzer (p, stageIndex), lfoPanel (p), macroPanel (p)
 {
     addAndMakeVisible (analyzer);
     analyzer.onBandSelected = [this] (int band) { selectBand (band); };
@@ -41,6 +41,8 @@ EditorContent::EditorContent (EQAudioProcessor& p, int stageIndex)
     addAndMakeVisible (lfoPanel);
     lfoPanel.onModDrag = [this] (int lfo, const juce::MouseEvent& e, bool released) { handleModDrag (lfo, e, released); };
     lfoPanel.onLfoShown = [this] { repaint (lfoArea); };
+    addAndMakeVisible (macroPanel);
+    macroPanel.onModDrag = [this] (int source, const juce::MouseEvent& e, bool released) { handleModDrag (source, e, released); };
     addChildComponent (dragOverlay);
 
     rangeView = audioProcessor.isRangeMode (stage);
@@ -215,6 +217,67 @@ juce::Slider* EditorContent::getModTargetSlider (int slot, int target)
     }
 }
 
+namespace
+{
+    // Regler fuer die Tiefe eines Makros direkt im Rechtsklick-Menue
+    struct DepthMenuItem : public juce::PopupMenu::CustomComponent
+    {
+        DepthMenuItem (EQAudioProcessor& p, int stageIndex, int slotIndex, int targetIndex, juce::Colour colour)
+            : juce::PopupMenu::CustomComponent (false), processor (p), stage (stageIndex), slot (slotIndex), target (targetIndex)
+        {
+            label.setText ("Tiefe", juce::dontSendNotification);
+            label.setFont (juce::FontOptions (12.5f, juce::Font::bold));
+            label.setColour (juce::Label::textColourId, Theme::textDim);
+            label.setInterceptsMouseClicks (false, false);
+            addAndMakeVisible (label);
+
+            slider.setSliderStyle (juce::Slider::LinearBar);
+            slider.setRange (-100.0, 100.0, 1.0);
+            slider.getProperties().set ("bipolar", true);
+            slider.setColour (juce::Slider::trackColourId, colour);
+            slider.textFromValueFunction = [] (double v) { return (v > 0.5 ? "+" : "") + juce::String (juce::roundToInt (v)) + " %"; };
+            slider.valueFromTextFunction = [] (const juce::String& t) { return t.retainCharacters ("-0123456789.").getDoubleValue(); };
+            slider.setValue (processor.getModDepth (stage, slot, target), juce::dontSendNotification);
+            slider.setDoubleClickReturnValue (true, EQAudioProcessor::assignedDepth);
+            slider.setTooltip ("Wie weit das Makro bei 100 % den Regler verschiebt (negativ = in die andere Richtung). "
+                               "Doppelklick = +50 %");
+            slider.onDragStart = [this] { gesture (true); };
+            slider.onDragEnd   = [this] { gesture (false); };
+            slider.onValueChange = [this] { apply(); };
+            addAndMakeVisible (slider);
+        }
+
+        void getIdealSize (int& w, int& h) override  { w = 250; h = 34; }
+
+        void resized() override
+        {
+            auto r = getLocalBounds().reduced (8, 5);
+            label.setBounds (r.removeFromLeft (46));
+            slider.setBounds (r);
+        }
+
+        void gesture (bool start)
+        {
+            if (auto* param = processor.apvts.getParameter (modDepthId (stage, slot, target)))
+            {
+                if (start) param->beginChangeGesture();
+                else       param->endChangeGesture();
+            }
+        }
+
+        void apply()
+        {
+            if (auto* param = processor.apvts.getParameter (modDepthId (stage, slot, target)))
+                param->setValueNotifyingHost (param->convertTo0to1 ((float) slider.getValue()));
+        }
+
+        EQAudioProcessor& processor;
+        const int stage, slot, target;
+        juce::Label label;
+        juce::Slider slider;
+    };
+}
+
 bool EditorContent::showModMenu (const juce::MouseEvent& e)
 {
     // Welcher Regler wurde angeklickt (auch Textkasten des Reglers)? Sichtbar ist nur das ausgewaehlte Band.
@@ -228,21 +291,35 @@ bool EditorContent::showModMenu (const juce::MouseEvent& e)
             continue;
 
         const auto mod = audioProcessor.getBandMod (stage, slot);
-        const int lfo = mod.lfo[(size_t) t];
+        const int source = mod.lfo[(size_t) t];
 
-        if (lfo < 0)
+        if (source < 0)
             return false;
 
         static const char* names[] { "Freq", "Gain", "Q", "Thresh", "Range" };
         const juce::String name = isCutSlot (slot) && t == modQ ? juce::String ("Reso") : juce::String (names[t]);
+        auto sourceName = [this] (int src)
+        {
+            return isMacroSource (src) ? audioProcessor.getMacroName (src - numLfos) : lfoName (src);
+        };
 
         juce::PopupMenu menu;
-        menu.addSectionHeader (lfoName (lfo) + " > " + name);
+        menu.addSectionHeader (sourceName (source) + " > " + name);
+
+        // Makros: Tiefe pro Regler direkt hier einstellen (LFOs: Amount am LFO)
+        if (isMacroSource (source))
+            menu.addCustomItem (2, std::make_unique<DepthMenuItem> (audioProcessor, stage, slot, t, modSourceColour (source)), nullptr);
+
         menu.addItem (1, "Modulation entfernen");
         menu.addSeparator();
 
-        for (int l = 0; l < numLfos; ++l)
-            menu.addItem (10 + l, "Auf " + lfoName (l) + " umstellen", l != lfo, l == lfo);
+        for (int l = 0; l < numModSources; ++l)
+        {
+            if (l == numLfos)
+                menu.addSeparator();
+
+            menu.addItem (10 + l, "Auf " + sourceName (l) + " umstellen", l != source, l == source);
+        }
 
         juce::Component::SafePointer<EditorContent> safe (this);
         menu.showMenuAsync (juce::PopupMenu::Options().withTargetComponent (s), [safe, slot, t] (int result)
@@ -280,7 +357,7 @@ EditorContent::ModTargetHit EditorContent::findModTarget (juce::Point<int> pos)
     return {};
 }
 
-void EditorContent::handleModDrag (int lfo, const juce::MouseEvent& e, bool released)
+void EditorContent::handleModDrag (int lfo, const juce::MouseEvent& e, bool released)   // lfo = Quelle (LFO oder Makro)
 {
     const auto pos = e.getEventRelativeTo (this).getPosition();
 
@@ -314,7 +391,7 @@ void EditorContent::DragOverlay::paint (juce::Graphics& g)
     if (lfo < 0)
         return;
 
-    const auto colour = lfoColour (lfo);
+    const auto colour = modSourceColour (lfo);
     auto& o = owner;
 
     // Alle moeglichen Ziele dezent markieren, das Ziel unter der Maus deutlich
@@ -333,14 +410,15 @@ void EditorContent::DragOverlay::paint (juce::Graphics& g)
         g.drawRect (area, isHit ? 2.0f : 1.0f);
     }
 
-    // Am Mauszeiger: Kaestchen in LFO-Farbe mit Nummer
+    // Am Mauszeiger: Kaestchen in der Farbe der Quelle mit Nummer (Makros: "M1" ...)
     const auto m = mouse.toFloat();
-    const auto box = juce::Rectangle<float> (m.x - 9.0f, m.y - 9.0f, 18.0f, 18.0f);
+    const float bw = isMacroSource (lfo) ? 26.0f : 18.0f;
+    const auto box = juce::Rectangle<float> (m.x - bw * 0.5f, m.y - 9.0f, bw, 18.0f);
     g.setColour (colour);
     g.fillRect (box);
     g.setColour (juce::Colours::black);
     g.setFont (juce::FontOptions (11.0f, juce::Font::bold));
-    g.drawText (juce::String (lfo + 1), box, juce::Justification::centred);
+    g.drawText (modSourceShortName (lfo), box, juce::Justification::centred);
 }
 
 void EditorContent::syncTypeBox (int band)
@@ -784,7 +862,7 @@ void EditorContent::paint (juce::Graphics& g)
         juce::GlyphArrangement ga;
         const juce::FontOptions font (20.0f, juce::Font::bold);
         g.setFont (font);
-        const juce::String para ("P A R A "), eq ("E Q");
+        const juce::String para ("E Q "), eq ("T");
         const float w1 = juce::GlyphArrangement::getStringWidth (font, para);
         const float w2 = juce::GlyphArrangement::getStringWidth (font, eq);
         const float x = ((float) getWidth() - w1 - w2) * 0.5f;
@@ -800,6 +878,7 @@ void EditorContent::paint (juce::Graphics& g)
     Theme::drawPanel (g, filterArea, bandColour (slot), "FILTER");
     Theme::drawPanel (g, dynamicsArea, Theme::dynamics, "DYNAMIK");
     Theme::drawPanel (g, lfoArea, lfoColour (juce::jlimit (0, numLfos - 1, audioProcessor.editorLfo.load())), {});
+    Theme::drawPanel (g, macroArea, juce::Colour (0xffd9dde3), {});
 
     if (cut)
     {
@@ -1005,6 +1084,7 @@ void EditorContent::resized()
     bandBar.setBounds (12, bandBarTop, baseWidth - 24, bandBarHeight);
     outGain.setBounds (baseWidth - 12 - 116, 8, 116, 28);
     lfoPanel.setBounds (lfoArea.reduced (1).withTrimmedTop (2));
+    macroPanel.setBounds (macroArea.reduced (1).withTrimmedTop (2));
     updatePanel();
 }
 
@@ -1121,7 +1201,7 @@ void EQAudioProcessorEditor::paint (juce::Graphics& g)
 
 void EQAudioProcessorEditor::resized()
 {
-    // Die Oberflaeche bleibt intern immer 1120 x 880 gross und wird als Ganzes skaliert
+    // Die Oberflaeche bleibt intern immer in der Grundgroesse (baseWidth x baseHeight) und wird als Ganzes skaliert
     if (getWidth() <= 0)
         return;   // noch keine Groesse (waehrend des Aufbaus)
 

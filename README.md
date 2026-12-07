@@ -1,11 +1,23 @@
-# ParaEQ
+# EQT
 
 Ein parametrischer **EQ mit bis zu 16 dynamischen Bändern** als VST3-Plugin (plus Standalone-App),
 gebaut mit JUCE 8.
 
-![ParaEQ](docs/screenshot.png)
+![EQT](docs/screenshot.png)
 
-**Was er kann (Version 0.15.0):**
+> **Neuer Name:** Das Plugin hieß früher **ParaEQ** und heißt jetzt **EQT**. Alte FL-Projekte laden weiter
+> (die interne Plugin-Kennung ist gleich geblieben). Nach dem ersten Bauen mit dem neuen Namen:
+> die alte `ParaEQ.vst3` in `C:\Program Files\Common Files\VST3` löschen (macht `Bauen.bat` automatisch)
+> und in FL Studio einmal neu scannen (Abschnitt 5). Das Repo und der Ordner `C:\Dev\ParaEQ` heißen weiter ParaEQ.
+
+**Was er kann (Version 0.16.0):**
+
+> **Neu in 0.16.0:** Das Plugin heißt jetzt **EQT** (statt ParaEQ). Neu sind eine **Makro-Leiste**
+> ganz unten (4 Makros, per Drag & Drop auf Regler ziehen, Tiefe per Rechtsklick) und **wählbare
+> RTA-Stile** im Analyzer (Feld „RTA …“ unten rechts: Linie, Fläche, Farbverlauf, Terz-Balken, LED,
+> Spektrogramm, dazu Neigung, Glättung, Bereich und Peak-Hold). Das Fenster ist etwas höher.
+> **Wichtig nach dem Bauen:** die alte `ParaEQ.vst3` in `C:\Program Files\Common Files\VST3` löschen
+> (macht `Bauen.bat` automatisch) und in FL Studio einmal **neu scannen**. Alte Projekte laden weiter.
 
 > **Neu in 0.15.0 (Klang-Update):** Filter klingen jetzt wie ihr analoges Vorbild, auch in den Höhen,
 > Drehen/Automation/LFO knacken nicht mehr, Low Cut und High Cut sind beim Einfügen aus.
@@ -69,6 +81,18 @@ gebaut mit JUCE 8.
   Spectral deshalb ungenauer (ein lauter Ton wird etwa 10 statt 12 dB abgesenkt, sehr nahe
   Nachbartöne werden etwas mitgeregelt)
 - Analyzer mit Pre/Post-Anzeige (Klick auf die Legende), Log/Lin-Frequenzachse
+- **RTA-Stile**: Unten rechts im Analyzer steht das Feld „RTA“ mit dem Namen des Stils. Mausrad über
+  dem Feld schaltet durch die Stile, ein Klick öffnet das Menü mit allen Optionen. Stile: **Standard**
+  (Linie + leichte Fläche, wie bisher), **Linie** (nur Kontur mit Leuchten), **Fläche** (kräftige Fläche
+  mit Verlauf), **Farbverlauf** (Farbe nach Pegel, laut = gelb), **Terz-Balken** (31 Balken in
+  Terzbändern wie ein Hardware-RTA, rosa Rauschen erscheint flach), **LED** (Segment-Balken in
+  1/6 Oktave, grün/gelb/rot) und **Spektrogramm** (Verlauf der letzten Sekunden als Farbbild, neueste
+  Zeile oben). Im Menü außerdem: **Geschwindigkeit** (Schnell/Mittel/Langsam), **Neigung** (0/3/4.5/6 dB
+  pro Oktave um 1 kHz, damit ein Mix waagerecht aussieht), **Glättung** (Aus, 1/12, 1/6, 1/3 Oktave),
+  **Bereich** (60/90/120 dB) und **Peak-Hold** (auch per Knopf „Peak“ neben dem Feld: hält die
+  Spitzen und lässt sie langsam fallen). Alles wird mit dem Projekt gespeichert.
+
+  ![RTA-Stile](docs/screenshot_rta_stile.png)
 - **Zoom im Analyzer**: Knopf „Zoom“ unten links im Analyzer schaltet ihn ein/aus. Ist er an,
   zoomt das Mausrad (über einer freien Stelle) in die Frequenzachse, Ziehen verschiebt den
   Ausschnitt, „1:1“ zeigt wieder alles. Ausschalten zeigt den ganzen Bereich, der Ausschnitt
@@ -78,8 +102,8 @@ gebaut mit JUCE 8.
 - Die Threshold-Anzeige („T“ + Pegelbalken) erscheint nur beim ausgewählten Band
 - Fenster in der Größe veränderbar (60 % bis 200 %): an der Ecke unten rechts ziehen.
   Alles wächst mit, die Größe wird im Projekt gespeichert
-- **Instanzen-Menü** (oben links): zeigt alle ParaEQ-Instanzen im Projekt (mit Spurname, falls
-  die DAW ihn mitteilt, sonst „ParaEQ 1, 2 …“). Ein Klick öffnet die Instanz zum Bearbeiten im
+- **Instanzen-Menü** (oben links): zeigt alle EQT-Instanzen im Projekt (mit Spurname, falls
+  die DAW ihn mitteilt, sonst „EQT 1, 2 …“). Ein Klick öffnet die Instanz zum Bearbeiten im
   selben Fenster, „Zurück zu …“ führt zur eigenen. Doppelklick auf den Namen = umbenennen.
   **Vergleich**: alle Instanzen untereinander mit Spektrum und EQ-Kurve; Reihenfolge per Pfeilen
   oder „Nach Name sortieren“, das leuchtende Kästchen blendet Instanzen aus und wieder ein. Hat eine Instanz mehrere
@@ -145,6 +169,18 @@ gebaut mit JUCE 8.
 
   ![LFO per Drag & Drop](docs/screenshot_lfo_dragdrop.png)
 
+- **Makros**: 4 Makro-Regler pro Instanz in der Leiste ganz unten (0–100 %). Wie beim LFO den
+  Griff („M1“ … „M4“) auf einen Regler ziehen – Freq, Gain, Q, Thresh, Range, in jedem Band und
+  jedem EQ. Ein Makro kann beliebig viele Regler gleichzeitig steuern (die Zahl „… Regler“
+  neben dem Griff zeigt, wie viele). Makro auf 0 % = eingestellter Wert, auf 100 % = Wert +
+  Tiefe. Die **Tiefe pro Regler** (−100 … +100 %, negativ = Gegenrichtung, Standard +50 %)
+  stellt man im **Rechtsklick-Menü** des Reglers ein; dort auch entfernen oder auf ein anderes
+  Makro bzw. einen LFO umstellen. **Doppelklick auf den Namen** = Makro umbenennen. Makros sind
+  normale Parameter, lassen sich also in der DAW automatisieren; Namen und Zuweisungen werden
+  mit dem Projekt gespeichert. Das Fenster ist dafür etwas höher (Grundgröße 1120 × 970).
+
+  ![Makros](docs/screenshot_makros.png)
+
 ---
 
 ## Inhalt
@@ -165,7 +201,7 @@ gebaut mit JUCE 8.
 
 Stell dir GitHub wie einen **Online-Ordner mit Gedächtnis** vor:
 
-- Das **Repository** („Repo“) ist dieser Ordner. Hier liegt der gesamte Quellcode von ParaEQ.
+- Das **Repository** („Repo“) ist dieser Ordner. Hier liegt der gesamte Quellcode von EQT (früher ParaEQ).
 - Jede Änderung wird als **Commit** gespeichert, also wie ein Speicherstand mit Beschreibung.
   Man kann jederzeit sehen, was sich wann geändert hat, und zu alten Ständen zurück.
 - **main** ist der Hauptstand. Was dort liegt, ist die aktuelle Version, die du baust.
@@ -174,7 +210,7 @@ Stell dir GitHub wie einen **Online-Ordner mit Gedächtnis** vor:
 
 Dein Repo ist **privat**. Nur du (eingeloggt) kannst es sehen.
 
-Im Repo liegt **nur der Quellcode**, nicht das fertige Plugin. Das fertige Plugin (`ParaEQ.vst3`)
+Im Repo liegt **nur der Quellcode**, nicht das fertige Plugin. Das fertige Plugin (`EQT.vst3`)
 entsteht erst auf deinem Rechner, wenn du baust (Abschnitt 4). Das ist normal so.
 
 ---
@@ -233,7 +269,7 @@ den FL Studio von selbst durchsucht.
 
 ### Der einfache Weg: Bauen.bat (empfohlen)
 
-1. **FL Studio schließen** (sonst ist die alte `ParaEQ.vst3` gesperrt und kann nicht ersetzt werden).
+1. **FL Studio schließen** (sonst ist die alte `EQT.vst3` gesperrt und kann nicht ersetzt werden).
 2. Im Explorer den Ordner **`C:\Dev\ParaEQ`** öffnen.
 3. **`Bauen.bat` doppelt anklicken.**
 4. Windows fragt „Möchten Sie zulassen, dass diese App Änderungen vornimmt?“ → **Ja**.
@@ -265,7 +301,7 @@ Was passiert da?
 - `cmake -B build` bereitet den Build vor (sucht sich die installierte Visual-Studio-Version selbst aus).
   Beim ersten Mal wird JUCE heruntergeladen, das dauert ein paar Minuten.
 - `cmake --build build --config Release` kompiliert das Plugin und kopiert es nach
-  `C:\Program Files\Common Files\VST3\ParaEQ.vst3`.
+  `C:\Program Files\Common Files\VST3\EQT.vst3`.
 
 Wenn am Ende keine roten Fehlermeldungen stehen, hat es geklappt. `Bauen.bat` macht genau dasselbe,
 nur automatisch.
@@ -279,7 +315,7 @@ nur automatisch.
 Beim Bauen entsteht zusätzlich eine eigenständige Programmversion:
 
 ```
-C:\Dev\ParaEQ\build\ParaEQ_artefacts\Release\Standalone\ParaEQ.exe
+C:\Dev\ParaEQ\build\ParaEQ_artefacts\Release\Standalone\EQT.exe
 ```
 
 Doppelklick darauf. Oben links unter **„Options“** (bzw. „Audio/MIDI Settings“) Ein- und Ausgabegerät
@@ -291,8 +327,8 @@ wählen. Mit Mikrofon oder Line-In siehst du sofort den Analyzer arbeiten und ka
 1. FL Studio starten.
 2. **Options > Manage plugins**.
 3. Prüfen, dass `C:\Program Files\Common Files\VST3` in der Ordnerliste steht (ist normalerweise schon drin).
-4. Auf **„Find more plugins“** (Scan) klicken. ParaEQ erscheint in der Liste.
-5. Im Mixer auf einen Insert-Slot klicken und **ParaEQ** auswählen.
+4. Auf **„Find more plugins“** (Scan) klicken. EQT erscheint in der Liste.
+5. Im Mixer auf einen Insert-Slot klicken und **EQT** auswählen.
 
 Gute Dinge zum Ausprobieren:
 
@@ -361,7 +397,7 @@ und lässt die Tests laufen (das nennt sich „GitHub Actions“). So findest du
 2. Links **„Bauen und Testen“** wählen, dann den obersten Lauf anklicken
    (grüner Haken ✓ = alles gebaut und Tests bestanden, rotes ✗ = Fehler).
 3. Ganz nach unten scrollen zu **„Artifacts“**. Dort liegen
-   `ParaEQ-<Version>-Windows-…` als ZIP zum Herunterladen.
+   `EQT-<Version>-Windows-…` als ZIP zum Herunterladen.
 4. ZIP entpacken. Darin ist eine `LIESMICH.txt`, die erklärt, wohin die Dateien kopiert werden.
 
 Bei einem Pull Request geht es auch direkt: unten im PR bei den Checks auf **„Details“** klicken, dann
@@ -386,10 +422,10 @@ cmake -B build
 cmake --build build --config Release
 ```
 
-Das Plugin wird automatisch nach `~/Library/Audio/Plug-Ins/VST3/ParaEQ.vst3` kopiert, die Standalone-App
-liegt unter `build/ParaEQ_artefacts/Release/Standalone/ParaEQ.app`.
+Das Plugin wird automatisch nach `~/Library/Audio/Plug-Ins/VST3/EQT.vst3` kopiert, die Standalone-App
+liegt unter `build/ParaEQ_artefacts/Release/Standalone/EQT.app`.
 Auf dem Mac wird zusätzlich eine **Audio Unit** (für Logic und GarageBand) gebaut und nach
-`~/Library/Audio/Plug-Ins/Components/ParaEQ.component` kopiert.
+`~/Library/Audio/Plug-Ins/Components/EQT.component` kopiert.
 
 ---
 
@@ -429,6 +465,8 @@ ParaEQ/
 │  ├─ PluginProcessor.h/.cpp   DSP: Biquads, dynamischer EQ, Glätten/Überblenden, Parameter
 │  ├─ FilterDesign.h/.cpp      Filterentwurf analog-genau (Peak, Shelves, Cuts)
 │  ├─ PluginEditor.h/.cpp      Oberfläche: Bandleiste, Felder Filter/Dynamik/LFO
+│  ├─ LfoPanel.h/.cpp          LFO-Feld, Ringe an modulierten Reglern
+│  ├─ MacroPanel.h/.cpp        Makro-Leiste (4 Makros, Griffe zum Ziehen)
 │  ├─ ParaLookAndFeel.h/.cpp   Aussehen: Farben, Drehregler, leuchtende Kästchen
 │  └─ AnalyzerComponent.h/.cpp Analyzer, EQ-Kurve, Knoten zum Ziehen
 └─ docs/                       Screenshots

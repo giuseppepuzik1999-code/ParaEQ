@@ -1,6 +1,6 @@
 cmake_minimum_required(VERSION 3.22)
 
-project(ParaEQ VERSION 0.15.0)
+project(ParaEQ VERSION 0.16.0)
 
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -34,7 +34,7 @@ juce_add_plugin(ParaEQ
     PLUGIN_CODE Eq06    # bewusst unveraendert: bestehende Projekte laden die neue Version
     FORMATS ${PARAEQ_FORMATS}
     COPY_PLUGIN_AFTER_BUILD ${PARAEQ_COPY_PLUGIN}    # Windows: nach C:\Program Files\Common Files\VST3 (Admin-Rechte noetig)
-    PRODUCT_NAME "ParaEQ")
+    PRODUCT_NAME "EQT")    # angezeigter Name (frueher "ParaEQ"); Ziel heisst intern weiter ParaEQ
 
 target_sources(ParaEQ PRIVATE
     Source/PluginProcessor.cpp
@@ -61,7 +61,9 @@ target_sources(ParaEQ PRIVATE
     Source/LfoPanel.cpp
     Source/ParaLookAndFeel.cpp
     Source/ParaLookAndFeel.h
-    Source/LfoPanel.h)
+    Source/LfoPanel.h
+    Source/MacroPanel.cpp
+    Source/MacroPanel.h)
 
 target_compile_definitions(ParaEQ PUBLIC
     JUCE_WEB_BROWSER=0

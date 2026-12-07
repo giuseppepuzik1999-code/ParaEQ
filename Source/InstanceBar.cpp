@@ -8,7 +8,7 @@ namespace
 InstanceBar::InstanceBar (EQAudioProcessor& ownProcessor)
     : own (ownProcessor), viewed (&ownProcessor)
 {
-    menuButton.setTooltip ("Alle ParaEQ-Instanzen im Projekt anzeigen und bearbeiten");
+    menuButton.setTooltip ("Alle EQT-Instanzen im Projekt anzeigen und bearbeiten");
     menuButton.onClick = [this] { showMenu(); };
     addAndMakeVisible (menuButton);
 
@@ -138,7 +138,7 @@ void InstanceBar::showMenu()
     };
 
     juce::PopupMenu menu;
-    menu.addSectionHeader ("ParaEQ im Projekt (" + juce::String ((int) instances.size()) + ")");
+    menu.addSectionHeader ("EQT im Projekt (" + juce::String ((int) instances.size()) + ")");
 
     juce::PopupMenu hiddenMenu;
 
