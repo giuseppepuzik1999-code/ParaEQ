@@ -1446,8 +1446,8 @@ public:
             auto c = std::make_unique<EQAudioProcessor>();
             expectEquals ((int) registry.getInstances().size(), (int) before + 3);
 
-            // Name: eigener Name > Spurname > "ParaEQ <Nummer>"
-            expect (registry.getDisplayName (*a).startsWith ("ParaEQ "));
+            // Name: eigener Name > Spurname > "EQT <Nummer>"
+            expect (registry.getDisplayName (*a).startsWith ("EQT "));
             juce::AudioProcessor::TrackProperties track;
             track.name = "Vocals";
             b->updateTrackProperties (track);
