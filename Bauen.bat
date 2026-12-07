@@ -1,11 +1,11 @@
 @echo off
 rem ============================================================
-rem  ParaEQ bauen und installieren - einfach doppelt anklicken.
+rem  EQT bauen und installieren - einfach doppelt anklicken.
 rem  Baut das Plugin (Release) und kopiert es nach
-rem  C:\Program Files\Common Files\VST3\ParaEQ.vst3
+rem  C:\Program Files\Common Files\VST3\EQT.vst3
 rem ============================================================
 setlocal
-title ParaEQ bauen
+title EQT bauen
 
 rem --- 1. Admin-Rechte holen (noetig fuer den VST3-Ordner) ---
 net session >nul 2>&1
@@ -59,10 +59,16 @@ echo [2/2] Plugin bauen und installieren ...
 cmake --build build --config Release
 if errorlevel 1 goto :fehler
 
+rem --- Alte Version unter frueherem Namen entfernen (Plugin hiess bis 0.15 "ParaEQ") ---
+if exist "C:\Program Files\Common Files\VST3\ParaEQ.vst3" (
+    echo Entferne alte ParaEQ.vst3 ^(frueherer Name^) ...
+    rmdir /s /q "C:\Program Files\Common Files\VST3\ParaEQ.vst3"
+)
+
 echo.
 echo ============================================================
-echo  FERTIG! ParaEQ ist installiert in:
-echo  C:\Program Files\Common Files\VST3\ParaEQ.vst3
+echo  FERTIG! EQT ist installiert in:
+echo  C:\Program Files\Common Files\VST3\EQT.vst3
 echo  Du kannst jetzt FL Studio starten.
 echo ============================================================
 echo.

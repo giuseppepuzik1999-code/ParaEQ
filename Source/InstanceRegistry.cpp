@@ -187,7 +187,7 @@ void InstanceRegistry::sortByName()
 
         std::stable_sort (named.begin(), named.end(), [] (const auto& a, const auto& b)
         {
-            return a.first.compareNatural (b.first) < 0;   // "ParaEQ 2" vor "ParaEQ 10"
+            return a.first.compareNatural (b.first) < 0;   // "EQT 2" vor "EQT 10"
         });
 
         double key = 0.0;
@@ -279,9 +279,9 @@ juce::String InstanceRegistry::getDisplayName (const EQAudioProcessor& p) const
 
     for (size_t i = 0; i < instances.size(); ++i)
         if (instances[i].processor == &p)
-            return "ParaEQ " + juce::String ((int) i + 1);
+            return "EQT " + juce::String ((int) i + 1);
 
-    return "ParaEQ";
+    return "EQT";
 }
 
 juce::String InstanceRegistry::getCustomName (const EQAudioProcessor& p) const

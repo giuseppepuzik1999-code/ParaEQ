@@ -34,7 +34,7 @@ juce_add_plugin(ParaEQ
     PLUGIN_CODE Eq06    # bewusst unveraendert: bestehende Projekte laden die neue Version
     FORMATS ${PARAEQ_FORMATS}
     COPY_PLUGIN_AFTER_BUILD ${PARAEQ_COPY_PLUGIN}    # Windows: nach C:\Program Files\Common Files\VST3 (Admin-Rechte noetig)
-    PRODUCT_NAME "ParaEQ")
+    PRODUCT_NAME "EQT")    # angezeigter Name (frueher "ParaEQ"); Ziel heisst intern weiter ParaEQ
 
 target_sources(ParaEQ PRIVATE
     Source/PluginProcessor.cpp

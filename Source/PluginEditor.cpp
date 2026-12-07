@@ -784,7 +784,7 @@ void EditorContent::paint (juce::Graphics& g)
         juce::GlyphArrangement ga;
         const juce::FontOptions font (20.0f, juce::Font::bold);
         g.setFont (font);
-        const juce::String para ("P A R A "), eq ("E Q");
+        const juce::String para ("E Q "), eq ("T");
         const float w1 = juce::GlyphArrangement::getStringWidth (font, para);
         const float w2 = juce::GlyphArrangement::getStringWidth (font, eq);
         const float x = ((float) getWidth() - w1 - w2) * 0.5f;

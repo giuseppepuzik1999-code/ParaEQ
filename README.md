@@ -1,9 +1,14 @@
-# ParaEQ
+# EQT
 
 Ein parametrischer **EQ mit bis zu 16 dynamischen Bändern** als VST3-Plugin (plus Standalone-App),
 gebaut mit JUCE 8.
 
-![ParaEQ](docs/screenshot.png)
+![EQT](docs/screenshot.png)
+
+> **Neuer Name:** Das Plugin hieß früher **ParaEQ** und heißt jetzt **EQT**. Alte FL-Projekte laden weiter
+> (die interne Plugin-Kennung ist gleich geblieben). Nach dem ersten Bauen mit dem neuen Namen:
+> die alte `ParaEQ.vst3` in `C:\Program Files\Common Files\VST3` löschen (macht `Bauen.bat` automatisch)
+> und in FL Studio einmal neu scannen (Abschnitt 5). Das Repo und der Ordner `C:\Dev\ParaEQ` heißen weiter ParaEQ.
 
 **Was er kann (Version 0.15.0):**
 
@@ -78,8 +83,8 @@ gebaut mit JUCE 8.
 - Die Threshold-Anzeige („T“ + Pegelbalken) erscheint nur beim ausgewählten Band
 - Fenster in der Größe veränderbar (60 % bis 200 %): an der Ecke unten rechts ziehen.
   Alles wächst mit, die Größe wird im Projekt gespeichert
-- **Instanzen-Menü** (oben links): zeigt alle ParaEQ-Instanzen im Projekt (mit Spurname, falls
-  die DAW ihn mitteilt, sonst „ParaEQ 1, 2 …“). Ein Klick öffnet die Instanz zum Bearbeiten im
+- **Instanzen-Menü** (oben links): zeigt alle EQT-Instanzen im Projekt (mit Spurname, falls
+  die DAW ihn mitteilt, sonst „EQT 1, 2 …“). Ein Klick öffnet die Instanz zum Bearbeiten im
   selben Fenster, „Zurück zu …“ führt zur eigenen. Doppelklick auf den Namen = umbenennen.
   **Vergleich**: alle Instanzen untereinander mit Spektrum und EQ-Kurve; Reihenfolge per Pfeilen
   oder „Nach Name sortieren“, das leuchtende Kästchen blendet Instanzen aus und wieder ein. Hat eine Instanz mehrere
@@ -165,7 +170,7 @@ gebaut mit JUCE 8.
 
 Stell dir GitHub wie einen **Online-Ordner mit Gedächtnis** vor:
 
-- Das **Repository** („Repo“) ist dieser Ordner. Hier liegt der gesamte Quellcode von ParaEQ.
+- Das **Repository** („Repo“) ist dieser Ordner. Hier liegt der gesamte Quellcode von EQT (früher ParaEQ).
 - Jede Änderung wird als **Commit** gespeichert, also wie ein Speicherstand mit Beschreibung.
   Man kann jederzeit sehen, was sich wann geändert hat, und zu alten Ständen zurück.
 - **main** ist der Hauptstand. Was dort liegt, ist die aktuelle Version, die du baust.
@@ -174,7 +179,7 @@ Stell dir GitHub wie einen **Online-Ordner mit Gedächtnis** vor:
 
 Dein Repo ist **privat**. Nur du (eingeloggt) kannst es sehen.
 
-Im Repo liegt **nur der Quellcode**, nicht das fertige Plugin. Das fertige Plugin (`ParaEQ.vst3`)
+Im Repo liegt **nur der Quellcode**, nicht das fertige Plugin. Das fertige Plugin (`EQT.vst3`)
 entsteht erst auf deinem Rechner, wenn du baust (Abschnitt 4). Das ist normal so.
 
 ---
@@ -233,7 +238,7 @@ den FL Studio von selbst durchsucht.
 
 ### Der einfache Weg: Bauen.bat (empfohlen)
 
-1. **FL Studio schließen** (sonst ist die alte `ParaEQ.vst3` gesperrt und kann nicht ersetzt werden).
+1. **FL Studio schließen** (sonst ist die alte `EQT.vst3` gesperrt und kann nicht ersetzt werden).
 2. Im Explorer den Ordner **`C:\Dev\ParaEQ`** öffnen.
 3. **`Bauen.bat` doppelt anklicken.**
 4. Windows fragt „Möchten Sie zulassen, dass diese App Änderungen vornimmt?“ → **Ja**.
@@ -265,7 +270,7 @@ Was passiert da?
 - `cmake -B build` bereitet den Build vor (sucht sich die installierte Visual-Studio-Version selbst aus).
   Beim ersten Mal wird JUCE heruntergeladen, das dauert ein paar Minuten.
 - `cmake --build build --config Release` kompiliert das Plugin und kopiert es nach
-  `C:\Program Files\Common Files\VST3\ParaEQ.vst3`.
+  `C:\Program Files\Common Files\VST3\EQT.vst3`.
 
 Wenn am Ende keine roten Fehlermeldungen stehen, hat es geklappt. `Bauen.bat` macht genau dasselbe,
 nur automatisch.
@@ -279,7 +284,7 @@ nur automatisch.
 Beim Bauen entsteht zusätzlich eine eigenständige Programmversion:
 
 ```
-C:\Dev\ParaEQ\build\ParaEQ_artefacts\Release\Standalone\ParaEQ.exe
+C:\Dev\ParaEQ\build\ParaEQ_artefacts\Release\Standalone\EQT.exe
 ```
 
 Doppelklick darauf. Oben links unter **„Options“** (bzw. „Audio/MIDI Settings“) Ein- und Ausgabegerät
@@ -291,8 +296,8 @@ wählen. Mit Mikrofon oder Line-In siehst du sofort den Analyzer arbeiten und ka
 1. FL Studio starten.
 2. **Options > Manage plugins**.
 3. Prüfen, dass `C:\Program Files\Common Files\VST3` in der Ordnerliste steht (ist normalerweise schon drin).
-4. Auf **„Find more plugins“** (Scan) klicken. ParaEQ erscheint in der Liste.
-5. Im Mixer auf einen Insert-Slot klicken und **ParaEQ** auswählen.
+4. Auf **„Find more plugins“** (Scan) klicken. EQT erscheint in der Liste.
+5. Im Mixer auf einen Insert-Slot klicken und **EQT** auswählen.
 
 Gute Dinge zum Ausprobieren:
 
@@ -361,7 +366,7 @@ und lässt die Tests laufen (das nennt sich „GitHub Actions“). So findest du
 2. Links **„Bauen und Testen“** wählen, dann den obersten Lauf anklicken
    (grüner Haken ✓ = alles gebaut und Tests bestanden, rotes ✗ = Fehler).
 3. Ganz nach unten scrollen zu **„Artifacts“**. Dort liegen
-   `ParaEQ-<Version>-Windows-…` als ZIP zum Herunterladen.
+   `EQT-<Version>-Windows-…` als ZIP zum Herunterladen.
 4. ZIP entpacken. Darin ist eine `LIESMICH.txt`, die erklärt, wohin die Dateien kopiert werden.
 
 Bei einem Pull Request geht es auch direkt: unten im PR bei den Checks auf **„Details“** klicken, dann
@@ -386,10 +391,10 @@ cmake -B build
 cmake --build build --config Release
 ```
 
-Das Plugin wird automatisch nach `~/Library/Audio/Plug-Ins/VST3/ParaEQ.vst3` kopiert, die Standalone-App
-liegt unter `build/ParaEQ_artefacts/Release/Standalone/ParaEQ.app`.
+Das Plugin wird automatisch nach `~/Library/Audio/Plug-Ins/VST3/EQT.vst3` kopiert, die Standalone-App
+liegt unter `build/ParaEQ_artefacts/Release/Standalone/EQT.app`.
 Auf dem Mac wird zusätzlich eine **Audio Unit** (für Logic und GarageBand) gebaut und nach
-`~/Library/Audio/Plug-Ins/Components/ParaEQ.component` kopiert.
+`~/Library/Audio/Plug-Ins/Components/EQT.component` kopiert.
 
 ---
 

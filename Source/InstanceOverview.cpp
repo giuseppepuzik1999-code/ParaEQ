@@ -776,7 +776,7 @@ public:
         }
 
         if (instances.size() < 2)
-            menu.addItem (juce::String::fromUTF8 ("Keine weitere ParaEQ-Instanz gefunden"), false, false, nullptr);
+            menu.addItem (juce::String::fromUTF8 ("Keine weitere EQT-Instanz gefunden"), false, false, nullptr);
 
         if (current.has_value())
         {
