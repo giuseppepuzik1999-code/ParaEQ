@@ -589,6 +589,15 @@ public:
     std::atomic<bool>  zoomOn { false };
     std::atomic<float> zoomMinFreq { 20.0f }, zoomMaxFreq { 20000.0f };
 
+    // Darstellung des RTA (nur Anzeige, wird mit dem Projekt gespeichert).
+    // Die Bedeutung der Zahlen steht in AnalyzerComponent (RtaStyle, Listen der Optionen).
+    std::atomic<int>  rtaStyle { 0 };       // Standard, Linie, Flaeche, Farbverlauf, Terz-Balken, LED, Spektrogramm
+    std::atomic<int>  rtaSpeed { 1 };       // Schnell, Mittel, Langsam
+    std::atomic<int>  rtaTilt { 0 };        // 0 / 3 / 4.5 / 6 dB pro Oktave (um 1 kHz)
+    std::atomic<int>  rtaSmoothing { 0 };   // Aus, 1/12, 1/6, 1/3 Oktave
+    std::atomic<int>  rtaRange { 1 };       // 60 / 90 / 120 dB
+    std::atomic<bool> rtaPeakHold { false };
+
     // Welcher EQ im Plugin-Fenster angezeigt wird. Der Analyzer zeigt das Spektrum vor (Pre)
     // und nach (Post) genau diesem EQ. Wird mit dem Projekt gespeichert.
     std::atomic<int> editorStage { 0 };

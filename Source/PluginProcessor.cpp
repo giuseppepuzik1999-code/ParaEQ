@@ -2665,6 +2665,12 @@ void EQAudioProcessor::getStateInformation (juce::MemoryBlock& destData)
     xml->setAttribute ("zoomMin", (double) zoomMinFreq.load());
     xml->setAttribute ("zoomMax", (double) zoomMaxFreq.load());
     xml->setAttribute ("editorStage", editorStage.load());
+    xml->setAttribute ("rtaStyle", rtaStyle.load());
+    xml->setAttribute ("rtaSpeed", rtaSpeed.load());
+    xml->setAttribute ("rtaTilt", rtaTilt.load());
+    xml->setAttribute ("rtaSmoothing", rtaSmoothing.load());
+    xml->setAttribute ("rtaRange", rtaRange.load());
+    xml->setAttribute ("rtaPeakHold", rtaPeakHold.load() ? 1 : 0);
 
     // Instanzen-Menue: eigener Name, Position in der Liste, ausgeblendet
     InstanceRegistry::get().saveToXml (*this, *xml);
@@ -2793,9 +2799,18 @@ void EQAudioProcessor::setStateInformation (const void* data, int sizeInBytes)
         zoomMaxFreq.store ((float) xml->getDoubleAttribute ("zoomMax", 20000.0));
         editorStage.store (juce::jlimit (0, maxEqStages - 1, xml->getIntAttribute ("editorStage", 0)));
 
+        // RTA-Darstellung (Projekte vor 0.16 haben das nicht -> Standard wie bisher)
+        rtaStyle.store     (juce::jlimit (0, 6, xml->getIntAttribute ("rtaStyle", 0)));
+        rtaSpeed.store     (juce::jlimit (0, 2, xml->getIntAttribute ("rtaSpeed", 1)));
+        rtaTilt.store      (juce::jlimit (0, 3, xml->getIntAttribute ("rtaTilt", 0)));
+        rtaSmoothing.store (juce::jlimit (0, 3, xml->getIntAttribute ("rtaSmoothing", 0)));
+        rtaRange.store     (juce::jlimit (0, 2, xml->getIntAttribute ("rtaRange", 1)));
+        rtaPeakHold.store  (xml->getIntAttribute ("rtaPeakHold", 0) != 0);
+
         const int version = xml->getIntAttribute ("stateVersion", 1);
 
-        for (auto* attr : { "editorWidth", "zoomOn", "zoomMin", "zoomMax", "editorStage", "stateVersion" })
+        for (auto* attr : { "editorWidth", "zoomOn", "zoomMin", "zoomMax", "editorStage", "stateVersion",
+                            "rtaStyle", "rtaSpeed", "rtaTilt", "rtaSmoothing", "rtaRange", "rtaPeakHold" })
             xml->removeAttribute (attr);
 
         if (version < 2)

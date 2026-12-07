@@ -488,6 +488,50 @@ public:
             expectEquals (restored.getNumUsedBands (0), defaultNumBands);
         }
 
+        beginTest ("RTA-Stil und -Optionen werden im Projekt gespeichert, alte Projekte bleiben Standard");
+        {
+            auto procOwner = std::make_unique<EQAudioProcessor>();   // auf dem Heap (Stack unter Windows nur 1 MB)
+            auto& proc = *procOwner;
+            expectEquals (proc.rtaStyle.load(), 0);
+
+            proc.rtaStyle.store (6);
+            proc.rtaSpeed.store (2);
+            proc.rtaTilt.store (2);
+            proc.rtaSmoothing.store (3);
+            proc.rtaRange.store (0);
+            proc.rtaPeakHold.store (true);
+
+            juce::MemoryBlock state;
+            proc.getStateInformation (state);
+
+            auto restoredOwner = std::make_unique<EQAudioProcessor>();
+            auto& restored = *restoredOwner;
+            restored.setStateInformation (state.getData(), (int) state.getSize());
+            expectEquals (restored.rtaStyle.load(), 6);
+            expectEquals (restored.rtaSpeed.load(), 2);
+            expectEquals (restored.rtaTilt.load(), 2);
+            expectEquals (restored.rtaSmoothing.load(), 3);
+            expectEquals (restored.rtaRange.load(), 0);
+            expect (restored.rtaPeakHold.load());
+
+            // Die RTA-Attribute duerfen nicht als Parameter im Zustand landen
+            expect (restored.apvts.state.getProperty ("rtaStyle").isVoid());
+
+            // Projekt ohne RTA-Eintraege (vor 0.16): Standardwerte
+            auto fresh = std::make_unique<EQAudioProcessor>();
+            juce::MemoryBlock freshState;
+            fresh->getStateInformation (freshState);
+            auto xml = juce::AudioProcessor::getXmlFromBinary (freshState.getData(), (int) freshState.getSize());
+            for (auto* attr : { "rtaStyle", "rtaSpeed", "rtaTilt", "rtaSmoothing", "rtaRange", "rtaPeakHold" })
+                xml->removeAttribute (attr);
+            juce::MemoryBlock oldState;
+            juce::AudioProcessor::copyXmlToBinary (*xml, oldState);
+            restored.setStateInformation (oldState.getData(), (int) oldState.getSize());
+            expectEquals (restored.rtaStyle.load(), 0);
+            expectEquals (restored.rtaRange.load(), 1);
+            expect (! restored.rtaPeakHold.load());
+        }
+
         beginTest ("Output Gain -6 dB");
         {
             auto procOwner = std::make_unique<EQAudioProcessor>();   // auf dem Heap (Stack unter Windows nur 1 MB)

@@ -63,22 +63,54 @@ private:
     {
         std::array<float, (size_t) fftSize> history {};
         std::array<float, (size_t) numBins> smoothedDb {};
+        std::array<float, (size_t) numBins> peakDb {};          // Peak-Hold (faellt langsam ab)
+        // Aufsummierte Leistung der Bins (fuer Glaettung und Oktav-Balken): sum[i] = Summe Bins < i
+        std::array<double, (size_t) numBins + 1> powerSum {};
+        std::array<double, (size_t) numBins + 1> peakPowerSum {};
         int writePos = 0;
         bool wasActive = true;
     };
 
+public:
+    // Darstellungsstile des RTA (Reihenfolge = gespeicherte Zahl, nicht umsortieren!)
+    enum RtaStyle { styleStandard = 0, styleLine, styleFilled, styleHeat, styleBars, styleLed,
+                    styleSpectrogram, numRtaStyles };
+    static juce::String rtaStyleName (int style);
+
+private:
+
     // Eintraege der Legende, ein Klick blendet die jeweilige Kurve ein oder aus
     // legendScale: Umschalter Log/Lin fuer die Frequenzachse (unten links)
     // legendZoom: Zoom der Frequenzachse ein/aus, legendZoomReset: Zoom auf den ganzen Bereich
+    // legendStyle: Stil-Auswahl des RTA (Mausrad = Stil wechseln, Klick = Menue mit allen Optionen)
+    // legendPeak: Peak-Hold ein/aus
     enum LegendItem { legendNone = -1, legendPre = 0, legendPost = 1, legendScale = 2,
-                      legendZoom = 3, legendZoomReset = 4 };
+                      legendZoom = 3, legendZoomReset = 4, legendStyle = 5, legendPeak = 6 };
 
     void timerCallback() override;
     void updateTrack (Track&, SampleFifo&, bool active);
     void updateResponse();
 
-    float trackDbBetween (const Track&, float xLo, float xHi) const;
+    // Pegel (dBFS) des Spektrums zwischen zwei Frequenzen, inkl. Glaettung und Neigung.
+    // peak = Peak-Hold-Kurve statt der aktuellen; bandEnergy = Leistung im Band aufsummieren
+    // (wie ein Hardware-RTA mit Terzbaendern) statt Maximum/Mittelwert.
+    float spectrumDb (const Track&, float fLo, float fHi, bool peak, bool bandEnergy = false) const;
+    float tiltDb (float freq) const;
+    float trackDbAtX (const Track&, float x, bool peak) const;
+    void updatePowerSums (Track&);
+
+    int rtaStyle() const;
+    float rtaFloorDb() const;
+    void setRtaOption (std::atomic<int>& option, int value);
+    void showRtaMenu();
+
+    juce::Path trackPath (const Track&, bool peak) const;
     void drawTrack (juce::Graphics&, const Track&, juce::Colour, bool emphasised) const;
+    void drawPeakLine (juce::Graphics&, const Track&, juce::Colour) const;
+    void drawOctaveBars (juce::Graphics&, const Track&, juce::Colour, bool led) const;
+    void drawSpectrogram (juce::Graphics&);
+    void updateSpectrogram (const Track&);
+    static juce::Colour heatColour (float level01);
     void drawBandChips (juce::Graphics&) const;
     void drawLegend (juce::Graphics&) const;
     void drawThreshold (juce::Graphics&, int band, juce::Point<float> nodePos) const;
@@ -141,6 +173,11 @@ private:
                                                  juce::dsp::WindowingFunction<float>::hann };
 
     Track preTrack, postTrack;
+
+    // Spektrogramm: Ringpuffer, jede Zeile = ein Zeitpunkt, neueste Zeile oben
+    juce::Image spectroImage;
+    int spectroRow = 0;
+    int spectroSignature = 0;   // aendert sich mit Breite/Zoom/Log-Lin -> Bild neu anfangen
     std::array<float, (size_t) fftSize * 2> fftData {};
     std::array<float, (size_t) numCurvePoints> responseDb {};        // inkl. momentaner Dynamik
     std::array<float, (size_t) numCurvePoints> staticResponseDb {};  // nur die eingestellten Gains

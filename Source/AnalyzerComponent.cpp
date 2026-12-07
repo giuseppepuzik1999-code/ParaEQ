@@ -5,8 +5,8 @@ namespace
 {
     constexpr float minFreq   = 20.0f;
     constexpr float maxFreq   = 20000.0f;
-    constexpr float minSpecDb = -90.0f;   // Skala des Spektrums (dBFS)
-    constexpr float maxSpecDb = 0.0f;
+    constexpr float minSpecDb = -120.0f;  // tiefster gespeicherter Pegel des Spektrums (dBFS)
+    constexpr float maxSpecDb = 0.0f;     // oberer Rand der Skala; der untere Rand ist waehlbar (Bereich)
     constexpr float eqRangeDb = 18.0f;    // Skala der Filterkurve (+/- dB)
     constexpr int   timerHz   = 30;
     constexpr float nodeHitRadius = 12.0f;
@@ -44,6 +44,19 @@ namespace
         return juce::String (juce::roundToInt (f));
     }
 
+    // Optionen des RTA-Menues (Index = gespeicherte Zahl im Processor)
+    const float rtaTiltValues[]  = { 0.0f, 3.0f, 4.5f, 6.0f };      // dB pro Oktave um 1 kHz
+    const float rtaSmoothValues[] = { 0.0f, 1.0f / 12.0f, 1.0f / 6.0f, 1.0f / 3.0f };   // Oktaven
+    const float rtaRangeValues[] = { 60.0f, 90.0f, 120.0f };       // dB unter 0 dBFS
+    // Geschwindigkeit: Anteil pro Bild beim Anstieg / Abfall
+    const float rtaRiseCoeff[] = { 0.8f, 0.5f, 0.3f };
+    const float rtaFallCoeff[] = { 0.35f, 0.15f, 0.05f };
+    constexpr float peakFallDbPerTick = 0.1f;   // Peak-Hold: 3 dB pro Sekunde
+
+    // Hann-Fenster: Rauschbandbreite 1.5 Bins -> beim Aufsummieren der Leistung herausrechnen,
+    // damit ein Sinus auch in den Balken bei seinem echten Pegel steht
+    constexpr double hannNoiseBandwidth = 1.5;
+
     void setParamValue (juce::RangedAudioParameter* p, float value)
     {
         if (p != nullptr)
@@ -59,8 +72,12 @@ AnalyzerComponent::AnalyzerComponent (EQAudioProcessor& p, int stageIndex)
     rtaPost = audioProcessor.apvts.getRawParameterValue (ParamIDs::rtaPost);
     viewLinear = audioProcessor.apvts.getRawParameterValue (ParamIDs::viewLinear);
 
-    preTrack.smoothedDb.fill (minSpecDb);
-    postTrack.smoothedDb.fill (minSpecDb);
+    for (auto* t : { &preTrack, &postTrack })
+    {
+        t->smoothedDb.fill (minSpecDb);
+        t->peakDb.fill (minSpecDb);
+        updatePowerSums (*t);
+    }
     responseDb.fill (0.0f);
 
     startTimerHz (timerHz);
@@ -355,7 +372,7 @@ float AnalyzerComponent::eqDbToY (float db) const
 
 float AnalyzerComponent::specDbToY (float db) const
 {
-    return juce::jmap (db, minSpecDb, maxSpecDb, plot.getBottom(), plot.getY());
+    return juce::jmap (db, rtaFloorDb(), maxSpecDb, plot.getBottom(), plot.getY());
 }
 
 juce::RangedAudioParameter* AnalyzerComponent::getParam (int band, const char* suffix) const
@@ -364,38 +381,118 @@ juce::RangedAudioParameter* AnalyzerComponent::getParam (int band, const char* s
 }
 
 //==============================================================================
-float AnalyzerComponent::trackDbBetween (const Track& t, float xLo, float xHi) const
+int AnalyzerComponent::rtaStyle() const
 {
+    return juce::jlimit (0, (int) numRtaStyles - 1, audioProcessor.rtaStyle.load());
+}
+
+float AnalyzerComponent::rtaFloorDb() const
+{
+    return -rtaRangeValues[juce::jlimit (0, 2, audioProcessor.rtaRange.load())];
+}
+
+float AnalyzerComponent::tiltDb (float freq) const
+{
+    // Neigung um 1 kHz: hebt die Hoehen an, damit ein typischer Mix (faellt nach oben ab)
+    // ungefaehr waagerecht aussieht
+    const float slope = rtaTiltValues[juce::jlimit (0, 3, audioProcessor.rtaTilt.load())];
+    return slope * std::log2 (juce::jmax (1.0f, freq) / 1000.0f);
+}
+
+void AnalyzerComponent::updatePowerSums (Track& t)
+{
+    double sum = 0.0, peakSum = 0.0;
+    t.powerSum[0] = 0.0;
+    t.peakPowerSum[0] = 0.0;
+
+    for (int i = 0; i < numBins; ++i)
+    {
+        sum     += std::pow (10.0, 0.1 * (double) t.smoothedDb[(size_t) i]);
+        peakSum += std::pow (10.0, 0.1 * (double) t.peakDb[(size_t) i]);
+        t.powerSum[(size_t) i + 1] = sum;
+        t.peakPowerSum[(size_t) i + 1] = peakSum;
+    }
+}
+
+float AnalyzerComponent::spectrumDb (const Track& t, float fLo, float fHi, bool peak, bool bandEnergy) const
+{
+    const auto& db  = peak ? t.peakDb : t.smoothedDb;
+    const auto& sum = peak ? t.peakPowerSum : t.powerSum;
     const float binWidth = (float) (getSampleRate() / (double) fftSize);
-    const float b0 = freqAtX (xLo) / binWidth;
-    const float b1 = freqAtX (xHi) / binWidth;
+    const float centre = std::sqrt (juce::jmax (1.0f, fLo) * juce::jmax (1.0f, fHi));
+
+    // Glaettung: Bereich auf mindestens die gewaehlte Oktav-Breite um die Mitte erweitern
+    const float smoothOct = rtaSmoothValues[juce::jlimit (0, 3, audioProcessor.rtaSmoothing.load())];
+
+    if (smoothOct > 0.0f && ! bandEnergy)
+    {
+        const float half = std::exp2 (0.5f * smoothOct);
+        fLo = juce::jmin (fLo, centre / half);
+        fHi = juce::jmax (fHi, centre * half);
+    }
+
+    const float b0 = juce::jlimit (0.0f, (float) (numBins - 1), fLo / binWidth);
+    const float b1 = juce::jlimit (0.0f, (float) (numBins - 1), fHi / binWidth);
+    float result;
 
     if (b1 - b0 < 1.0f)
     {
-        // Wenige Bins pro Pixel (tiefe Frequenzen): interpolieren
+        // Weniger als ein Bin (tiefe Frequenzen): zwischen den Bins interpolieren
         const float pos = juce::jlimit (0.0f, (float) (numBins - 2), 0.5f * (b0 + b1));
         const int i = (int) pos;
         const float frac = pos - (float) i;
-        const float a = t.smoothedDb[(size_t) i];
-        const float c = t.smoothedDb[(size_t) i + 1];
-        return a + frac * (c - a);
+        const float a = db[(size_t) i];
+        const float c = db[(size_t) i + 1];
+        result = a + frac * (c - a);
+
+        if (bandEnergy)
+        {
+            // Schmales Band, das nur einen Teil eines Bins abdeckt: Leistungsanteil
+            const double share = juce::jmax (1.0e-3, (double) (b1 - b0) / hannNoiseBandwidth);
+            result += (float) (10.0 * std::log10 (share));
+        }
+    }
+    else
+    {
+        const int i0 = (int) b0;
+        const int i1 = juce::jmax (i0, (int) b1);
+
+        if (bandEnergy || smoothOct > 0.0f)
+        {
+            // Leistung im Band: aufsummiert (Balken) bzw. gemittelt (Glaettung)
+            const double power = sum[(size_t) i1 + 1] - sum[(size_t) i0];
+            const double value = bandEnergy ? power / hannNoiseBandwidth
+                                            : power / (double) (i1 - i0 + 1);
+            result = (float) (10.0 * std::log10 (juce::jmax (1.0e-15, value)));
+        }
+        else
+        {
+            // Ohne Glaettung: Maximum, damit einzelne Toene nicht untergehen
+            result = minSpecDb;
+
+            for (int i = i0; i <= i1; ++i)
+                result = juce::jmax (result, db[(size_t) i]);
+        }
     }
 
-    // Viele Bins pro Pixel (hohe Frequenzen): Maximum nehmen
-    const int i0 = juce::jlimit (0, numBins - 1, (int) b0);
-    const int i1 = juce::jlimit (0, numBins - 1, (int) b1);
-    float m = minSpecDb;
+    return result + tiltDb (centre);
+}
 
-    for (int i = i0; i <= i1; ++i)
-        m = juce::jmax (m, t.smoothedDb[(size_t) i]);
-
-    return m;
+float AnalyzerComponent::trackDbAtX (const Track& t, float x, bool peak) const
+{
+    return spectrumDb (t, freqAtX (x), freqAtX (x + 2.0f), peak);
 }
 
 void AnalyzerComponent::timerCallback()
 {
     updateTrack (preTrack,  audioProcessor.getPreFifo(),  isTrackVisible (legendPre));
     updateTrack (postTrack, audioProcessor.getPostFifo(), isTrackVisible (legendPost));
+
+    if (rtaStyle() == styleSpectrogram && (isTrackVisible (legendPre) || isTrackVisible (legendPost)))
+        updateSpectrogram (isTrackVisible (legendPost) ? postTrack : preTrack);
+    else
+        spectroImage = {};   // Speicher freigeben, beim Zurueckschalten neu anfangen
+
     updateResponse();
     repaint();
 }
@@ -430,6 +527,8 @@ void AnalyzerComponent::updateTrack (Track& t, SampleFifo& fifo, bool active)
         {
             t.history.fill (0.0f);
             t.smoothedDb.fill (minSpecDb);
+            t.peakDb.fill (minSpecDb);
+            updatePowerSums (t);
             t.wasActive = false;
         }
 
@@ -462,15 +561,24 @@ void AnalyzerComponent::updateTrack (Track& t, SampleFifo& fifo, bool active)
     // Normierung: Sinus mit Amplitude 1.0 ergibt mit Hann-Fenster 0 dBFS
     const float scale = 4.0f / (float) fftSize;
 
+    const int speed = juce::jlimit (0, 2, audioProcessor.rtaSpeed.load());
+    const float rise = rtaRiseCoeff[speed], fall = rtaFallCoeff[speed];
+    const bool hold = audioProcessor.rtaPeakHold.load();
+
     for (int i = 0; i < numBins; ++i)
     {
         const float db = juce::jlimit (minSpecDb, maxSpecDb + 20.0f,
                                        juce::Decibels::gainToDecibels (fftData[(size_t) i] * scale, minSpecDb));
 
         auto& s = t.smoothedDb[(size_t) i];
-        const float coeff = db > s ? 0.5f : 0.15f;   // schneller Anstieg, langsamer Abfall
-        s += (db - s) * coeff;
+        s += (db - s) * (db > s ? rise : fall);   // schneller Anstieg, langsamer Abfall
+
+        // Peak-Hold: haelt das Maximum und sinkt langsam (ausgeschaltet: folgt der Kurve)
+        auto& pk = t.peakDb[(size_t) i];
+        pk = hold ? juce::jmax (s, pk - peakFallDbPerTick) : s;
     }
+
+    updatePowerSums (t);
 }
 
 void AnalyzerComponent::updateResponse()
@@ -545,42 +653,255 @@ void AnalyzerComponent::updateResponse()
 }
 
 //==============================================================================
-void AnalyzerComponent::drawTrack (juce::Graphics& g, const Track& t,
-                                   juce::Colour colour, bool emphasised) const
+juce::String AnalyzerComponent::rtaStyleName (int style)
+{
+    switch (style)
+    {
+        case styleStandard:    return "Standard";
+        case styleLine:        return "Linie";
+        case styleFilled:      return juce::String::fromUTF8 ("Fl\xc3\xa4" "che");
+        case styleHeat:        return "Farbverlauf";
+        case styleBars:        return "Terz-Balken";
+        case styleLed:         return "LED";
+        case styleSpectrogram: return "Spektrogramm";
+        default:               return {};
+    }
+}
+
+juce::Colour AnalyzerComponent::heatColour (float v)
+{
+    // Farbskala leise -> laut: dunkelblau, violett, rot, orange, gelb, weiss (wie "Inferno")
+    static const juce::Colour stops[] = { juce::Colour (0xff000004), juce::Colour (0xff1b0c41),
+                                          juce::Colour (0xff4a0c6b), juce::Colour (0xff781c6d),
+                                          juce::Colour (0xffa52c60), juce::Colour (0xffcf4446),
+                                          juce::Colour (0xffed6925), juce::Colour (0xfffb9b06),
+                                          juce::Colour (0xfff7d13d), juce::Colour (0xfffcffa4) };
+    constexpr int n = (int) std::size (stops);
+    const float pos = juce::jlimit (0.0f, 1.0f, v) * (float) (n - 1);
+    const int i = juce::jmin (n - 2, (int) pos);
+    return stops[i].interpolatedWith (stops[i + 1], pos - (float) i);
+}
+
+juce::Path AnalyzerComponent::trackPath (const Track& t, bool peak) const
 {
     juce::Path path;
     const int w = (int) plot.getWidth();
-    bool started = false;
 
     for (int px = 0; px <= w; px += 2)
     {
         const float x = plot.getX() + (float) px;
-        const float y = specDbToY (trackDbBetween (t, x, x + 2.0f));
+        const float y = juce::jmin (plot.getBottom() + 2.0f, specDbToY (trackDbAtX (t, x, peak)));
 
-        if (! started)
-        {
-            path.startNewSubPath (x, plot.getBottom());
+        if (px == 0)
+            path.startNewSubPath (x, y);
+        else
             path.lineTo (x, y);
-            started = true;
+    }
+
+    return path;
+}
+
+void AnalyzerComponent::drawTrack (juce::Graphics& g, const Track& t,
+                                   juce::Colour colour, bool emphasised) const
+{
+    const int style = rtaStyle();
+
+    // Balken/LED/Spektrogramm zeigen nur die Hauptkurve so; die zweite Kurve bleibt eine Linie
+    if (emphasised && (style == styleBars || style == styleLed))
+    {
+        drawOctaveBars (g, t, colour, style == styleLed);
+        return;
+    }
+
+    if (emphasised && style == styleSpectrogram)
+        return;   // wird in paint() als Bild gezeichnet
+
+    const auto path = trackPath (t, false);
+
+    auto closed = [this] (juce::Path p)
+    {
+        p.lineTo (plot.getRight(), plot.getBottom() + 2.0f);
+        p.lineTo (plot.getX(), plot.getBottom() + 2.0f);
+        p.closeSubPath();
+        return p;
+    };
+
+    if (style == styleFilled)
+    {
+        // Kraeftige Flaeche mit Verlauf nach unten, ohne harte Kontur
+        juce::ColourGradient grad (colour.withAlpha (emphasised ? 0.75f : 0.35f), 0.0f, plot.getY(),
+                                   colour.withAlpha (emphasised ? 0.10f : 0.04f), 0.0f, plot.getBottom(), false);
+        g.setGradientFill (grad);
+        g.fillPath (closed (path));
+        g.setColour (colour.withAlpha (emphasised ? 0.9f : 0.5f));
+        g.strokePath (path, juce::PathStrokeType (0.8f));
+    }
+    else if (style == styleHeat && emphasised)
+    {
+        // Farbe nach Pegel: oben (laut) gelb/weiss, unten (leise) dunkelviolett
+        juce::ColourGradient grad (heatColour (1.0f), 0.0f, specDbToY (0.0f),
+                                   heatColour (0.0f), 0.0f, plot.getBottom(), false);
+
+        for (float v = 0.1f; v < 1.0f; v += 0.1f)
+            grad.addColour (1.0 - (double) v, heatColour (v));
+
+        g.setGradientFill (grad);
+        g.setOpacity (0.55f);
+        g.fillPath (closed (path));
+        g.setOpacity (1.0f);
+        g.strokePath (path, juce::PathStrokeType (1.6f));
+    }
+    else if (style == styleLine)
+    {
+        // Nur Linie: Hauptkurve mit leichtem Leuchten, keine Flaeche
+        if (emphasised)
+        {
+            g.setColour (colour.withAlpha (0.18f));
+            g.strokePath (path, juce::PathStrokeType (5.0f, juce::PathStrokeType::curved));
+        }
+
+        g.setColour (colour.withAlpha (emphasised ? 1.0f : 0.6f));
+        g.strokePath (path, juce::PathStrokeType (emphasised ? 1.6f : 1.0f, juce::PathStrokeType::curved));
+    }
+    else
+    {
+        // Standard (wie bisher): Linie mit leichter Flaeche
+        if (emphasised)
+        {
+            g.setColour (colour.withAlpha (0.18f));
+            g.fillPath (closed (path));
+        }
+
+        g.setColour (colour.withAlpha (emphasised ? 0.95f : 0.55f));
+        g.strokePath (path, juce::PathStrokeType (emphasised ? 1.4f : 1.0f));
+    }
+
+    if (emphasised && audioProcessor.rtaPeakHold.load())
+        drawPeakLine (g, t, colour);
+}
+
+void AnalyzerComponent::drawPeakLine (juce::Graphics& g, const Track& t, juce::Colour colour) const
+{
+    const auto path = trackPath (t, true);
+    g.setColour (colour.brighter (0.6f).withAlpha (0.7f));
+    g.strokePath (path, juce::PathStrokeType (1.0f));
+}
+
+void AnalyzerComponent::drawOctaveBars (juce::Graphics& g, const Track& t, juce::Colour colour, bool led) const
+{
+    // Terz-Balken: Normfrequenzen 20 Hz ... 20 kHz (31 Baender, 1/3 Oktave).
+    // LED: feiner (1/6 Oktave), aus Segmenten zu je 3 dB, gruen/gelb/rot nach Pegel.
+    const float bandsPerOctave = led ? 6.0f : 3.0f;
+    const float halfWidth = std::exp2 (0.5f / bandsPerOctave);
+    const int numBands = led ? 61 : 31;
+    const bool hold = audioProcessor.rtaPeakHold.load();
+    const float segmentDb = 3.0f;
+    const float segmentH = juce::jmax (2.0f, specDbToY (-segmentDb) - specDbToY (0.0f));
+
+    for (int i = 0; i < numBands; ++i)
+    {
+        const float centre = 1000.0f * std::exp2 ((float) (i - (led ? 34 : 17)) / bandsPerOctave);
+        const float fLo = centre / halfWidth, fHi = centre * halfWidth;
+
+        float x0 = freqToX (fLo), x1 = freqToX (fHi);
+
+        if (x1 < plot.getX() || x0 > plot.getRight())
+            continue;
+
+        const float gap = juce::jlimit (1.0f, 3.0f, (x1 - x0) * 0.12f);
+        x0 += gap * 0.5f;
+        x1 -= gap * 0.5f;
+
+        if (x1 - x0 < 1.0f)
+            continue;
+
+        const float level = spectrumDb (t, fLo, fHi, false, true);
+        const float y = juce::jlimit (plot.getY(), plot.getBottom(), specDbToY (level));
+
+        if (led)
+        {
+            // Segmente von unten nach oben: bis zum Pegel leuchtend, darueber nur angedeutet (aus)
+            for (float segTop = plot.getBottom() - segmentH; segTop + segmentH > plot.getY(); segTop -= segmentH)
+            {
+                const float segDb = juce::jmap (segTop, plot.getBottom(), plot.getY(), rtaFloorDb(), maxSpecDb);
+                const bool lit = segTop + segmentH * 0.5f > y;
+                const bool top = lit && segTop - segmentH * 0.5f <= y;   // oberstes Segment heller
+                const auto c = segDb > -6.0f ? juce::Colour (0xffff4d4d)
+                             : segDb > -18.0f ? juce::Colour (0xffffd54d)
+                                              : juce::Colour (0xff4dff88);
+                g.setColour (c.withAlpha (top ? 1.0f : lit ? 0.6f : 0.06f));
+                g.fillRect (juce::Rectangle<float> (x0, segTop + 1.0f, x1 - x0, segmentH - 1.0f));
+            }
         }
         else
         {
-            path.lineTo (x, y);
+            juce::ColourGradient grad (colour.withAlpha (0.9f), 0.0f, y,
+                                       colour.withAlpha (0.25f), 0.0f, plot.getBottom(), false);
+            g.setGradientFill (grad);
+            g.fillRect (juce::Rectangle<float> (x0, y, x1 - x0, plot.getBottom() - y));
+        }
+
+        if (hold)
+        {
+            const float peak = spectrumDb (t, fLo, fHi, true, true);
+            const float yp = juce::jlimit (plot.getY(), plot.getBottom(), specDbToY (peak));
+            g.setColour (juce::Colours::white.withAlpha (0.85f));
+            g.fillRect (juce::Rectangle<float> (x0, yp - 1.0f, x1 - x0, 2.0f));
         }
     }
+}
 
-    if (emphasised)
+void AnalyzerComponent::updateSpectrogram (const Track& t)
+{
+    const int w = juce::jmax (1, (int) plot.getWidth());
+    constexpr int rows = 180;   // 6 Sekunden bei 30 Bildern pro Sekunde
+
+    // Neues Bild, wenn sich die Frequenzachse geaendert hat (alte Zeilen passen dann nicht mehr)
+    const int signature = (int) juce::DefaultHashFunctions::generateHash (
+        juce::String (w) + "/" + juce::String (getViewMinFreq()) + "/" + juce::String (getViewMaxFreq())
+            + (isLinearView() ? "L" : "G") + juce::String (audioProcessor.rtaRange.load())
+            + "/" + juce::String (audioProcessor.rtaTilt.load()), 1 << 30);
+
+    if (! spectroImage.isValid() || spectroImage.getWidth() != w || signature != spectroSignature)
     {
-        juce::Path fill (path);
-        fill.lineTo (plot.getRight(), plot.getBottom());
-        fill.closeSubPath();
-
-        g.setColour (colour.withAlpha (0.18f));
-        g.fillPath (fill);
+        spectroImage = juce::Image (juce::Image::RGB, w, rows, true);
+        spectroRow = 0;
+        spectroSignature = signature;
     }
 
-    g.setColour (colour.withAlpha (emphasised ? 0.95f : 0.55f));
-    g.strokePath (path, juce::PathStrokeType (emphasised ? 1.4f : 1.0f));
+    spectroRow = (spectroRow + rows - 1) % rows;   // eine Zeile weiter "nach oben"
+    const float floorDb = rtaFloorDb();
+
+    juce::Image::BitmapData data (spectroImage, 0, spectroRow, w, 1, juce::Image::BitmapData::writeOnly);
+
+    for (int px = 0; px < w; ++px)
+    {
+        const float x = plot.getX() + (float) px;
+        const float db = spectrumDb (t, freqAtX (x), freqAtX (x + 1.0f), false);
+        data.setPixelColour (px, 0, heatColour ((db - floorDb) / (maxSpecDb - floorDb)));
+    }
+}
+
+void AnalyzerComponent::drawSpectrogram (juce::Graphics& g)
+{
+    if (! spectroImage.isValid())
+        return;
+
+    // Ringpuffer so zeichnen, dass die neueste Zeile oben liegt und alles nach unten wandert
+    const int rows = spectroImage.getHeight();
+    const int w = spectroImage.getWidth();
+    const float rowH = plot.getHeight() / (float) rows;
+    const int first = rows - spectroRow;   // Zeilen spectroRow..rows-1 kommen zuerst
+
+    g.setOpacity (0.9f);
+    g.drawImage (spectroImage, plot.getX(), plot.getY(), (float) w, rowH * (float) first,
+                 0, spectroRow, w, first);
+
+    if (spectroRow > 0)
+        g.drawImage (spectroImage, plot.getX(), plot.getY() + rowH * (float) first, (float) w, rowH * (float) spectroRow,
+                     0, 0, w, spectroRow);
+
+    g.setOpacity (1.0f);
 }
 
 void AnalyzerComponent::drawBandChips (juce::Graphics& g) const
@@ -774,7 +1095,10 @@ void AnalyzerComponent::paint (juce::Graphics& g)
     // ---- Skala des Spektrums (linke Seite, dBFS) ----
     g.setColour (preColour);
 
-    for (int db : { 0, -20, -40, -60, -80 })
+    const float floorDb = rtaFloorDb();
+    const int labelStep = floorDb > -70.0f ? 10 : 20;
+
+    for (int db = 0; (float) db > floorDb + 1.0f; db -= labelStep)
     {
         const float y = specDbToY ((float) db);
         g.drawText (juce::String (db),
@@ -790,6 +1114,9 @@ void AnalyzerComponent::paint (juce::Graphics& g)
     //      Ist nur eine Kurve sichtbar, wird diese hervorgehoben. ----
     const bool showPre  = isTrackVisible (legendPre);
     const bool showPost = isTrackVisible (legendPost);
+
+    if (rtaStyle() == styleSpectrogram && (showPre || showPost))
+        drawSpectrogram (g);
 
     if (showPre)
         drawTrack (g, preTrack, preColour, ! showPost);
@@ -1006,12 +1333,21 @@ juce::Rectangle<float> AnalyzerComponent::legendBounds (int item) const
     if (item == legendZoomReset)   // nur bei aktivem Zoom: ganzen Bereich zeigen
         return isZoomed() ? juce::Rectangle<float> { plot.getX() + 144.0f, y, 40.0f, h } : juce::Rectangle<float>();
 
+    // Links neben Pre EQ: [Peak] und davor die Stil-Auswahl
+    const float xPeak = xPost - 2.0f * (w + gap) - 6.0f;
+
+    if (item == legendPeak)
+        return { xPeak - 44.0f, y, 44.0f, h };
+
+    if (item == legendStyle)
+        return { xPeak - 44.0f - gap - 136.0f, y, 136.0f, h };
+
     return { item == legendPre ? xPost - w - gap : xPost, y, w, h };
 }
 
 int AnalyzerComponent::findLegendAt (juce::Point<float> position) const
 {
-    for (int item : { legendPre, legendPost, legendScale, legendZoom, legendZoomReset })
+    for (int item : { legendPre, legendPost, legendScale, legendZoom, legendZoomReset, legendStyle, legendPeak })
         if (legendBounds (item).contains (position))
             return item;
 
@@ -1037,6 +1373,19 @@ void AnalyzerComponent::toggleTrack (int item)
     if (item == legendZoomReset)
     {
         setZoomRange (minFreq, maxFreq);
+        return;
+    }
+
+    if (item == legendStyle)
+    {
+        showRtaMenu();
+        return;
+    }
+
+    if (item == legendPeak)
+    {
+        audioProcessor.rtaPeakHold.store (! audioProcessor.rtaPeakHold.load());
+        repaint();
         return;
     }
 
@@ -1157,6 +1506,53 @@ void AnalyzerComponent::drawLegend (juce::Graphics& g) const
                         juce::Rectangle<float> (box.getRight() + 52.0f, box.getY(), 260.0f, box.getHeight()),
                         juce::Justification::centredLeft);
         }
+    }
+
+    // RTA-Stil: Name des Stils, kleines Dreieck = Menue, Mausrad = durchschalten
+    {
+        const auto box = legendBounds (legendStyle);
+        const bool hovered = (hoverLegend == legendStyle);
+
+        g.setColour (juce::Colours::black.withAlpha (hovered ? 0.6f : 0.4f));
+        g.fillRect (box);
+        g.setColour (hovered ? Theme::accent : juce::Colours::white.withAlpha (0.18f));
+        g.drawRect (box, 1.0f);
+
+        auto area = box.reduced (6.0f, 0.0f);
+        g.setColour (Theme::textDim);
+        g.drawText ("RTA", area.removeFromLeft (26.0f), juce::Justification::centredLeft);
+
+        juce::Path arrow;
+        const auto arrowArea = area.removeFromRight (8.0f);
+        arrow.addTriangle (arrowArea.getX(), box.getCentreY() - 2.0f, arrowArea.getRight(), box.getCentreY() - 2.0f,
+                           arrowArea.getCentreX(), box.getCentreY() + 2.5f);
+        g.fillPath (arrow);
+
+        g.setColour (juce::Colours::white);
+        g.drawText (rtaStyleName (rtaStyle()), area, juce::Justification::centred);
+
+        if (hovered)
+        {
+            g.setColour (juce::Colours::white.withAlpha (0.55f));
+            g.drawText ("Mausrad: Stil   Klick: Optionen",
+                        juce::Rectangle<float> (box.getX() - 4.0f, box.getY() - 20.0f, 220.0f, 16.0f),
+                        juce::Justification::centredLeft);
+        }
+    }
+
+    // Peak-Hold: leuchtet, wenn an
+    {
+        const auto box = legendBounds (legendPeak);
+        const bool on = audioProcessor.rtaPeakHold.load();
+        const bool hovered = (hoverLegend == legendPeak);
+
+        g.setColour (on ? Theme::accent.withAlpha (hovered ? 0.45f : 0.32f)
+                        : juce::Colours::black.withAlpha (hovered ? 0.55f : 0.35f));
+        g.fillRect (box);
+        g.setColour (on ? Theme::accent : juce::Colours::white.withAlpha (hovered ? 0.4f : 0.0f));
+        g.drawRect (box, 1.0f);
+        g.setColour (juce::Colours::white.withAlpha (on ? 1.0f : 0.6f));
+        g.drawText ("Peak", box, juce::Justification::centred);
     }
 
     for (int item : { legendPre, legendPost })
@@ -1497,6 +1893,18 @@ void AnalyzerComponent::mouseWheelMove (const juce::MouseEvent& e, const juce::M
     if (wheel.isReversed)
         delta = -delta;
 
+    // Mausrad ueber der Stil-Auswahl: Stil durchschalten (ohne Klick, wie die anderen Auswahlfelder)
+    if (findLegendAt (e.position) == legendStyle)
+    {
+        if (std::abs (delta) > 0.0f)
+        {
+            const int step = delta < 0.0f ? 1 : -1;
+            setRtaOption (audioProcessor.rtaStyle, (rtaStyle() + step + numRtaStyles) % numRtaStyles);
+        }
+
+        return;
+    }
+
     const int band = findBandAt (e.position);
 
     // Mausrad ueber einer freien Stelle bei aktivem Zoom: Frequenzachse zoomen
@@ -1522,6 +1930,71 @@ void AnalyzerComponent::mouseWheelMove (const juce::MouseEvent& e, const juce::M
     p->beginChangeGesture();
     setParamValue (p, q);
     p->endChangeGesture();
+}
+
+void AnalyzerComponent::setRtaOption (std::atomic<int>& option, int value)
+{
+    option.store (value);
+
+    if (&option == &audioProcessor.rtaStyle)
+        spectroImage = {};
+
+    repaint();
+}
+
+void AnalyzerComponent::showRtaMenu()
+{
+    // Alle Einstellungen des RTA in einem Menue (Stil auch per Mausrad ueber dem Feld)
+    juce::PopupMenu menu;
+    juce::Component::SafePointer<AnalyzerComponent> safeThis (this);
+    auto& proc = audioProcessor;
+
+    // Auswahl als Liste mit Haken; Stil direkt im Menue, die anderen Optionen als Untermenue
+    auto fillChoices = [safeThis] (juce::PopupMenu& target, std::atomic<int>& option, const juce::StringArray& names)
+    {
+        for (int i = 0; i < names.size(); ++i)
+        {
+            std::atomic<int>* opt = &option;
+            target.addItem (names[i], true, option.load() == i, [safeThis, opt, i]
+            {
+                if (safeThis != nullptr)
+                    safeThis->setRtaOption (*opt, i);
+            });
+        }
+    };
+
+    auto addSubMenu = [&menu, &fillChoices] (const juce::String& title, std::atomic<int>& option,
+                                             const juce::StringArray& names)
+    {
+        juce::PopupMenu sub;
+        fillChoices (sub, option, names);
+        menu.addSubMenu (title + ": " + names[juce::jlimit (0, names.size() - 1, option.load())], sub);
+    };
+
+    juce::StringArray styles;
+
+    for (int i = 0; i < numRtaStyles; ++i)
+        styles.add (rtaStyleName (i));
+
+    menu.addSectionHeader ("Stil");
+    fillChoices (menu, proc.rtaStyle, styles);
+
+    menu.addSectionHeader ("Einstellungen");
+    addSubMenu ("Geschwindigkeit", proc.rtaSpeed, { "Schnell", "Mittel", "Langsam" });
+    addSubMenu ("Neigung", proc.rtaTilt, { "0 dB/Okt.", "3 dB/Okt.", "4.5 dB/Okt.", "6 dB/Okt." });
+    addSubMenu (juce::String::fromUTF8 ("Gl\xc3\xa4" "ttung"), proc.rtaSmoothing,
+                { "Aus", "1/12 Oktave", "1/6 Oktave", "1/3 Oktave" });
+    addSubMenu ("Bereich", proc.rtaRange, { "60 dB", "90 dB", "120 dB" });
+
+    menu.addSeparator();
+    menu.addItem ("Peak-Hold", true, proc.rtaPeakHold.load(), [safeThis]
+    {
+        if (safeThis != nullptr)
+            safeThis->toggleTrack (legendPeak);
+    });
+
+    menu.showMenuAsync (juce::PopupMenu::Options().withTargetComponent (this)
+                                                  .withTargetScreenArea (localAreaToGlobal (legendBounds (legendStyle).toNearestInt())));
 }
 
 void AnalyzerComponent::showContextMenu (const juce::MouseEvent& e, int band)
