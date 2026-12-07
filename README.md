@@ -69,6 +69,18 @@ gebaut mit JUCE 8.
   Spectral deshalb ungenauer (ein lauter Ton wird etwa 10 statt 12 dB abgesenkt, sehr nahe
   Nachbartöne werden etwas mitgeregelt)
 - Analyzer mit Pre/Post-Anzeige (Klick auf die Legende), Log/Lin-Frequenzachse
+- **RTA-Stile**: Unten rechts im Analyzer steht das Feld „RTA“ mit dem Namen des Stils. Mausrad über
+  dem Feld schaltet durch die Stile, ein Klick öffnet das Menü mit allen Optionen. Stile: **Standard**
+  (Linie + leichte Fläche, wie bisher), **Linie** (nur Kontur mit Leuchten), **Fläche** (kräftige Fläche
+  mit Verlauf), **Farbverlauf** (Farbe nach Pegel, laut = gelb), **Terz-Balken** (31 Balken in
+  Terzbändern wie ein Hardware-RTA, rosa Rauschen erscheint flach), **LED** (Segment-Balken in
+  1/6 Oktave, grün/gelb/rot) und **Spektrogramm** (Verlauf der letzten Sekunden als Farbbild, neueste
+  Zeile oben). Im Menü außerdem: **Geschwindigkeit** (Schnell/Mittel/Langsam), **Neigung** (0/3/4.5/6 dB
+  pro Oktave um 1 kHz, damit ein Mix waagerecht aussieht), **Glättung** (Aus, 1/12, 1/6, 1/3 Oktave),
+  **Bereich** (60/90/120 dB) und **Peak-Hold** (auch per Knopf „Peak“ neben dem Feld: hält die
+  Spitzen und lässt sie langsam fallen). Alles wird mit dem Projekt gespeichert.
+
+  ![RTA-Stile](docs/screenshot_rta_stile.png)
 - **Zoom im Analyzer**: Knopf „Zoom“ unten links im Analyzer schaltet ihn ein/aus. Ist er an,
   zoomt das Mausrad (über einer freien Stelle) in die Frequenzachse, Ziehen verschiebt den
   Ausschnitt, „1:1“ zeigt wieder alles. Ausschalten zeigt den ganzen Bereich, der Ausschnitt
