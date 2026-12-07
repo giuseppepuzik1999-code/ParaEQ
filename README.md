@@ -10,7 +10,14 @@ gebaut mit JUCE 8.
 > die alte `ParaEQ.vst3` in `C:\Program Files\Common Files\VST3` löschen (macht `Bauen.bat` automatisch)
 > und in FL Studio einmal neu scannen (Abschnitt 5). Das Repo und der Ordner `C:\Dev\ParaEQ` heißen weiter ParaEQ.
 
-**Was er kann (Version 0.15.0):**
+**Was er kann (Version 0.16.0):**
+
+> **Neu in 0.16.0:** Das Plugin heißt jetzt **EQT** (statt ParaEQ). Neu sind eine **Makro-Leiste**
+> ganz unten (4 Makros, per Drag & Drop auf Regler ziehen, Tiefe per Rechtsklick) und **wählbare
+> RTA-Stile** im Analyzer (Feld „RTA …“ unten rechts: Linie, Fläche, Farbverlauf, Terz-Balken, LED,
+> Spektrogramm, dazu Neigung, Glättung, Bereich und Peak-Hold). Das Fenster ist etwas höher.
+> **Wichtig nach dem Bauen:** die alte `ParaEQ.vst3` in `C:\Program Files\Common Files\VST3` löschen
+> (macht `Bauen.bat` automatisch) und in FL Studio einmal **neu scannen**. Alte Projekte laden weiter.
 
 > **Neu in 0.15.0 (Klang-Update):** Filter klingen jetzt wie ihr analoges Vorbild, auch in den Höhen,
 > Drehen/Automation/LFO knacken nicht mehr, Low Cut und High Cut sind beim Einfügen aus.

@@ -38,7 +38,7 @@ public:
     // Laufende Nummer (1, 2, 3 ...) fuer Instanzen ohne Namen
     int getNumberOf (const EQAudioProcessor&) const;
 
-    // Name fuer Menue und Fenster: eigener Name > Spurname aus der DAW > "ParaEQ <Nummer>"
+    // Name fuer Menue und Fenster: eigener Name > Spurname aus der DAW > "EQT <Nummer>"
     juce::String getDisplayName (const EQAudioProcessor&) const;
 
     // Eigener Name (vom Benutzer vergeben, wird im Projekt gespeichert). Leer = keiner.

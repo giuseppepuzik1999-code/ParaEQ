@@ -184,7 +184,7 @@ private:
     juce::SharedResourcePointer<ParaLookAndFeel> lookAndFeel;
     const bool lookAndFeelInstalled = installLookAndFeel();
     bool installLookAndFeel();
-    static int openEditors;   // offene ParaEQ-Fenster (alle Instanzen teilen das Aussehen)
+    static int openEditors;   // offene EQT-Fenster (alle Instanzen teilen das Aussehen)
 
     EQAudioProcessor& audioProcessor;          // die eigene Instanz (Fenstergroesse usw.)
     EQAudioProcessor* viewed = nullptr;        // die gerade angezeigte Instanz
