@@ -18,7 +18,8 @@ LfoPanel::LfoPanel (EQAudioProcessor& p) : processor (p)
 
     addAndMakeVisible (wave);
 
-    dragHandle.setTooltip ("Auf einen Regler ziehen (Freq, Gain, Q, Thresh, Range), um ihn mit diesem LFO zu bewegen");
+    dragHandle.setTooltip ("Auf einen Regler ziehen (Freq, Gain, Q, Thresh, Range oder Rate/Amount/Phase eines anderen LFOs), "
+                           "um ihn mit diesem LFO zu bewegen. Beim Ziehen ueber einen Reiter fahren zeigt den anderen LFO.");
     addAndMakeVisible (dragHandle);
 
     shapeBox.addItemList (lfoShapeNames(), 1);
@@ -67,6 +68,12 @@ LfoPanel::LfoPanel (EQAudioProcessor& p) : processor (p)
     amount.getProperties().set ("bipolar", true);
     enableWheelSelection (shapeBox);
     phaseLabel.setJustificationType (juce::Justification::centredLeft);
+
+    // Ringe ueber den Reglern, Rechtsklick-Menue fuer die Modulation der LFO-Regler
+    addAndMakeVisible (rings);
+
+    for (auto* s : { &rate, &division, &amount, &phase })
+        s->addMouseListener (this, true);
 
     showLfo (juce::jlimit (0, numLfos - 1, processor.editorLfo.load()));
     startTimerHz (30);
@@ -158,6 +165,46 @@ void LfoPanel::timerCallback()
                                     processor.isLfoUsed (l) ? lfoColour (l) : juce::Colours::white.withAlpha (0.7f));
 
     wave.repaint();
+    rings.repaint();
+}
+
+juce::Slider* LfoPanel::getTargetSlider (int target)
+{
+    switch (target)
+    {
+        case lfoModRate:   return rate.isVisible() ? &rate : &division;
+        case lfoModAmount: return &amount;
+        case lfoModPhase:  return &phase;
+        default:           return nullptr;
+    }
+}
+
+int LfoPanel::tabAt (juce::Point<int> pos) const
+{
+    for (int l = 0; l < numLfos; ++l)
+        if (tabs[(size_t) l].getBounds().contains (pos))
+            return l;
+
+    return -1;
+}
+
+void LfoPanel::mouseDown (const juce::MouseEvent& e)
+{
+    // Rechtsklick auf einen LFO-Regler, der moduliert wird: Menue (entfernen, umstellen, Tiefe)
+    if (! e.mods.isPopupMenu() || onModMenu == nullptr)
+        return;
+
+    for (int t = 0; t < numLfoModTargets; ++t)
+    {
+        auto* s = getTargetSlider (t);
+
+        if (s != nullptr && (e.eventComponent == s || s->isParentOf (e.eventComponent))
+            && processor.getLfoTargetMod (current, t).source >= 0)
+        {
+            onModMenu (t, *s);
+            return;
+        }
+    }
 }
 
 void LfoPanel::paint (juce::Graphics& g)
@@ -208,6 +255,9 @@ void LfoPanel::resized()
     auto phaseRow = area.removeFromTop (22);
     phaseLabel.setBounds (phaseRow.removeFromLeft (52));
     phase.setBounds (phaseRow);
+
+    rings.setBounds (getLocalBounds());
+    rings.toFront (false);
 }
 
 void LfoPanel::WaveDisplay::paint (juce::Graphics& g)
@@ -221,7 +271,7 @@ void LfoPanel::WaveDisplay::paint (juce::Graphics& g)
     const auto colour = lfoColour (lfo);
     const auto& apvts = owner.processor.apvts;
     const int shape = juce::roundToInt (apvts.getRawParameterValue (lfoParamId (lfo, "shape"))->load());
-    const double offset = apvts.getRawParameterValue (lfoParamId (lfo, "phase"))->load() / 360.0;
+    const double offset = owner.processor.getLfoOffsetNow (lfo);   // inkl. Modulation der Phase
 
     // Mittellinie
     g.setColour (juce::Colours::white.withAlpha (0.12f));
@@ -294,16 +344,19 @@ void LfoPanel::DragHandle::mouseDrag (const juce::MouseEvent& e)
     if (! dragging && e.getDistanceFromDragStart() < 3)
         return;
 
+    if (! dragging)
+        source = owner.current;
+
     dragging = true;
 
     if (owner.onModDrag)
-        owner.onModDrag (owner.current, e, false);
+        owner.onModDrag (source, e, false);
 }
 
 void LfoPanel::DragHandle::mouseUp (const juce::MouseEvent& e)
 {
     if (dragging && owner.onModDrag)
-        owner.onModDrag (owner.current, e, true);
+        owner.onModDrag (source, e, true);
 
     dragging = false;
     repaint();
@@ -318,7 +371,7 @@ ModRingOverlay::ModRingOverlay (EQAudioProcessor& p, int stageIndex, int slotInd
 
 void ModRingOverlay::refresh()
 {
-    const bool active = processor.getBandMod (stage, slot).isActive();
+    const bool active = processor.getBandModRaw (stage, slot).isActive();
 
     if (active || wasActive)
         repaint();
@@ -328,7 +381,7 @@ void ModRingOverlay::refresh()
 
 void ModRingOverlay::paint (juce::Graphics& g)
 {
-    const auto mod = processor.getBandMod (stage, slot);
+    const auto mod = processor.getBandModRaw (stage, slot);
 
     if (! mod.isActive())
         return;
@@ -342,47 +395,95 @@ void ModRingOverlay::paint (juce::Graphics& g)
 
         const int source = mod.lfo[(size_t) t];
         const auto colour = modSourceColour (source);
-        const float lfo = processor.getModSourceValue (source);
+        const float lfo = processor.getModSourceOutput (source);
 
-        // LFO: Bereich um den Grundwert (+-Tiefe). Makro: vom Grundwert bis Grundwert + Tiefe.
-        const float depth = mod.depth[(size_t) t];
-        const float base = (float) s->valueToProportionOfLength (s->getValue());
+        // LFO: Bereich um den Grundwert (+-Tiefe * Amount). Makro: vom Grundwert bis Grundwert + Tiefe.
         const bool macro = isMacroSource (source);
+        const float depth = mod.depth[(size_t) t] * (macro ? 1.0f : std::abs (processor.getLfoAmountNow (source)));
+        const float base = (float) s->valueToProportionOfLength (s->getValue());
         const float lo  = juce::jlimit (0.0f, 1.0f, macro ? juce::jmin (base, base + depth) : base - std::abs (depth));
         const float hi  = juce::jlimit (0.0f, 1.0f, macro ? juce::jmax (base, base + depth) : base + std::abs (depth));
-        const float now = juce::jlimit (0.0f, 1.0f, base + depth * lfo);
-        const auto offset = s->getPosition() - getPosition();
+        const float now = juce::jlimit (0.0f, 1.0f, base + mod.depth[(size_t) t] * lfo);
 
-        if (s->isRotary())
-        {
-            // Gleiche Geometrie wie der Drehregler (LookAndFeel_V4), Ring etwas ausserhalb
-            const auto layout = s->getLookAndFeel().getSliderLayout (*s);
-            const auto knob = Theme::knobGeometry (layout.sliderBounds.toFloat().translated ((float) offset.x, (float) offset.y));
-            const float ringRadius = knob.modRadius;
-            const auto centre = knob.centre;
-            const auto rp = s->getRotaryParameters();
-            auto angle = [&rp] (float prop) { return rp.startAngleRadians + prop * (rp.endAngleRadians - rp.startAngleRadians); };
+        paintModRing (g, *s, s->getPosition() - getPosition(), colour, lo, hi, now);
+    }
+}
 
-            juce::Path arc;
-            arc.addCentredArc (centre.x, centre.y, ringRadius, ringRadius, 0.0f, angle (lo), angle (hi), true);
-            g.setColour (colour.withAlpha (0.55f));
-            g.strokePath (arc, juce::PathStrokeType (2.5f, juce::PathStrokeType::curved, juce::PathStrokeType::rounded));
+void paintModRing (juce::Graphics& g, juce::Slider& s, juce::Point<int> offset, juce::Colour colour,
+                   float lo, float hi, float now)
+{
+    if (s.isRotary())
+    {
+        // Gleiche Geometrie wie der Drehregler (LookAndFeel_V4), Ring etwas ausserhalb
+        const auto layout = s.getLookAndFeel().getSliderLayout (s);
+        const auto knob = Theme::knobGeometry (layout.sliderBounds.toFloat().translated ((float) offset.x, (float) offset.y));
+        const float ringRadius = knob.modRadius;
+        const auto centre = knob.centre;
+        const auto rp = s.getRotaryParameters();
+        auto angle = [&rp] (float prop) { return rp.startAngleRadians + prop * (rp.endAngleRadians - rp.startAngleRadians); };
 
-            const auto dot = centre.getPointOnCircumference (ringRadius, angle (now));
-            g.setColour (colour);
-            g.fillEllipse (dot.x - 3.0f, dot.y - 3.0f, 6.0f, 6.0f);
-        }
-        else
-        {
-            // Fader: senkrechter Balken rechts neben der Schiene
-            auto yOf = [s, offset] (float prop) { return (float) s->getPositionOfValue (s->proportionOfLengthToValue (prop)) + (float) offset.y; };
-            const float x = (float) offset.x + (float) s->getWidth() * 0.5f + 9.0f;
-            const float y0 = yOf (hi), y1 = yOf (lo);
+        juce::Path arc;
+        arc.addCentredArc (centre.x, centre.y, ringRadius, ringRadius, 0.0f, angle (lo), angle (hi), true);
+        g.setColour (colour.withAlpha (0.55f));
+        g.strokePath (arc, juce::PathStrokeType (2.5f, juce::PathStrokeType::curved, juce::PathStrokeType::rounded));
 
-            g.setColour (colour.withAlpha (0.55f));
-            g.fillRoundedRectangle (x - 1.5f, juce::jmin (y0, y1), 3.0f, std::abs (y1 - y0), 1.5f);
-            g.setColour (colour);
-            g.fillEllipse (x - 3.0f, yOf (now) - 3.0f, 6.0f, 6.0f);
-        }
+        const auto dot = centre.getPointOnCircumference (ringRadius, angle (now));
+        g.setColour (colour);
+        g.fillEllipse (dot.x - 3.0f, dot.y - 3.0f, 6.0f, 6.0f);
+    }
+    else if (s.isHorizontal())
+    {
+        // Waagerechter Regler (Phase): Balken unter der Schiene
+        auto xOf = [&s, offset] (float prop) { return (float) s.getPositionOfValue (s.proportionOfLengthToValue (prop)) + (float) offset.x; };
+        const float y = (float) offset.y + (float) s.getHeight() * 0.5f + 7.0f;
+        const float x0 = xOf (lo), x1 = xOf (hi);
+
+        g.setColour (colour.withAlpha (0.55f));
+        g.fillRoundedRectangle (juce::jmin (x0, x1), y - 1.5f, juce::jmax (3.0f, std::abs (x1 - x0)), 3.0f, 1.5f);
+        g.setColour (colour);
+        g.fillEllipse (xOf (now) - 3.0f, y - 3.0f, 6.0f, 6.0f);
+    }
+    else
+    {
+        // Fader: senkrechter Balken rechts neben der Schiene
+        auto yOf = [&s, offset] (float prop) { return (float) s.getPositionOfValue (s.proportionOfLengthToValue (prop)) + (float) offset.y; };
+        const float x = (float) offset.x + (float) s.getWidth() * 0.5f + 9.0f;
+        const float y0 = yOf (hi), y1 = yOf (lo);
+
+        g.setColour (colour.withAlpha (0.55f));
+        g.fillRoundedRectangle (x - 1.5f, juce::jmin (y0, y1), 3.0f, std::abs (y1 - y0), 1.5f);
+        g.setColour (colour);
+        g.fillEllipse (x - 3.0f, yOf (now) - 3.0f, 6.0f, 6.0f);
+    }
+}
+
+//==============================================================================
+void LfoPanel::RingOverlay::paint (juce::Graphics& g)
+{
+    const int lfo = owner.current;
+
+    for (int t = 0; t < numLfoModTargets; ++t)
+    {
+        const auto mod = owner.processor.getLfoTargetMod (lfo, t);
+        auto* s = owner.getTargetSlider (t);
+
+        if (s == nullptr || ! s->isVisible() || ! mod.modulates())
+            continue;
+
+        const int source = mod.source;
+        const bool macro = isMacroSource (source);
+        const auto colour = modSourceColour (source);
+        const float value = owner.processor.getModSourceOutput (source);
+        const float depth = mod.depth * (macro ? 1.0f : std::abs (owner.processor.getLfoAmountNow (source)));
+        const float base = (float) s->valueToProportionOfLength (s->getValue());
+        const bool wraps = (t == lfoModPhase);
+        auto clampOrWrap = [wraps] (float v) { return wraps ? v - std::floor (v) : juce::jlimit (0.0f, 1.0f, v); };
+
+        const float lo  = juce::jlimit (0.0f, 1.0f, macro ? juce::jmin (base, base + depth) : base - std::abs (depth));
+        const float hi  = juce::jlimit (0.0f, 1.0f, macro ? juce::jmax (base, base + depth) : base + std::abs (depth));
+        const float now = clampOrWrap (base + mod.depth * value);
+
+        paintModRing (g, *s, s->getPosition(), colour, wraps && std::abs (depth) >= 0.5f ? 0.0f : lo,
+                      wraps && std::abs (depth) >= 0.5f ? 1.0f : hi, now);
     }
 }

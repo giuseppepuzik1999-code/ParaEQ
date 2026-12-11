@@ -79,6 +79,12 @@ int MacroPanel::countTargets (int macro) const
         }
     }
 
+    // Regler der LFOs (Rate, Amount, Phase)
+    for (int l = 0; l < numLfos; ++l)
+        for (int t = 0; t < numLfoModTargets; ++t)
+            if (const auto m = processor.getLfoTargetMod (l, t); m.source == source && m.modulates())
+                ++count;
+
     return count;
 }
 

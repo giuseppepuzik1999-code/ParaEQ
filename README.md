@@ -169,6 +169,18 @@ gebaut mit JUCE 8.
 
   ![LFO per Drag & Drop](docs/screenshot_lfo_dragdrop.png)
 
+  **Die LFO-Regler sind selbst modulierbar**: **Rate** (im Sync-Modus der Notenwert, springt
+  dann in Notenwert-Stufen), **Amount** und **Phase** eines LFOs lassen sich genauso per
+  Drag & Drop von einem *anderen* LFO oder einem Makro bewegen. So geht's: den Griff eines LFOs
+  (oder Makros) ziehen und dabei über den Reiter des Ziel-LFOs („1 2 3 4“) fahren – das LFO-Feld
+  schaltet dann auf diesen LFO um –, und auf Rate, Amount oder Phase loslassen. Ein LFO kann
+  sich nicht selbst modulieren (seine eigenen Regler leuchten beim Ziehen nicht auf). Ringe,
+  Rechtsklick-Menü (entfernen, umstellen, bei Makros die Tiefe) und Speichern funktionieren wie
+  bei den Band-Reglern. Ein synchronisierter LFO, dessen Notenwert moduliert wird, läuft frei
+  (nicht mehr fest im Taktraster), damit seine Phase nicht springt.
+
+  ![LFO-Regler moduliert](docs/screenshot_lfo_modulierbar.png)
+
 - **Makros**: 4 Makro-Regler pro Instanz in der Leiste ganz unten (0–100 %). Wie beim LFO den
   Griff („M1“ … „M4“) auf einen Regler ziehen – Freq, Gain, Q, Thresh, Range, in jedem Band und
   jedem EQ. Ein Makro kann beliebig viele Regler gleichzeitig steuern (die Zahl „… Regler“

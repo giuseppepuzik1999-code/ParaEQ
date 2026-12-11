@@ -298,6 +298,61 @@ inline juce::String modSourceShortName (int source)
     return isMacroSource (source) ? "M" + juce::String (source - numLfos + 1) : juce::String (source + 1);
 }
 
+// Modulationsziele eines LFOs selbst (seit v0.17): Rate (im Sync-Modus der Notenwert), Amount und
+// Phase lassen sich wie die Band-Regler per Drag & Drop von einem anderen LFO oder einem Makro
+// bewegen. Ein LFO kann sich nicht selbst modulieren.
+// Parameter-IDs: lfo1_mod_rate (Tiefe -100..+100 % des Reglerwegs), lfo1_mod_rate_src (Aus, LFO 1..4,
+// Makro 1..4), ebenso _amount und _phase.
+enum LfoModTarget
+{
+    lfoModRate = 0,
+    lfoModAmount,
+    lfoModPhase,
+    numLfoModTargets
+};
+
+inline const char* lfoModTargetSuffix (int target)
+{
+    static const char* suffixes[] { "rate", "amount", "phase" };
+    return suffixes[juce::jlimit (0, numLfoModTargets - 1, target)];
+}
+
+inline juce::String lfoModTargetName (int target)
+{
+    static const char* names[] { "Rate", "Amount", "Phase" };
+    return names[juce::jlimit (0, numLfoModTargets - 1, target)];
+}
+
+inline juce::String lfoModDepthId (int lfo, int target)   { return lfoParamId (lfo, juce::String ("mod_") + lfoModTargetSuffix (target)); }
+inline juce::String lfoModSourceId (int lfo, int target)  { return lfoModDepthId (lfo, target) + "_src"; }
+
+// Bereich des Rate-Reglers (Hz, Mitte 1 Hz). Die Modulation arbeitet auf dem Reglerweg (0..1).
+const juce::NormalisableRange<float>& lfoRateRange();
+
+// Modulation eines LFO-Reglers: Quelle (-1 = keine) und Tiefe (-1..+1 = +-100 % Reglerweg)
+struct LfoTargetMod
+{
+    int source = -1;
+    float depth = 0.0f;
+
+    bool modulates() const { return source >= 0 && std::abs (depth) > 0.0005f; }
+};
+
+// Wirksamer Reglerweg (0..1) eines LFO-Ziels: base = Grundwert auf dem Reglerweg, value = Wert der
+// Quelle (LFO mit Amount -1..+1, Makro 0..1). Phase laeuft im Kreis, die anderen werden begrenzt.
+inline float applyLfoTargetMod (int target, float base, const LfoTargetMod& m, float value)
+{
+    if (! m.modulates())
+        return base;
+
+    const float v = base + m.depth * value;
+
+    if (target == lfoModPhase)
+        return v - std::floor (v);
+
+    return juce::jlimit (0.0f, 1.0f, v);
+}
+
 // Wert einer Wellenform (-1 .. +1). cycles = Position in Perioden (ganzzahliger Teil = Nummer
 // der Periode, wichtig fuer die Zufallsformen), seed unterscheidet die LFOs.
 float lfoShapeValue (int shape, double cycles, int seed);
@@ -681,6 +736,31 @@ public:
     // Momentaner Wert einer Modulationsquelle: LFO -1..+1, Makro 0..1 (geglaettet, so wie er wirkt)
     float getModSourceValue (int source) const;
 
+    // Ausgang einer Quelle, so wie er auf die Ziele wirkt: LFO = Wert * momentaner Amount (inkl.
+    // Modulation des Amounts), Makro = Wert 0..1
+    float getModSourceOutput (int source) const;
+
+    // Momentaner Amount eines LFOs (-1..+1, inkl. Modulation)
+    float getLfoAmountNow (int lfo) const;
+
+    // Momentane Phasenverschiebung eines LFOs in Perioden (0..1, inkl. Modulation), fuer die Anzeige
+    float getLfoOffsetNow (int lfo) const;
+
+    // Modulation eines Bands ohne den Amount der LFOs (Tiefe pro Regler wie eingestellt).
+    // Der Amount steckt dann in getModSourceOutput (er kann selbst moduliert sein).
+    BandMod getBandModRaw (int stage, int slot) const;
+
+    //--------------------------------------------------------------------------
+    // Modulation der LFO-Regler (Rate/Notenwert, Amount, Phase) durch andere LFOs oder Makros
+    LfoTargetMod getLfoTargetMod (int lfo, int target) const;
+    void assignLfoTargetMod (int lfo, int target, int source);   // source == lfo wird ignoriert
+    void removeLfoTargetMod (int lfo, int target);
+    void setLfoTargetModDepth (int lfo, int target, float percent);
+    float getLfoTargetModDepth (int lfo, int target) const;       // Prozent
+
+    // Kann die Quelle dieses LFO-Ziel modulieren? (nicht der LFO selbst)
+    static bool canModulateLfo (int source, int lfo) { return juce::isPositiveAndBelow (source, numModSources) && source != lfo; }
+
     // Wird die Quelle (LFO oder Makro) von irgendeinem Regler benutzt?
     bool isModSourceUsed (int source) const;
 
@@ -784,6 +864,7 @@ private:
         std::atomic<float>* div   = nullptr;
         std::atomic<float>* phase = nullptr;
         std::atomic<float>* amount = nullptr;
+        std::array<std::atomic<float>*, numLfoModTargets> modDepth {}, modSource {};
     };
 
     // Sidechain im Spectral-Modus: Quell-Signal wird in Abschnitten dieser Laenge uebergeben
@@ -898,7 +979,8 @@ private:
     void readSpectralKeys (Stage&, int numSamples);
     void fillSpectralKeys (Stage&, int numSamples, int offset, int num, std::array<const float*, numSlots>& keys);
     void moveSidechainLink (int fromStage, int toStage);   // to = Kopie von from (from bleibt)
-    BandMod readBandMod (const Stage&, int slot) const;
+    BandMod readBandMod (const Stage&, int slot, bool withAmount = true) const;
+    LfoTargetMod readLfoTargetMod (int lfo, int target) const;
     void updateLfos (int numSamples, bool snap);
     void updateModulation (Stage&, int chunk, std::array<bool, numSlots>& changed);
     int numGridChunks (int numSamples) const;
@@ -914,6 +996,9 @@ private:
     std::array<std::atomic<float>, numModSources> lfoValueDisplay {};
     std::array<std::atomic<float>, numLfos> lfoPhaseDisplay {};
     std::array<std::atomic<double>, numLfos> lfoCycleDisplay {};
+    std::array<std::atomic<float>, numLfos> lfoAmountDisplay {};   // momentaner Amount (-1..+1)
+    std::array<std::atomic<float>, numLfos> lfoOffsetDisplay {};   // momentane Phase (Perioden)
+    std::array<float, numLfos> lfoAmountSmoothed {};               // geglaetteter Amount-Regler (-1..+1)
 
     // Sidechain-Verbindungen dieser Instanz als Ziel (nur Message-Thread, geschuetzt durch linkLock)
     mutable juce::CriticalSection linkLock;

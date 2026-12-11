@@ -844,6 +844,236 @@ public:
             expect (finite);
         }
 
+        beginTest ("LFO-Regler modulierbar: Makro auf Rate, Notenwert, Phase und Amount");
+        {
+            auto procOwner = std::make_unique<EQAudioProcessor>();   // auf dem Heap (Stack unter Windows nur 1 MB)
+            auto& proc = *procOwner;
+
+            // Ohne Modulation: 1 Hz -> eine Periode pro Sekunde
+            setParam (proc, lfoParamId (0, "rate"), 1.0f);
+            runSine (proc, 1000.0f, 0.1);
+            double c0 = proc.getLfoCycles (0);
+            runSine (proc, 1000.0f, 1.0);
+            expectWithinAbsoluteError (proc.getLfoCycles (0) - c0, 1.0, 0.02);
+
+            // Makro 1 auf Rate von LFO 1, Tiefe +25 % Reglerweg, Makro auf 100 %
+            proc.assignLfoTargetMod (0, lfoModRate, macroSource (0));
+            proc.setLfoTargetModDepth (0, lfoModRate, 25.0f);
+            expectEquals (proc.getLfoTargetMod (0, lfoModRate).source, macroSource (0));
+            expect (proc.isModSourceUsed (macroSource (0)));
+            setParam (proc, macroParamId (0), 100.0f);
+
+            const float fastRate = lfoRateRange().convertFrom0to1 (lfoRateRange().convertTo0to1 (1.0f) + 0.25f);
+            runSine (proc, 1000.0f, 0.1);
+            c0 = proc.getLfoCycles (0);
+            runSine (proc, 1000.0f, 1.0);
+            expectWithinAbsoluteError (proc.getLfoCycles (0) - c0, (double) fastRate, 0.05 * fastRate);
+            expectEquals (proc.apvts.getRawParameterValue (lfoParamId (0, "rate"))->load(), 1.0f);   // Regler unveraendert
+
+            // Sync: Notenwert springt in Stufen (1/4 -> 1/8 bei 120 BPM: 4 statt 2 Perioden pro Sekunde)
+            setParam (proc, lfoParamId (0, "sync"), 1.0f);
+            setParam (proc, lfoParamId (0, "div"), (float) defaultLfoDivision);
+            proc.setLfoTargetModDepth (0, lfoModRate, 100.0f * 2.0f / (float) (numLfoDivisions - 1));
+            runSine (proc, 1000.0f, 0.1);
+            c0 = proc.getLfoCycles (0);
+            runSine (proc, 1000.0f, 1.0);
+            expectWithinAbsoluteError (proc.getLfoCycles (0) - c0, 4.0, 0.05);
+            setParam (proc, lfoParamId (0, "sync"), 0.0f);
+
+            // Phase: Makro 2 verschiebt um 90 Grad
+            proc.assignLfoTargetMod (0, lfoModPhase, macroSource (1));
+            proc.setLfoTargetModDepth (0, lfoModPhase, 25.0f);
+            setParam (proc, macroParamId (1), 100.0f);
+            runSine (proc, 1000.0f, 0.1);
+            expectWithinAbsoluteError (proc.getLfoOffsetNow (0), 0.25f, 0.01f);
+
+            // Amount: LFO 1 auf Gain, Amount-Regler auf 0, Makro 3 holt ihn auf 100 % hoch
+            setParam (proc, paramId (1, "freq"), 1000.0f);
+            proc.removeLfoTargetMod (0, lfoModRate);
+            proc.removeLfoTargetMod (0, lfoModPhase);
+            expect (! proc.getLfoTargetMod (0, lfoModRate).modulates());
+            setParam (proc, lfoParamId (0, "rate"), 2.0f);
+            setParam (proc, lfoParamId (0, "amount"), 0.0f);
+            proc.assignLfo (0, 1, modGain, 0);
+            proc.setModDepth (0, 1, modGain, 25.0f);   // +-25 % von 36 dB = +-9 dB
+
+            auto y = runSine (proc, 1000.0f, 1.5);
+            auto spread = levelSpreadDb (y, 24000, 0.25f);
+            expectWithinAbsoluteError (spread.second, 0.0f, 0.3f);   // Amount 0: nichts
+            expectWithinAbsoluteError (spread.first, 0.0f, 0.3f);
+
+            proc.assignLfoTargetMod (0, lfoModAmount, macroSource (2));
+            proc.setLfoTargetModDepth (0, lfoModAmount, 50.0f);   // Reglerweg 0.5 -> 1.0 = +100 %
+            setParam (proc, macroParamId (2), 100.0f);
+            y = runSine (proc, 1000.0f, 1.5);
+            spread = levelSpreadDb (y, 24000, 0.25f);
+            expectWithinAbsoluteError (spread.second, 9.0f, 1.0f);
+            expectWithinAbsoluteError (spread.first, -9.0f, 1.0f);
+            expectWithinAbsoluteError (proc.getLfoAmountNow (0), 1.0f, 0.01f);
+
+            // Speichern/Laden nimmt die Modulation der LFO-Regler mit
+            juce::MemoryBlock state;
+            proc.getStateInformation (state);
+            auto otherOwner = std::make_unique<EQAudioProcessor>();
+            otherOwner->setStateInformation (state.getData(), (int) state.getSize());
+            expectEquals (otherOwner->getLfoTargetMod (0, lfoModAmount).source, macroSource (2));
+            expectWithinAbsoluteError (otherOwner->getLfoTargetMod (0, lfoModAmount).depth, 0.5f, 0.001f);
+        }
+
+        beginTest ("LFO-Regler: LFO moduliert LFO, keine Selbstmodulation, Kreise bleiben stabil");
+        {
+            auto procOwner = std::make_unique<EQAudioProcessor>();   // auf dem Heap (Stack unter Windows nur 1 MB)
+            auto& proc = *procOwner;
+
+            // Selbstmodulation wird ignoriert (per Zuweisung und auch direkt ueber den Parameter)
+            proc.assignLfoTargetMod (1, lfoModRate, 1);
+            expectEquals (proc.getLfoTargetMod (1, lfoModRate).source, -1);
+            setParam (proc, lfoModSourceId (1, lfoModRate), 2.0f);   // "LFO 2" auf LFO 2
+            setParam (proc, lfoModDepthId (1, lfoModRate), 50.0f);
+            expectEquals (proc.getLfoTargetMod (1, lfoModRate).source, -1);
+            expect (! EQAudioProcessor::canModulateLfo (1, 1) && EQAudioProcessor::canModulateLfo (0, 1)
+                    && EQAudioProcessor::canModulateLfo (macroSource (0), 1));
+
+            // LFO 1 -> Rate von LFO 2 und LFO 2 -> Rate von LFO 1 (Kreis), dazu Phase und Amount
+            proc.assignLfoTargetMod (1, lfoModRate, 0);
+            proc.assignLfoTargetMod (0, lfoModRate, 1);
+            proc.assignLfoTargetMod (0, lfoModAmount, 1);
+            proc.assignLfoTargetMod (1, lfoModPhase, 0);
+            expectWithinAbsoluteError (proc.getLfoTargetMod (1, lfoModRate).depth, 0.5f, 0.001f);   // Standardtiefe
+            expect (proc.isLfoUsed (0) && proc.isLfoUsed (1));
+
+            setParam (proc, lfoParamId (0, "rate"), 5.0f);
+            setParam (proc, lfoParamId (1, "rate"), 0.5f);
+            setParam (proc, paramId (1, "freq"), 1000.0f);
+            proc.assignLfo (0, 1, modGain, 0);
+
+            const auto y = runSine (proc, 1000.0f, 2.0, 0.25f, 48000.0, 333);
+            bool finite = true;
+            for (auto v : y)
+                finite = finite && std::isfinite (v) && std::abs (v) < 4.0f;
+            expect (finite);
+            expect (std::isfinite (proc.getLfoCycles (0)) && std::isfinite (proc.getLfoCycles (1)));
+
+            // Die Rate von LFO 2 schwankt durch LFO 1: in 2 s mehr bzw. weniger als 1 Periode
+            const double c0 = proc.getLfoCycles (1);
+            runSine (proc, 1000.0f, 2.0);
+            const double cycles = proc.getLfoCycles (1) - c0;
+            expect (cycles > 0.05 && cycles < 30.0);
+
+            proc.removeLfoTargetMod (1, lfoModRate);
+            expectEquals (proc.getLfoTargetMod (1, lfoModRate).source, -1);
+        }
+
+        beginTest ("LFO-Regler per Drag & Drop: Reiter schaltet um, Ziel Amount, nicht auf sich selbst");
+        {
+            auto procOwner = std::make_unique<EQAudioProcessor>();   // auf dem Heap (Stack unter Windows nur 1 MB)
+            auto& proc = *procOwner;
+            proc.setRateAndBufferSizeDetails (48000.0, 512);
+            proc.prepareToPlay (48000.0, 512);
+            proc.editorLfo.store (0);
+
+            std::unique_ptr<juce::AudioProcessorEditor> editor (proc.createEditorIfNeeded());
+            editor->setSize (editor->getWidth(), editor->getHeight());
+
+            std::vector<juce::Component*> found;
+            findComponents (*editor, [] (juce::Component& c) { return dynamic_cast<LfoPanel*> (&c) != nullptr; }, found);
+            expectEquals ((int) found.size(), 1);
+            auto& panel = *dynamic_cast<LfoPanel*> (found.front());
+
+            // Griff des LFOs: Komponente mit Hand-Cursor im LFO-Feld
+            auto findHandle = [&panel]() -> juce::Component*
+            {
+                for (auto* c : panel.getChildren())
+                    if (c->getMouseCursor() == juce::MouseCursor (juce::MouseCursor::DraggingHandCursor))
+                        return c;
+                return nullptr;
+            };
+
+            auto* handle = findHandle();
+            expect (handle != nullptr);
+
+            auto dragTo = [&] (juce::Point<int> panelPoint, bool release, juce::Point<float> start)
+            {
+                const auto p = handle->getLocalPoint (&panel, panelPoint).toFloat();
+                sendMouse (*handle, release ? MouseStep::up : MouseStep::drag, p, start);
+            };
+
+            if (handle != nullptr)
+            {
+                const auto start = handle->getLocalBounds().getCentre().toFloat();
+                sendMouse (*handle, MouseStep::down, start, start);
+
+                // LFO 1 ueber den Reiter von LFO 2 ziehen: das Feld zeigt LFO 2
+                dragTo (panel.getTabBounds (1).getCentre(), false, start);
+                expectEquals (panel.getShownLfo(), 1);
+
+                // ... und auf Amount von LFO 2 fallen lassen
+                const auto amountCentre = panel.getTargetSlider (lfoModAmount)->getBounds().getCentre();
+                dragTo (amountCentre, false, start);
+                dragTo (amountCentre, true, start);
+                expectEquals (proc.getLfoTargetMod (1, lfoModAmount).source, 0);
+
+                // Griff zeigt jetzt LFO 2: auf die eigenen Regler geht nicht
+                const auto rateCentre = panel.getTargetSlider (lfoModRate)->getBounds().getCentre();
+                const auto start2 = handle->getLocalBounds().getCentre().toFloat();
+                sendMouse (*handle, MouseStep::down, start2, start2);
+                dragTo (rateCentre, false, start2);
+                dragTo (rateCentre, true, start2);
+                expectEquals (proc.getLfoTargetMod (1, lfoModRate).source, -1);
+            }
+
+            // Optional Bilder fuer die Doku: EQT_SCREENSHOT_DIR=<Ordner>
+            if (const auto dir = juce::SystemStats::getEnvironmentVariable ("EQT_SCREENSHOT_DIR", {}); dir.isNotEmpty())
+            {
+                proc.assignLfoTargetMod (1, lfoModRate, macroSource (0));
+                proc.setLfoTargetModDepth (1, lfoModRate, 30.0f);
+                setParam (proc, macroParamId (0), 70.0f);
+                proc.assignLfoTargetMod (1, lfoModPhase, 2);
+                setParam (proc, lfoParamId (1, "rate"), 0.5f);
+                setParam (proc, lfoParamId (0, "rate"), 0.7f);
+                setParam (proc, lfoParamId (1, "amount"), 30.0f);
+                proc.assignLfo (0, 1, modGain, 1);
+                proc.assignLfo (0, 1, modFreq, 0);
+                runSine (proc, 1000.0f, 0.43);
+
+                auto save = [&] (const juce::String& name)
+                {
+                    const auto img = editor->createComponentSnapshot (editor->getLocalBounds(), true, 2.0f);
+                    juce::File file (juce::File (dir).getChildFile (name));
+                    file.deleteFile();
+                    juce::FileOutputStream out (file);
+                    juce::PNGImageFormat().writeImageToStream (img, out);
+                };
+
+                save ("lfo_regler_moduliert.png");
+
+                // Beim Ziehen von Makro 2 ueber LFO 3: Ziele leuchten
+                panel.showLfo (2);
+                found.clear();
+                findComponents (*editor, [] (juce::Component& c) { return dynamic_cast<MacroPanel*> (&c) != nullptr; }, found);
+
+                if (! found.empty())
+                {
+                    std::vector<juce::Component*> handles;
+                    findComponents (*found.front(), [] (juce::Component& c)
+                                    { return c.getMouseCursor() == juce::MouseCursor (juce::MouseCursor::DraggingHandCursor); }, handles);
+
+                    if (handles.size() >= 2)
+                    {
+                        auto& mh = *handles[1];
+                        const auto st = mh.getLocalBounds().getCentre().toFloat();
+                        const auto target = mh.getLocalPoint (&panel, panel.getTargetSlider (lfoModAmount)->getBounds().getCentre().translated (14, -12)).toFloat();
+                        sendMouse (mh, MouseStep::down, st, st);
+                        sendMouse (mh, MouseStep::drag, target, st);
+                        save ("lfo_regler_ziehen.png");
+                        sendMouse (mh, MouseStep::up, st, st);   // zurueck auf den Griff: keine Zuweisung
+                    }
+                }
+            }
+
+            proc.editorBeingDeleted (editor.get());
+        }
+
         beginTest ("LFO-Anzeige: Zufallsform passt auch nach vielen Perioden zur Position (Punkt auf der Linie)");
         {
             auto procOwner = std::make_unique<EQAudioProcessor>();   // auf dem Heap (Stack unter Windows nur 1 MB)
