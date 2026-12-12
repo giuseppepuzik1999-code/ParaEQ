@@ -190,6 +190,11 @@ gebaut mit JUCE 8.
   Makro bzw. einen LFO umstellen. **Doppelklick auf den Namen** = Makro umbenennen. Makros sind
   normale Parameter, lassen sich also in der DAW automatisieren; Namen und Zuweisungen werden
   mit dem Projekt gespeichert. Das Fenster ist dafür etwas höher (Grundgröße 1120 × 970).
+  **Amount pro Makro** (kleiner Regler „AMOUNT“ rechts in jeder Makro-Zelle, −100 … +100 %,
+  Standard +100 %, Doppelklick = 100 %): skaliert wie der Amount beim LFO die Wirkung des Makros
+  auf *allen* Zielen zugleich – 50 % = halber Weg, „Aus“ = Makro wirkt nicht, negativ =
+  Gegenrichtung. Die Tiefe pro Regler bleibt zusätzlich im Rechtsklick-Menü. Ältere Projekte
+  klingen gleich (Amount dort 100 %).
 
   ![Makros](docs/screenshot_makros.png)
 

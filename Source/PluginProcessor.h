@@ -270,6 +270,12 @@ inline juce::String macroParamId (int macro)
 }
 
 // Eigener Name eines Makros (vom Benutzer, leer = "Makro N"), gespeichert als Eigenschaft im Zustand
+// Amount eines Makros (seit v0.17): macro1_amount, ... (-100..+100 %, Standard 100 %)
+inline juce::String macroAmountParamId (int macro)
+{
+    return macroParamId (macro) + "_amount";
+}
+
 inline juce::Identifier macroNameProperty (int macro)
 {
     return juce::Identifier ("macroName" + juce::String (macro + 1));
@@ -339,7 +345,7 @@ struct LfoTargetMod
 };
 
 // Wirksamer Reglerweg (0..1) eines LFO-Ziels: base = Grundwert auf dem Reglerweg, value = Wert der
-// Quelle (LFO mit Amount -1..+1, Makro 0..1). Phase laeuft im Kreis, die anderen werden begrenzt.
+// Quelle (LFO bzw. Makro jeweils mal Amount, -1..+1). Phase laeuft im Kreis, die anderen werden begrenzt.
 inline float applyLfoTargetMod (int target, float base, const LfoTargetMod& m, float value)
 {
     if (! m.modulates())
@@ -737,11 +743,15 @@ public:
     float getModSourceValue (int source) const;
 
     // Ausgang einer Quelle, so wie er auf die Ziele wirkt: LFO = Wert * momentaner Amount (inkl.
-    // Modulation des Amounts), Makro = Wert 0..1
+    // Modulation des Amounts), Makro = Wert 0..1 * Makro-Amount
     float getModSourceOutput (int source) const;
 
     // Momentaner Amount eines LFOs (-1..+1, inkl. Modulation)
     float getLfoAmountNow (int lfo) const;
+    // Momentaner (geglaetteter) Amount eines Makros (-1..+1)
+    float getMacroAmountNow (int macro) const;
+    // Amount einer beliebigen Quelle (LFO oder Makro)
+    float getModSourceAmountNow (int source) const;
 
     // Momentane Phasenverschiebung eines LFOs in Perioden (0..1, inkl. Modulation), fuer die Anzeige
     float getLfoOffsetNow (int lfo) const;
@@ -990,6 +1000,9 @@ private:
     // lfoSmoothed, lfoSub und lfoValueDisplay gibt es pro Modulationsquelle (LFOs, dann Makros).
     std::array<LfoParams, numLfos> lfoParams;
     std::array<std::atomic<float>*, numMacros> macroParams {};
+    std::array<std::atomic<float>*, numMacros> macroAmountParams {};
+    std::array<float, numMacros> macroAmountSmoothed {};               // geglaetteter Makro-Amount (-1..+1)
+    std::array<std::atomic<float>, numMacros> macroAmountDisplay {};
     std::array<double, numLfos> lfoPhase {};
     std::array<float, numModSources> lfoSmoothed {};
     std::array<std::vector<float>, numModSources> lfoSub;

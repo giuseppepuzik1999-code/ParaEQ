@@ -580,7 +580,10 @@ EQAudioProcessor::EQAudioProcessor()
     for (int m = 0; m < numMacros; ++m)
     {
         macroParams[(size_t) m] = apvts.getRawParameterValue (macroParamId (m));
-        jassert (macroParams[(size_t) m] != nullptr);
+        macroAmountParams[(size_t) m] = apvts.getRawParameterValue (macroAmountParamId (m));
+        jassert (macroParams[(size_t) m] != nullptr && macroAmountParams[(size_t) m] != nullptr);
+        macroAmountSmoothed[(size_t) m] = macroAmountParams[(size_t) m]->load() * 0.01f;
+        macroAmountDisplay[(size_t) m].store (macroAmountSmoothed[(size_t) m]);
     }
 
     InstanceRegistry::get().add (*this);   // fuer das Instanzen-Menue
@@ -860,6 +863,24 @@ juce::AudioProcessorValueTreeState::ParameterLayout EQAudioProcessor::createLayo
                     ParameterID { lfoModSourceId (l, t), 1 }, name + " Quelle", sources, 0));
             }
         }
+    }
+
+    // Amount pro Makro (seit v0.17): Staerke des Makros auf allen Reglern, denen es zugewiesen ist
+    // (0 = aus, negativ = gegenlaeufig). Standard 100 %, damit aeltere Projekte gleich klingen.
+    for (int m = 0; m < numMacros; ++m)
+    {
+        layout.add (std::make_unique<AudioParameterFloat> (
+            ParameterID { macroAmountParamId (m), 1 }, defaultMacroName (m) + " Amount",
+            NormalisableRange<float> (-100.0f, 100.0f, 0.1f), 100.0f,
+            AudioParameterFloatAttributes()
+                .withLabel ("%")
+                .withStringFromValueFunction ([] (float v, int)
+                {
+                    if (std::abs (v) < 0.05f)
+                        return String ("Aus");
+
+                    return (v > 0.0f ? "+" : "") + String (roundToInt (v)) + " %";
+                })));
     }
 
     return layout;
@@ -1530,7 +1551,7 @@ BandMod EQAudioProcessor::readBandMod (const Stage& st, int slot, bool withAmoun
 
         m.lfo[(size_t) t] = lfo;
 
-        // LFO: Tiefe * Amount des LFOs, Makro: Tiefe direkt (der Makro-Regler ist selbst die Staerke)
+        // LFO: Tiefe * Amount des LFOs, Makro: Tiefe direkt (Makro-Amount steckt im Ausgang der Quelle)
         if (lfo < 0)
             m.depth[(size_t) t] = 0.0f;
         else if (isMacroSource (lfo) || ! withAmount)
@@ -1560,7 +1581,17 @@ float EQAudioProcessor::getModSourceValue (int source) const
 float EQAudioProcessor::getModSourceOutput (int source) const
 {
     const float v = getModSourceValue (source);
-    return isMacroSource (source) ? v : v * getLfoAmountNow (source);
+    return v * getModSourceAmountNow (source);
+}
+
+float EQAudioProcessor::getMacroAmountNow (int macro) const
+{
+    return macroAmountDisplay[(size_t) juce::jlimit (0, numMacros - 1, macro)].load (std::memory_order_relaxed);
+}
+
+float EQAudioProcessor::getModSourceAmountNow (int source) const
+{
+    return isMacroSource (source) ? getMacroAmountNow (source - numLfos) : getLfoAmountNow (source);
 }
 
 float EQAudioProcessor::getLfoAmountNow (int lfo) const
@@ -1833,11 +1864,16 @@ void EQAudioProcessor::updateLfos (int numSamples, bool snap)
     {
         const int src = macroSource (m);
         const float target = juce::jlimit (0.0f, 1.0f, macroParams[(size_t) m]->load (std::memory_order_relaxed) * 0.01f);
+        const float amountTarget = juce::jlimit (-1.0f, 1.0f, macroAmountParams[(size_t) m]->load (std::memory_order_relaxed) * 0.01f);
         auto& sub = lfoSub[(size_t) src];
         auto& value = lfoSmoothed[(size_t) src];
+        auto& amount = macroAmountSmoothed[(size_t) m];
 
         if (snap)
+        {
             value = target;
+            amount = amountTarget;
+        }
 
         for (int j = 0, c = 0; j < numChunks; ++j)
         {
@@ -1846,18 +1882,24 @@ void EQAudioProcessor::updateLfos (int numSamples, bool snap)
             if (phase == 0)
             {
                 value += (target - value) * valueSmooth;
+                amount += (amountTarget - amount) * valueSmooth;
 
                 if (std::abs (value - target) < 1.0e-5f)
                     value = target;
+
+                if (std::abs (amount - amountTarget) < 1.0e-5f)
+                    amount = amountTarget;
             }
 
+            // Ausgang = Makrowert * Amount (wie beim LFO steckt der Amount im Ausgang der Quelle)
             if (j < (int) sub.size())
-                sub[(size_t) j] = value;
+                sub[(size_t) j] = value * amount;
 
             c += juce::jmin (bs - phase, numSamples - c);
         }
 
         lfoValueDisplay[(size_t) src].store (value, std::memory_order_relaxed);
+        macroAmountDisplay[(size_t) m].store (amount, std::memory_order_relaxed);
     }
 
     // Einstellungen der LFOs fuer diesen Block
@@ -1901,7 +1943,7 @@ void EQAudioProcessor::updateLfos (int numSamples, bool snap)
             lfoAmountSmoothed[(size_t) l] = b.amountTarget;
     }
 
-    // Momentaner Ausgang jeder Quelle (LFO: Wert * Amount, Makro: Wert). Ein LFO, der einen anderen
+    // Momentaner Ausgang jeder Quelle (LFO und Makro: Wert * Amount). Ein LFO, der einen anderen
     // moduliert, liefert den Wert des aktuellen Abschnitts, wenn er schon gerechnet ist (kleinere
     // Nummer), sonst den des vorigen. So sind auch Kreise (LFO 1 -> LFO 2 -> LFO 1) eindeutig.
     std::array<float, numModSources> out {};
@@ -1919,7 +1961,7 @@ void EQAudioProcessor::updateLfos (int numSamples, bool snap)
         for (int m = 0; m < numMacros; ++m)
         {
             const auto& sub = lfoSub[(size_t) macroSource (m)];
-            out[(size_t) macroSource (m)] = sub.empty() ? lfoSmoothed[(size_t) macroSource (m)]
+            out[(size_t) macroSource (m)] = sub.empty() ? lfoSmoothed[(size_t) macroSource (m)] * macroAmountSmoothed[(size_t) m]
                                                         : sub[(size_t) juce::jmin (j, (int) sub.size() - 1)];
         }
 

@@ -17,6 +17,33 @@ MacroPanel::MacroPanel (EQAudioProcessor& p) : processor (p)
         c.knob.setDoubleClickReturnValue (true, 0.0);
         c.knob.onValueChange = [this, m] { updateValueText (m); };
 
+        // Amount: Staerke des Makros auf allen Zielen (wie der Amount des LFOs)
+        c.amount.setSliderStyle (juce::Slider::RotaryHorizontalVerticalDrag);
+        c.amount.setTextBoxStyle (juce::Slider::TextBoxBelow, false, 56, 14);
+        c.amount.setColour (juce::Slider::rotarySliderFillColourId, colour);
+        c.amount.getProperties().set ("bipolar", true);
+        c.amount.setTooltip ("Amount: wie stark dieses Makro alle Regler bewegt, denen es zugewiesen ist. "
+                             "0 = aus, negativ = gegenlaeufig. Doppelklick = 100 %");
+        addAndMakeVisible (c.amount);
+        c.amountAttachment = std::make_unique<juce::AudioProcessorValueTreeState::SliderAttachment> (processor.apvts, macroAmountParamId (m), c.amount);
+        c.amount.setDoubleClickReturnValue (true, 100.0);
+        c.amount.textFromValueFunction = [] (double v)
+        {
+            if (std::abs (v) < 0.05)
+                return juce::String ("Aus");
+
+            return (v > 0.0 ? "+" : "") + juce::String (juce::roundToInt (v)) + " %";
+        };
+        c.amount.updateText();
+
+        c.amountLabel.setText ("AMOUNT", juce::dontSendNotification);
+        c.amountLabel.setJustificationType (juce::Justification::centred);
+        c.amountLabel.setFont (juce::FontOptions (10.0f, juce::Font::bold));
+        c.amountLabel.setColour (juce::Label::textColourId, Theme::textDim);
+        c.amountLabel.setBorderSize ({ 0, 0, 0, 0 });
+        c.amountLabel.setInterceptsMouseClicks (false, false);
+        addAndMakeVisible (c.amountLabel);
+
         // Name: Doppelklick = umbenennen (leer = Standardname)
         c.name.setText (processor.getMacroName (m), juce::dontSendNotification);
         c.name.setFont (juce::FontOptions (13.5f, juce::Font::bold));
@@ -122,8 +149,8 @@ void MacroPanel::paint (juce::Graphics& g)
     g.drawText ("MAKROS", juce::Rectangle<int> (13, 7, 80, 14), juce::Justification::centredLeft);
 
     g.setFont (juce::FontOptions (11.0f));
-    g.drawFittedText ("Griff auf einen\nRegler ziehen", juce::Rectangle<int> (13, 26, 92, 40),
-                      juce::Justification::topLeft, 2);
+    g.drawFittedText ("Griff auf\neinen Regler\nziehen", juce::Rectangle<int> (13, 26, 70, 46),
+                      juce::Justification::topLeft, 3);
 
     for (int m = 0; m < numMacros; ++m)
     {
@@ -134,19 +161,19 @@ void MacroPanel::paint (juce::Graphics& g)
         g.drawVerticalLine (c.bounds.getX() - 10, 10.0f, (float) getHeight() - 10.0f);
 
         // Anzahl der gesteuerten Regler
-        const auto info = c.handle->getBounds().withX (c.handle->getRight() + 8).withRight (c.bounds.getRight());
+        const auto info = c.handle->getBounds().withX (c.handle->getRight() + 6).withRight (c.amount.getX() - 2);
         g.setColour (c.targets > 0 ? macroColour (m).withAlpha (0.8f) : Theme::textDim.withAlpha (0.6f));
         g.setFont (juce::FontOptions (11.0f));
-        g.drawText (c.targets == 0 ? juce::String ("nicht zugewiesen")
-                                   : juce::String (c.targets) + " Regler",
-                    info, juce::Justification::centredLeft);
+        g.drawFittedText (c.targets == 0 ? juce::String ("kein Ziel")
+                                         : juce::String (c.targets) + " Regler",
+                          info, juce::Justification::centredLeft, 1, 0.8f);
     }
 }
 
 void MacroPanel::resized()
 {
     auto area = getLocalBounds().reduced (0, 6);
-    area.removeFromLeft (118);   // Titel und Hinweis
+    area.removeFromLeft (88);    // Titel und Hinweis
     const int cellWidth = area.getWidth() / numMacros;
 
     for (int m = 0; m < numMacros; ++m)
@@ -156,10 +183,16 @@ void MacroPanel::resized()
         auto r = c.bounds;
 
         c.knob.setBounds (r.removeFromLeft (64).withSizeKeepingCentre (64, 64));
-        r.removeFromLeft (8);
+        r.removeFromLeft (6);
+
+        // Amount ganz rechts: Beschriftung, kleiner Regler, Wert darunter
+        auto amountArea = r.removeFromRight (54);
+        c.amountLabel.setBounds (amountArea.removeFromTop (12));
+        c.amount.setBounds (amountArea.withHeight (juce::jmin (amountArea.getHeight(), 56)));
+        r.removeFromRight (4);
         c.name.setBounds (r.getX(), r.getY() + 2, r.getWidth(), 20);
         c.value.setBounds (r.getX(), r.getY() + 23, 60, 18);
-        c.handle->setBounds (r.getX() + 2, r.getY() + 45, 50, 19);
+        c.handle->setBounds (r.getX() + 2, r.getY() + 45, 46, 19);
     }
 }
 

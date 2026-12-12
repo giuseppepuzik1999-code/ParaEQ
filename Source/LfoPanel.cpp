@@ -397,9 +397,9 @@ void ModRingOverlay::paint (juce::Graphics& g)
         const auto colour = modSourceColour (source);
         const float lfo = processor.getModSourceOutput (source);
 
-        // LFO: Bereich um den Grundwert (+-Tiefe * Amount). Makro: vom Grundwert bis Grundwert + Tiefe.
+        // LFO: Bereich um den Grundwert (+-Tiefe * Amount). Makro: vom Grundwert bis Grundwert + Tiefe * Amount.
         const bool macro = isMacroSource (source);
-        const float depth = mod.depth[(size_t) t] * (macro ? 1.0f : std::abs (processor.getLfoAmountNow (source)));
+        const float depth = mod.depth[(size_t) t] * (macro ? processor.getModSourceAmountNow (source) : std::abs (processor.getLfoAmountNow (source)));
         const float base = (float) s->valueToProportionOfLength (s->getValue());
         const float lo  = juce::jlimit (0.0f, 1.0f, macro ? juce::jmin (base, base + depth) : base - std::abs (depth));
         const float hi  = juce::jlimit (0.0f, 1.0f, macro ? juce::jmax (base, base + depth) : base + std::abs (depth));
@@ -474,7 +474,7 @@ void LfoPanel::RingOverlay::paint (juce::Graphics& g)
         const bool macro = isMacroSource (source);
         const auto colour = modSourceColour (source);
         const float value = owner.processor.getModSourceOutput (source);
-        const float depth = mod.depth * (macro ? 1.0f : std::abs (owner.processor.getLfoAmountNow (source)));
+        const float depth = mod.depth * (macro ? owner.processor.getModSourceAmountNow (source) : std::abs (owner.processor.getLfoAmountNow (source)));
         const float base = (float) s->valueToProportionOfLength (s->getValue());
         const bool wraps = (t == lfoModPhase);
         auto clampOrWrap = [wraps] (float v) { return wraps ? v - std::floor (v) : juce::jlimit (0.0f, 1.0f, v); };

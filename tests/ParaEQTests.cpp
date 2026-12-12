@@ -788,6 +788,19 @@ public:
             // LFO-Amount wirkt nicht auf Makros
             setParam (proc, lfoParamId (0, "amount"), 0.0f);
             expectWithinAbsoluteError (proc.getBandMod (0, 1).depth[(size_t) modGain], -0.2f, 0.001f);
+            setParam (proc, lfoParamId (0, "amount"), 100.0f);
+
+            // Makro-Amount skaliert die Wirkung auf allen Zielen (0 = aus, negativ = gegenlaeufig)
+            expectWithinAbsoluteError (proc.apvts.getRawParameterValue (macroAmountParamId (0))->load(), 100.0f, 0.01f);
+            setParam (proc, macroAmountParamId (0), 50.0f);
+            expectWithinAbsoluteError (measureGainDb (proc, 1000.0f), expected (-0.2f, 0.25f), 0.3f);
+            setParam (proc, macroAmountParamId (0), 0.0f);
+            expectWithinAbsoluteError (measureGainDb (proc, 1000.0f), 0.0f, 0.2f);
+            setParam (proc, macroAmountParamId (0), -100.0f);
+            expectWithinAbsoluteError (measureGainDb (proc, 1000.0f), expected (-0.2f, -0.5f), 0.3f);
+            expectWithinAbsoluteError (proc.getModSourceOutput (macroSource (0)), -0.5f, 0.01f);
+            expect (proc.getBandMod (0, 1).modulates (modGain));   // bleibt zugewiesen
+            setParam (proc, macroAmountParamId (0), 100.0f);
 
             proc.removeLfo (0, 1, modGain);
             expect (! proc.getBandMod (0, 1).isActive());
@@ -1047,6 +1060,34 @@ public:
 
                 save ("lfo_regler_moduliert.png");
 
+                // Makro-Amount (seit v0.17): Makro 1 auf Gain von Band 2, Amount verschieden
+                proc.assignLfo (0, 2, modGain, macroSource (0));
+                proc.setModDepth (0, 2, modGain, 40.0f);
+                setParam (proc, macroAmountParamId (0), 60.0f);
+                setParam (proc, macroAmountParamId (1), -40.0f);
+                setParam (proc, macroAmountParamId (2), 0.0f);
+                setParam (proc, macroParamId (1), 40.0f);
+                runSine (proc, 1000.0f, 0.2);
+                editor->repaint();
+                save ("makro_amount.png");
+
+                std::vector<juce::Component*> macroPanels;
+                findComponents (*editor, [] (juce::Component& c) { return dynamic_cast<MacroPanel*> (&c) != nullptr; }, macroPanels);
+
+                if (! macroPanels.empty())
+                {
+                    const auto img = macroPanels.front()->createComponentSnapshot (macroPanels.front()->getLocalBounds(), true, 2.0f);
+                    juce::File file (juce::File (dir).getChildFile ("makro_amount_leiste.png"));
+                    file.deleteFile();
+                    juce::FileOutputStream out (file);
+                    juce::PNGImageFormat().writeImageToStream (img, out);
+                }
+
+                setParam (proc, macroAmountParamId (0), 100.0f);
+                setParam (proc, macroAmountParamId (1), 100.0f);
+                setParam (proc, macroAmountParamId (2), 100.0f);
+                setParam (proc, macroParamId (1), 0.0f);
+
                 // Beim Ziehen von Makro 2 ueber LFO 3: Ziele leuchten
                 panel.showLfo (2);
                 found.clear();
@@ -1192,8 +1233,22 @@ public:
                     auto& proc = *procOwner;
                     rng.setSeed (1234);   // fester Startwert: immer gleiche "Zufalls"-Werte
 
+                    // Neuere Parameter (Makro-Amount, v0.17) bekommen eigene Zufallswerte, damit die
+                    // Folge fuer die aelteren Parameter gleich bleibt wie vorher
+                    juce::Random rngNew (4321);
+                    auto isNewParam = [] (juce::AudioProcessorParameter* p)
+                    {
+                        if (auto* wp = dynamic_cast<juce::RangedAudioParameter*> (p))
+                            return wp->getParameterID().endsWith ("_amount") && wp->getParameterID().startsWith ("macro");
+                        return false;
+                    };
+                    auto randomise = [&] (juce::AudioProcessorParameter* p)
+                    {
+                        p->setValueNotifyingHost (isNewParam (p) ? rngNew.nextFloat() : rng.nextFloat());
+                    };
+
                     for (auto* p : proc.getParameters())
-                        p->setValueNotifyingHost (rng.nextFloat());
+                        randomise (p);
 
                     proc.setRateAndBufferSizeDetails (sr, blockSize);
                     proc.prepareToPlay (sr, blockSize);
@@ -1215,8 +1270,17 @@ public:
                             nextAutomation += automationEvery;
 
                             for (auto* p : proc.getParameters())
-                                if (rng.nextInt (4) == 0)
+                            {
+                                if (isNewParam (p))
+                                {
+                                    if (rngNew.nextInt (4) == 0)
+                                        p->setValueNotifyingHost (rngNew.nextFloat());
+                                }
+                                else if (rng.nextInt (4) == 0)
+                                {
                                     p->setValueNotifyingHost (rng.nextFloat());
+                                }
+                            }
                         }
 
                         for (int ch = 0; ch < 2; ++ch)
