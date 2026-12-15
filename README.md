@@ -10,7 +10,13 @@ gebaut mit JUCE 8.
 > die alte `ParaEQ.vst3` in `C:\Program Files\Common Files\VST3` löschen (macht `Bauen.bat` automatisch)
 > und in FL Studio einmal neu scannen (Abschnitt 5). Das Repo und der Ordner `C:\Dev\ParaEQ` heißen weiter ParaEQ.
 
-**Was er kann (Version 0.16.0):**
+**Was er kann (Version 0.17.0):**
+
+> **Neu in 0.17.0:** Die **LFO-Regler** (Rate bzw. Notenwert, Amount, Phase) lassen sich jetzt selbst
+> modulieren: einen anderen LFO oder ein Makro per Drag & Drop auf den Regler ziehen (beim Ziehen über
+> einen LFO-Reiter schaltet das LFO-Feld um), Tiefe per Rechtsklick. Jedes **Makro** hat außerdem
+> einen kleinen **Amount-Regler** (-100 bis +100 %, 0 = aus), der die Wirkung des Makros auf allen
+> Zielen gemeinsam skaliert. Alte Projekte laden weiter.
 
 > **Neu in 0.16.0:** Das Plugin heißt jetzt **EQT** (statt ParaEQ). Neu sind eine **Makro-Leiste**
 > ganz unten (4 Makros, per Drag & Drop auf Regler ziehen, Tiefe per Rechtsklick) und **wählbare
