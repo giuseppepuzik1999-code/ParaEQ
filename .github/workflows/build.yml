@@ -12,6 +12,8 @@ on:
   pull_request:
     paths-ignore: ['**.md', 'docs/**', 'Bauen.bat']
   workflow_dispatch:   # Knopf "Run workflow" im Reiter Actions, zum Starten von Hand
+  release:             # neues Release auf GitHub -> fertige Windows-ZIP wird dort angehaengt (Link laeuft nicht ab)
+    types: [published]
 
 # Kommt eine neue Aenderung, bevor der alte Lauf fertig ist, wird der alte abgebrochen
 concurrency:
@@ -19,7 +21,7 @@ concurrency:
   cancel-in-progress: true
 
 permissions:
-  contents: read
+  contents: write   # noetig, damit die ZIP an ein Release angehaengt werden kann
 
 env:
   PLUGINVAL_VERSION: v1.0.4
@@ -105,3 +107,12 @@ jobs:
           name: pluginval-log-Windows
           path: pluginval-logs/
           if-no-files-found: ignore
+
+      - name: ZIP an das Release anhaengen (nur bei Release)
+        if: github.event_name == 'release'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          ZIP="EQT-${{ steps.info.outputs.version }}-Windows.zip"
+          (cd dist && 7z a -tzip "../$ZIP" . > /dev/null)
+          gh release upload "${{ github.event.release.tag_name }}" "$ZIP" --clobber
