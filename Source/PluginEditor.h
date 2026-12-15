@@ -101,11 +101,15 @@ private:
     juce::String bandTitle (int slot) const;
 
     // LFO oder Makro per Drag & Drop: Ziel unter einer Position (in eigenen Koordinaten)
-    struct ModTargetHit { int slot = -1, target = -1; juce::Slider* slider = nullptr; };
+    // Ziel: Band-Regler (slot >= 0, target = ModTarget) oder LFO-Regler (lfo >= 0, target = LfoModTarget)
+    struct ModTargetHit { int slot = -1, target = -1; juce::Slider* slider = nullptr; int lfo = -1;
+                          bool valid() const { return slot >= 0 || lfo >= 0; } };
     juce::Slider* getModTargetSlider (int slot, int target);
     ModTargetHit findModTarget (juce::Point<int>);
     void handleModDrag (int source, const juce::MouseEvent&, bool released);   // source: LFO oder Makro
     bool showModMenu (const juce::MouseEvent&);   // Rechtsklick auf einen modulierten Regler
+    void showLfoModMenu (int target, juce::Slider&);   // Rechtsklick auf einen modulierten LFO-Regler
+    juce::Rectangle<int> areaOf (const juce::Component&) const;   // Lage in eigenen Koordinaten
 
     // Durchsichtige Ebene ueber allem, solange ein LFO oder Makro gezogen wird
     struct DragOverlay : public juce::Component

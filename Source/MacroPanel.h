@@ -8,7 +8,8 @@
 // Namen = umbenennen) und je einem Griff. Den Griff zieht man wie beim LFO auf einen Regler
 // (Freq, Gain, Q, Thresh, Range); dann bewegt das Makro diesen Regler. Ein Makro kann beliebig
 // viele Regler steuern (auch in verschiedenen Baendern und EQs). Die Tiefe pro Regler steht im
-// Rechtsklick-Menue des Reglers.
+// Rechtsklick-Menue des Reglers. Der kleine Amount-Regler rechts in jeder Zelle (wie beim LFO)
+// skaliert die Wirkung des Makros auf allen Zielen zugleich (0 = aus, negativ = gegenlaeufig).
 class MacroPanel : public juce::Component,
                    private juce::Timer
 {
@@ -36,10 +37,10 @@ private:
 
     struct Cell
     {
-        juce::Slider knob;
-        juce::Label name, value;
+        juce::Slider knob, amount;
+        juce::Label name, value, amountLabel;
         std::unique_ptr<DragHandle> handle;
-        std::unique_ptr<juce::AudioProcessorValueTreeState::SliderAttachment> attachment;
+        std::unique_ptr<juce::AudioProcessorValueTreeState::SliderAttachment> attachment, amountAttachment;
         int targets = -1;   // Anzahl zugewiesener Regler (fuer die Anzeige)
         juce::Rectangle<int> bounds;
     };

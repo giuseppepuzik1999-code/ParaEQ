@@ -41,6 +41,7 @@ EditorContent::EditorContent (EQAudioProcessor& p, int stageIndex)
     addAndMakeVisible (lfoPanel);
     lfoPanel.onModDrag = [this] (int lfo, const juce::MouseEvent& e, bool released) { handleModDrag (lfo, e, released); };
     lfoPanel.onLfoShown = [this] { repaint (lfoArea); };
+    lfoPanel.onModMenu = [this] (int target, juce::Slider& s) { showLfoModMenu (target, s); };
     addAndMakeVisible (macroPanel);
     macroPanel.onModDrag = [this] (int source, const juce::MouseEvent& e, bool released) { handleModDrag (source, e, released); };
     addChildComponent (dragOverlay);
@@ -222,8 +223,8 @@ namespace
     // Regler fuer die Tiefe eines Makros direkt im Rechtsklick-Menue
     struct DepthMenuItem : public juce::PopupMenu::CustomComponent
     {
-        DepthMenuItem (EQAudioProcessor& p, int stageIndex, int slotIndex, int targetIndex, juce::Colour colour)
-            : juce::PopupMenu::CustomComponent (false), processor (p), stage (stageIndex), slot (slotIndex), target (targetIndex)
+        DepthMenuItem (EQAudioProcessor& p, const juce::String& depthParamId, juce::Colour colour)
+            : juce::PopupMenu::CustomComponent (false), processor (p), paramID (depthParamId)
         {
             label.setText ("Tiefe", juce::dontSendNotification);
             label.setFont (juce::FontOptions (12.5f, juce::Font::bold));
@@ -237,7 +238,9 @@ namespace
             slider.setColour (juce::Slider::trackColourId, colour);
             slider.textFromValueFunction = [] (double v) { return (v > 0.5 ? "+" : "") + juce::String (juce::roundToInt (v)) + " %"; };
             slider.valueFromTextFunction = [] (const juce::String& t) { return t.retainCharacters ("-0123456789.").getDoubleValue(); };
-            slider.setValue (processor.getModDepth (stage, slot, target), juce::dontSendNotification);
+            if (auto* v = processor.apvts.getRawParameterValue (paramID))
+                slider.setValue (v->load(), juce::dontSendNotification);
+
             slider.setDoubleClickReturnValue (true, EQAudioProcessor::assignedDepth);
             slider.setTooltip ("Wie weit das Makro bei 100 % den Regler verschiebt (negativ = in die andere Richtung). "
                                "Doppelklick = +50 %");
@@ -258,7 +261,7 @@ namespace
 
         void gesture (bool start)
         {
-            if (auto* param = processor.apvts.getParameter (modDepthId (stage, slot, target)))
+            if (auto* param = processor.apvts.getParameter (paramID))
             {
                 if (start) param->beginChangeGesture();
                 else       param->endChangeGesture();
@@ -267,12 +270,12 @@ namespace
 
         void apply()
         {
-            if (auto* param = processor.apvts.getParameter (modDepthId (stage, slot, target)))
+            if (auto* param = processor.apvts.getParameter (paramID))
                 param->setValueNotifyingHost (param->convertTo0to1 ((float) slider.getValue()));
         }
 
         EQAudioProcessor& processor;
-        const int stage, slot, target;
+        const juce::String paramID;
         juce::Label label;
         juce::Slider slider;
     };
@@ -308,7 +311,7 @@ bool EditorContent::showModMenu (const juce::MouseEvent& e)
 
         // Makros: Tiefe pro Regler direkt hier einstellen (LFOs: Amount am LFO)
         if (isMacroSource (source))
-            menu.addCustomItem (2, std::make_unique<DepthMenuItem> (audioProcessor, stage, slot, t, modSourceColour (source)), nullptr);
+            menu.addCustomItem (2, std::make_unique<DepthMenuItem> (audioProcessor, modDepthId (stage, slot, t), modSourceColour (source)), nullptr);
 
         menu.addItem (1, "Modulation entfernen");
         menu.addSeparator();
@@ -339,6 +342,62 @@ bool EditorContent::showModMenu (const juce::MouseEvent& e)
     return false;
 }
 
+void EditorContent::showLfoModMenu (int target, juce::Slider& s)
+{
+    const int lfo = lfoPanel.getShownLfo();
+    const auto mod = audioProcessor.getLfoTargetMod (lfo, target);
+
+    if (mod.source < 0)
+        return;
+
+    auto sourceName = [this] (int src)
+    {
+        return isMacroSource (src) ? audioProcessor.getMacroName (src - numLfos) : lfoName (src);
+    };
+
+    const juce::String name = (target == lfoModRate && ! lfoPanel.getTargetSlider (lfoModRate)->isVisible()) ? juce::String ("Rate")
+                            : lfoModTargetName (target);
+
+    juce::PopupMenu menu;
+    menu.addSectionHeader (sourceName (mod.source) + " > " + lfoName (lfo) + " " + name);
+
+    // Makros: Tiefe hier einstellen. LFOs: Staerke ueber den Amount des modulierenden LFOs.
+    if (isMacroSource (mod.source))
+        menu.addCustomItem (2, std::make_unique<DepthMenuItem> (audioProcessor, lfoModDepthId (lfo, target), modSourceColour (mod.source)), nullptr);
+
+    menu.addItem (1, "Modulation entfernen");
+    menu.addSeparator();
+
+    for (int l = 0; l < numModSources; ++l)
+    {
+        if (l == numLfos)
+            menu.addSeparator();
+
+        // Ein LFO kann sich nicht selbst modulieren
+        if (! EQAudioProcessor::canModulateLfo (l, lfo))
+            continue;
+
+        menu.addItem (10 + l, "Auf " + sourceName (l) + " umstellen", l != mod.source, l == mod.source);
+    }
+
+    juce::Component::SafePointer<EditorContent> safe (this);
+    menu.showMenuAsync (juce::PopupMenu::Options().withTargetComponent (&s), [safe, lfo, target] (int result)
+    {
+        if (safe == nullptr || result == 0)
+            return;
+
+        if (result == 1)
+            safe->audioProcessor.removeLfoTargetMod (lfo, target);
+        else if (result >= 10)
+            safe->audioProcessor.assignLfoTargetMod (lfo, target, result - 10);
+    });
+}
+
+juce::Rectangle<int> EditorContent::areaOf (const juce::Component& c) const
+{
+    return getLocalArea (c.getParentComponent(), c.getBounds());
+}
+
 EditorContent::ModTargetHit EditorContent::findModTarget (juce::Point<int> pos)
 {
     const int slot = selectedBand;
@@ -350,8 +409,22 @@ EditorContent::ModTargetHit EditorContent::findModTarget (juce::Point<int> pos)
         if (s == nullptr || ! s->isShowing())
             continue;
 
-        if (s->getBounds().contains (pos))
+        if (areaOf (*s).contains (pos))
             return { slot, t, s };
+    }
+
+    // Regler des angezeigten LFOs (nicht, wenn gerade dieser LFO gezogen wird)
+    const int lfo = lfoPanel.getShownLfo();
+
+    if (EQAudioProcessor::canModulateLfo (dragOverlay.lfo, lfo))
+    {
+        for (int t = 0; t < numLfoModTargets; ++t)
+        {
+            auto* s = lfoPanel.getTargetSlider (t);
+
+            if (s != nullptr && s->isVisible() && areaOf (*s).contains (pos))
+                return { -1, t, s, lfo };
+        }
     }
 
     return {};
@@ -360,19 +433,29 @@ EditorContent::ModTargetHit EditorContent::findModTarget (juce::Point<int> pos)
 void EditorContent::handleModDrag (int lfo, const juce::MouseEvent& e, bool released)   // lfo = Quelle (LFO oder Makro)
 {
     const auto pos = e.getEventRelativeTo (this).getPosition();
+    dragOverlay.lfo = lfo;
 
     if (released)
     {
         const auto hit = findModTarget (pos);
         dragOverlay.setVisible (false);
+        dragOverlay.lfo = -1;
 
         if (hit.slot >= 0)
             audioProcessor.assignLfo (stage, hit.slot, hit.target, lfo);
+        else if (hit.lfo >= 0)
+            audioProcessor.assignLfoTargetMod (hit.lfo, hit.target, lfo);
 
         return;
     }
 
-    dragOverlay.lfo = lfo;
+    // Ueber einem LFO-Reiter: diesen LFO zeigen, damit man auf seine Regler ziehen kann
+    const auto inPanel = lfoPanel.getLocalPoint (this, pos);
+    const int tab = lfoPanel.tabAt (inPanel);
+
+    if (tab >= 0 && tab != lfoPanel.getShownLfo())
+        lfoPanel.showLfo (tab);
+
     dragOverlay.mouse = pos;
     dragOverlay.hit = findModTarget (pos);
 
@@ -394,6 +477,15 @@ void EditorContent::DragOverlay::paint (juce::Graphics& g)
     const auto colour = modSourceColour (lfo);
     auto& o = owner;
 
+    auto mark = [&] (juce::Rectangle<int> r, bool isHit)
+    {
+        const auto area = r.toFloat().reduced (1.0f);
+        g.setColour (colour.withAlpha (isHit ? 0.22f : 0.06f));
+        g.fillRect (area);
+        g.setColour (colour.withAlpha (isHit ? 1.0f : 0.35f));
+        g.drawRect (area, isHit ? 2.0f : 1.0f);
+    };
+
     // Alle moeglichen Ziele dezent markieren, das Ziel unter der Maus deutlich
     for (int t = 0; t < numModTargets; ++t)
     {
@@ -402,12 +494,27 @@ void EditorContent::DragOverlay::paint (juce::Graphics& g)
         if (s == nullptr || ! s->isShowing())
             continue;
 
-        const auto area = s->getBounds().toFloat().reduced (1.0f);
-        const bool isHit = o.selectedBand == hit.slot && t == hit.target;
-        g.setColour (colour.withAlpha (isHit ? 0.22f : 0.06f));
-        g.fillRect (area);
-        g.setColour (colour.withAlpha (isHit ? 1.0f : 0.35f));
-        g.drawRect (area, isHit ? 2.0f : 1.0f);
+        mark (o.areaOf (*s), o.selectedBand == hit.slot && t == hit.target);
+    }
+
+    // Regler des angezeigten LFOs (ausser beim LFO selbst) und Reiter der anderen LFOs
+    const int shown = o.lfoPanel.getShownLfo();
+
+    if (EQAudioProcessor::canModulateLfo (lfo, shown))
+    {
+        for (int t = 0; t < numLfoModTargets; ++t)
+            if (auto* s = o.lfoPanel.getTargetSlider (t); s != nullptr && s->isVisible())
+                mark (o.areaOf (*s), hit.lfo == shown && t == hit.target);
+    }
+
+    for (int l = 0; l < numLfos; ++l)
+    {
+        if (l == shown || ! EQAudioProcessor::canModulateLfo (lfo, l))
+            continue;
+
+        const auto tab = o.getLocalArea (&o.lfoPanel, o.lfoPanel.getTabBounds (l)).toFloat().reduced (1.0f);
+        g.setColour (colour.withAlpha (0.5f));
+        g.drawRect (tab, 1.0f);
     }
 
     // Am Mauszeiger: Kaestchen in der Farbe der Quelle mit Nummer (Makros: "M1" ...)

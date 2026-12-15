@@ -10,6 +10,8 @@
 // allen zugewiesenen Reglern, 0 = aus) und Phase.
 // Die LFOs gehoeren zur ganzen Instanz (alle EQs). Zugewiesen werden sie per Drag & Drop:
 // den Griff oben rechts auf einen Regler ziehen (onModDrag meldet die Bewegung an die Oberflaeche).
+// Seit v0.17 sind Rate (bzw. Notenwert), Amount und Phase selbst Ziele: einen anderen LFO oder ein
+// Makro darauf ziehen. Faehrt man beim Ziehen ueber einen Reiter, zeigt das Feld diesen LFO.
 class LfoPanel : public juce::Component,
                  private juce::Timer
 {
@@ -21,6 +23,17 @@ public:
     void resized() override;
 
     void showLfo (int lfo);
+    int getShownLfo() const { return current; }
+
+    // Regler eines LFO-Ziels des angezeigten LFOs (Rate: je nach Modus Hz-Regler oder Notenwert)
+    juce::Slider* getTargetSlider (int target);
+
+    // Reiter unter einer Position (eigene Koordinaten), -1 = keiner
+    int tabAt (juce::Point<int> pos) const;
+    juce::Rectangle<int> getTabBounds (int lfo) const { return tabs[(size_t) lfo].getBounds(); }
+
+    // Rechtsklick auf einen modulierten LFO-Regler (target = LfoModTarget)
+    std::function<void (int target, juce::Slider&)> onModMenu;
 
     // Ziehen am Griff: e = Mausereignis (vom Griff), released = losgelassen (dann zuweisen)
     std::function<void (int lfo, const juce::MouseEvent& e, bool released)> onModDrag;
@@ -37,7 +50,18 @@ private:
         void mouseUp (const juce::MouseEvent&) override;
         LfoPanel& owner;
         bool dragging = false;
+        int source = 0;   // beim Ziehen festgehalten (der angezeigte LFO kann wechseln)
     };
+
+    // Ringe um modulierte LFO-Regler (wie ModRingOverlay bei den Baendern)
+    struct RingOverlay : public juce::Component
+    {
+        explicit RingOverlay (LfoPanel& o) : owner (o) { setInterceptsMouseClicks (false, false); }
+        void paint (juce::Graphics&) override;
+        LfoPanel& owner;
+    };
+
+    void mouseDown (const juce::MouseEvent&) override;
 
     struct WaveDisplay : public juce::Component
     {
@@ -56,6 +80,7 @@ private:
     std::array<juce::TextButton, numLfos> tabs;
     WaveDisplay wave { *this };
     DragHandle dragHandle { *this };
+    RingOverlay rings { *this };
     juce::ComboBox shapeBox;
     juce::TextButton hzButton, syncButton;
     juce::Slider rate, division, phase, amount;
@@ -66,6 +91,12 @@ private:
 
     JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR (LfoPanel)
 };
+
+//==============================================================================
+// Ring bzw. Balken fuer die Modulation an einem Regler zeichnen: lo/hi = Bereich, now = momentaner Wert
+// (alles auf dem Reglerweg 0..1). offset = Lage des Reglers in g (Koordinaten des Zeichnenden).
+void paintModRing (juce::Graphics& g, juce::Slider& s, juce::Point<int> offset, juce::Colour colour,
+                   float lo, float hi, float now);
 
 //==============================================================================
 // Durchsichtige Ebene ueber einer Band-Spalte: zeichnet um jeden modulierten Regler einen

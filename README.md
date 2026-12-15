@@ -10,7 +10,13 @@ gebaut mit JUCE 8.
 > die alte `ParaEQ.vst3` in `C:\Program Files\Common Files\VST3` löschen (macht `Bauen.bat` automatisch)
 > und in FL Studio einmal neu scannen (Abschnitt 5). Das Repo und der Ordner `C:\Dev\ParaEQ` heißen weiter ParaEQ.
 
-**Was er kann (Version 0.16.0):**
+**Was er kann (Version 0.17.0):**
+
+> **Neu in 0.17.0:** Die **LFO-Regler** (Rate bzw. Notenwert, Amount, Phase) lassen sich jetzt selbst
+> modulieren: einen anderen LFO oder ein Makro per Drag & Drop auf den Regler ziehen (beim Ziehen über
+> einen LFO-Reiter schaltet das LFO-Feld um), Tiefe per Rechtsklick. Jedes **Makro** hat außerdem
+> einen kleinen **Amount-Regler** (-100 bis +100 %, 0 = aus), der die Wirkung des Makros auf allen
+> Zielen gemeinsam skaliert. Alte Projekte laden weiter.
 
 > **Neu in 0.16.0:** Das Plugin heißt jetzt **EQT** (statt ParaEQ). Neu sind eine **Makro-Leiste**
 > ganz unten (4 Makros, per Drag & Drop auf Regler ziehen, Tiefe per Rechtsklick) und **wählbare
@@ -169,6 +175,18 @@ gebaut mit JUCE 8.
 
   ![LFO per Drag & Drop](docs/screenshot_lfo_dragdrop.png)
 
+  **Die LFO-Regler sind selbst modulierbar**: **Rate** (im Sync-Modus der Notenwert, springt
+  dann in Notenwert-Stufen), **Amount** und **Phase** eines LFOs lassen sich genauso per
+  Drag & Drop von einem *anderen* LFO oder einem Makro bewegen. So geht's: den Griff eines LFOs
+  (oder Makros) ziehen und dabei über den Reiter des Ziel-LFOs („1 2 3 4“) fahren – das LFO-Feld
+  schaltet dann auf diesen LFO um –, und auf Rate, Amount oder Phase loslassen. Ein LFO kann
+  sich nicht selbst modulieren (seine eigenen Regler leuchten beim Ziehen nicht auf). Ringe,
+  Rechtsklick-Menü (entfernen, umstellen, bei Makros die Tiefe) und Speichern funktionieren wie
+  bei den Band-Reglern. Ein synchronisierter LFO, dessen Notenwert moduliert wird, läuft frei
+  (nicht mehr fest im Taktraster), damit seine Phase nicht springt.
+
+  ![LFO-Regler moduliert](docs/screenshot_lfo_modulierbar.png)
+
 - **Makros**: 4 Makro-Regler pro Instanz in der Leiste ganz unten (0–100 %). Wie beim LFO den
   Griff („M1“ … „M4“) auf einen Regler ziehen – Freq, Gain, Q, Thresh, Range, in jedem Band und
   jedem EQ. Ein Makro kann beliebig viele Regler gleichzeitig steuern (die Zahl „… Regler“
@@ -178,6 +196,11 @@ gebaut mit JUCE 8.
   Makro bzw. einen LFO umstellen. **Doppelklick auf den Namen** = Makro umbenennen. Makros sind
   normale Parameter, lassen sich also in der DAW automatisieren; Namen und Zuweisungen werden
   mit dem Projekt gespeichert. Das Fenster ist dafür etwas höher (Grundgröße 1120 × 970).
+  **Amount pro Makro** (kleiner Regler „AMOUNT“ rechts in jeder Makro-Zelle, −100 … +100 %,
+  Standard +100 %, Doppelklick = 100 %): skaliert wie der Amount beim LFO die Wirkung des Makros
+  auf *allen* Zielen zugleich – 50 % = halber Weg, „Aus“ = Makro wirkt nicht, negativ =
+  Gegenrichtung. Die Tiefe pro Regler bleibt zusätzlich im Rechtsklick-Menü. Ältere Projekte
+  klingen gleich (Amount dort 100 %).
 
   ![Makros](docs/screenshot_makros.png)
 
